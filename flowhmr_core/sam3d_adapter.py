@@ -9,12 +9,13 @@ fusion and refinement stages after the tokens are skipped.
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-import sys
 from pathlib import Path
 
 
 import numpy as np
 import torch
+
+from .source_import import ensure_package
 
 FEATURE_DIM = 3072
 BODY_FRAMES = 2
@@ -29,10 +30,8 @@ def _import_sam(source_dir):
     if not (source / "sam_3d_body").is_dir():
         raise FileNotFoundError(
             f"sam3d_source must contain the 'sam_3d_body' package: {source}")
-    if str(source) not in sys.path:
-        sys.path.insert(0, str(source))
-    from sam_3d_body import SAM3DBodyEstimator, load_sam_3d_body  # noqa: E402
-    return SAM3DBodyEstimator, load_sam_3d_body
+    package = ensure_package(source, "sam_3d_body")
+    return package.SAM3DBodyEstimator, package.load_sam_3d_body
 
 
 class Sam3DBody:

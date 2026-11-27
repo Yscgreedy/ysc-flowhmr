@@ -8,11 +8,12 @@ device while the aggregator runs - that is what makes 1B parameters fit in
 """
 
 import math
-import sys
 from pathlib import Path
 
 import torch
 from PIL import Image
+
+from .source_import import ensure_package
 
 IMAGE_RESOLUTION = 512
 MAX_CAMERA_FRAMES = 64
@@ -23,8 +24,7 @@ def _import_vggt(source_dir):
     source = Path(source_dir).expanduser().resolve()
     if not (source / "vggt_omega").is_dir():
         raise FileNotFoundError(f"vggt_source must contain the 'vggt_omega' package: {source}")
-    if str(source) not in sys.path:
-        sys.path.insert(0, str(source))
+    ensure_package(source, "vggt_omega")
     from vggt_omega.models import VGGTOmega
     from vggt_omega.utils.pose_enc import encoding_to_camera
     return VGGTOmega, encoding_to_camera

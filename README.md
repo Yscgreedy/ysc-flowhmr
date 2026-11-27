@@ -761,8 +761,9 @@ SAM 3D Body **没有 dtype 量化的余地**：ckpt 自己就是混合精度（8
 
 ### 9.2 源码树随插件分发
 
-适配器不 vendor 第三方代码，而是 `sys.path` 指向一棵源码树。那棵树现在就在插件里
-（体积为本次整理的实测值，不含 `__pycache__`）：
+适配器不 vendor 第三方代码，而是按路径加载一棵源码树：`flowhmr_core/source_import.py` 从包的
+`__init__.py` 直接建模块，不再往 `sys.path` 里 `insert`，所以三棵树互不遮蔽、进程里也不再残留路径。
+那棵树现在就在插件里（体积为本次整理的实测值，不含 `__pycache__`）：
 
 ```
 custom_nodes/ysc-flowhmr/third_party/

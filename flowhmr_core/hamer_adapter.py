@@ -11,11 +11,12 @@ video decoding are gone because ComfyUI already holds the frames.
 """
 
 import pickle
-import sys
 from pathlib import Path
 
 import numpy as np
 import torch
+
+from .source_import import ensure_package
 
 FINGER_JOINTS = 15
 HAND_SLICES = {0: slice(22, 37), 1: slice(37, 52)}  # left, right in SMPL-H order
@@ -57,8 +58,7 @@ def load_hamer(source_dir, checkpoint, config_path, mean_params, mano_right, dev
     source = Path(source_dir).expanduser().resolve()
     if not (source / "hamer").is_dir():
         raise FileNotFoundError(f"hamer_source must contain the 'hamer' package: {source}")
-    if str(source) not in sys.path:
-        sys.path.insert(0, str(source))
+    ensure_package(source, "hamer")
     from hamer.configs import get_config
     from hamer.models.backbones import create_backbone
     from hamer.models.heads import build_mano_head

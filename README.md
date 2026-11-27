@@ -772,14 +772,16 @@ custom_nodes/ysc-flowhmr/third_party/
 
 1. 输入里写了路径，且那个目录下真有对应的包 → 用它（`given`）；
 2. 否则插件自带的 `third_party/<名字>`（`plugin`）；
-3. 否则旧的 `D:/works/FlowHMR/third_party/<名字>`（`legacy`）；
+3. 否则 `FLOWHMR_LEGACY_ROOT` 指向的旧 FlowHMR 检出下的 `third_party/<名字>`（`legacy`）；
+   没设这个环境变量时这一步不存在；
 4. 都没有 → 报错文案直接给出自带路径与包名，让你知道该往哪放。
 
-所以三件事同时成立：留空能跑、旧工作流里写死的 `D:/works/FlowHMR/third_party/sam-3d-body`
-能跑、那个目录被整个删掉之后同一份工作流照样能跑（第 1 步落空后走第 2 步）。
+所以留空能跑；旧工作流里写死的绝对路径只要目录还在也能跑；把那个目录整个删掉之后
+同一份工作流照样能跑（第 1 步落空后走第 2 步）。
 
 `FlowHMR Model Paths` 的报表最上面有一块 `source trees`：**留空时**每个源码树落到哪个路径、
-来源是 `plugin`/`legacy`/`missing`，以及旧的 `D:/works/FlowHMR` 还在不在。
+来源是 `plugin`/`legacy`/`missing`，以及 `FLOWHMR_LEGACY_ROOT` 下的旧树还在不在
+（没设变量时 `legacy` 列为空、来源不会是 `legacy`）。
 图里写死的路径不在这块里——它在图上看得见。
 
 ### 9.3 相机链的口径修正

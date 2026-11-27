@@ -11,7 +11,11 @@ import os
 from pathlib import Path
 
 BUNDLED = Path(__file__).resolve().parents[1] / "third_party"
-LEGACY = Path("D:/works/FlowHMR/third_party")
+
+# An older FlowHMR checkout is only consulted when FLOWHMR_LEGACY_ROOT names it; the
+# plugin carries its own copies under third_party/.
+_LEGACY_ROOT = os.environ.get("FLOWHMR_LEGACY_ROOT", "").strip()
+LEGACY = Path(_LEGACY_ROOT) / "third_party" if _LEGACY_ROOT else None
 
 # adapter -> (folder name, package the adapter imports)
 SOURCES = {
@@ -26,7 +30,9 @@ def resolve(name, value):
     candidates = []
     if value and value.strip():
         candidates.append(Path(value.strip().strip('"')).expanduser())
-    candidates.extend((BUNDLED / folder, LEGACY / folder))
+    candidates.append(BUNDLED / folder)
+    if LEGACY is not None:
+        candidates.append(LEGACY / folder)
     for path in candidates:
         if (path / package).is_dir():
             return str(path), _origin(path, folder)
@@ -38,9 +44,10 @@ def require(name, value):
     path, origin = resolve(name, value)
     if path is None:
         folder, package = SOURCES[name]
+        elsewhere = f" or the legacy {LEGACY / folder}" if LEGACY is not None else ""
         raise FileNotFoundError(
-            f"no {package} package at {value!r}, nor in the bundled {BUNDLED / folder} "
-            f"or the legacy {LEGACY / folder}: copy the tree to {BUNDLED / folder}, "
+            f"no {package} package at {value!r}, nor in the bundled {BUNDLED / folder}{elsewhere}: "
+            f"copy the tree to {BUNDLED / folder}, "
             f"or point the input at a directory that contains {package}/")
     return path, origin
 
@@ -57,8 +64,8 @@ def rows():
             "origin": origin or "missing",
             "bundled": str(BUNDLED / folder),
             "bundled_found": (BUNDLED / folder / package).is_dir(),
-            "legacy": str(LEGACY / folder),
-            "legacy_found": (LEGACY / folder / package).is_dir(),
+            "legacy": str(LEGACY / folder) if LEGACY is not None else "",
+            "legacy_found": LEGACY is not None and (LEGACY / folder / package).is_dir(),
         })
     return out
 
@@ -66,7 +73,7 @@ def rows():
 def _origin(path, folder):
     if _same(path, BUNDLED / folder):
         return "plugin"
-    if _same(path, LEGACY / folder):
+    if LEGACY is not None and _same(path, LEGACY / folder):
         return "legacy"
     return "given"
 

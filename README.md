@@ -24,7 +24,7 @@ SMPL-H 蒙皮 → 接触/贴地修正 → 度量 → 导出/预览，全部在�
 
 - 网络结构来自 FlowHMR 官方仓库（Apache-2.0），MMDiT 460.4M 参数、491 维动作编码与官方一致。
 - YOLOX-L 检测器是重新实现的纯推理版本，参数量 54,208,895，与 `yolox_l.pth` 逐层对齐（见 6）。
-- SAM 3D Body / HaMeR / VGGT 的**源码树随插件分发**（`third_party/`，7.5 MB，见 9.2）；
+- SAM 3D Body / HaMeR / VGGT 的**源码树随插件分发**（`third_party/`，7.53 MiB / 7,900,623 字节，见 9.2）；
   `sam3d_source` / `hamer_source` / `vggt_source` 留空即用自带副本，旧工作流里的绝对路径也仍然能跑。
 - 分工边界：插件做到 SMPL-H 动作与文件写出为止；FBX / VMD / VRMA 容器、角色重定向留在 Blender 侧，
   原因见 7.1。
@@ -80,7 +80,8 @@ ComfyUI/models/
 ### 2.2 第三方源码树
 
 SAM 3D Body、HaMeR、VGGT 不是 pip 依赖，而是按目录导入的源码树。插件自带一份
-（`third_party/`：dinov3 / geocalib_inference / hamer_inference / sam-3d-body / vggt-omega，共 7.5 MB），
+（`third_party/`：dinov3 / geocalib_inference / hamer_inference / sam-3d-body / vggt-omega，
+共 7.53 MiB / 7,900,623 字节），
 所以对应输入留空就能跑；解析顺序与旧路径兼容见 9.2。
 
 ### 2.3 Python 依赖
@@ -100,9 +101,30 @@ matplotlib、opencv-python。
 节点名与代码里的 `NODE_DISPLAY_NAME_MAPPINGS` 逐字一致；括号里的 key 是 `NODE_CLASS_MAPPINGS`
 的键（也就是 `class_type`，工作流 JSON 与 API 里用的是它）。
 
-计数方法：`nodes/__init__.py` 遍历 12 个模块，把带 `FUNCTION` 属性的类收进
-`NODE_CLASS_MAPPINGS`。对 `nodes/*.py` 做 AST 统计（`ast.ClassDef` 且类体里有
-`FUNCTION = ...`）得到 5+19+10+4+11+2+7+5+5 = 68，与 `NODE_DISPLAY_NAME_MAPPINGS` 的 68 条一一对应。
+计数方法：统计各 `nodes/*.py` 的 `NODE_CLASS_MAPPINGS` 键数，即 `ast.ClassDef` 且类体里带
+`FUNCTION = ...` 的类（`nodes/__init__.py` 遍历 12 个模块把它们收进 `NODE_CLASS_MAPPINGS`，
+与 `NODE_DISPLAY_NAME_MAPPINGS` 的 68 条逐键对应）。逐模块实测：
+
+| 模块 | 节点数 | 菜单类别（`CATEGORY`） |
+| --- | --- | --- |
+| `loading.py` | 5 | Loaders |
+| `perception.py` | 16 | Perception |
+| `segmentation.py` | 4 | Perception 3 + Visualize 1 |
+| `motion.py` | 10 | Motion |
+| `body.py` | 4 | Body |
+| `postprocess.py` | 9 | Postprocess |
+| `contact.py` | 1 | Postprocess |
+| `sole.py` | 1 | Postprocess |
+| `exporting.py` | 7 | Export |
+| `visualize.py` | 4 | Visualize |
+| `utilities.py` | 5 | Utils |
+| `metrics.py` | 2 | Metrics |
+| 合计 | 68 | 9 个类别 |
+
+5+16+4+10+4+9+1+1+7+4+5+2 = 68。下面 3.1–3.9 按**菜单类别**分节（逐个 `CATEGORY` 抄下来的），
+所以有三节跨模块：Perception = `perception.py` 16 + `segmentation.py` 的 SAM 2.1 三件（19）；
+Postprocess = `postprocess.py` 9 + `contact.py` 1 + `sole.py` 1（11）；
+Visualize = `visualize.py` 4 + `FlowHMRMaskOverlay` 1（5）。
 
 ### 3.1 Loaders（5）
 
@@ -114,7 +136,7 @@ matplotlib、opencv-python。
 | FlowHMR Model Report `(FlowHMRModelReport)` | 读已载入模型的元信息 | `model` → `report` `latent_dim` `max_frames` `parameter_millions` |
 | FlowHMR Unload Models `(FlowHMRModelUnload)` | 按 scope 释放缓存模型（常放流程末尾） | `scope`，可选 `trigger` → `released` |
 
-### 3.2 Perception（19）
+### 3.2 Perception（19 = `perception.py` 16 + `segmentation.py` 3）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
@@ -162,7 +184,7 @@ matplotlib、opencv-python。
 | Motion Body Shape `(FlowHMRMotionBodyShape)` | 输出 betas 与身高提示 | `motion` → `betas` `height_hint` `report` |
 | Joint Selector `(FlowHMRJointSelector)` | 按名字挑关节子集 | `joints` `names` → `selected` `resolved` |
 
-### 3.5 Postprocess（11）
+### 3.5 Postprocess（11 = `postprocess.py` 9 + `contact.py` 1 + `sole.py` 1）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
@@ -197,7 +219,7 @@ matplotlib、opencv-python。
 | Export Joints CSV `(FlowHMRExportCSV)` | 只写关节世界坐标 | `motion` `body` `filename` `index` → `path` |
 | Export Skinned GLB `(FlowHMRExportGLB)` | 蒙皮 GLB，可选 `rig` 改骨骼名 | `motion` `body` `filename` `index` `scale`，可选 `rig` → `path` |
 
-### 3.8 Visualize（5）
+### 3.8 Visualize（5 = `visualize.py` 4 + `segmentation.py` 1）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
@@ -763,16 +785,21 @@ SAM 3D Body **没有 dtype 量化的余地**：ckpt 自己就是混合精度（8
 
 适配器不 vendor 第三方代码，而是按路径加载一棵源码树：`flowhmr_core/source_import.py` 从包的
 `__init__.py` 直接建模块，不再往 `sys.path` 里 `insert`，所以三棵树互不遮蔽、进程里也不再残留路径。
-那棵树现在就在插件里（体积为本次整理的实测值，不含 `__pycache__`）：
+那棵树现在就在插件里（下表逐棵树实测、不含 `__pycache__`）：
 
 ```
-custom_nodes/ysc-flowhmr/third_party/
-├── sam-3d-body/        1.16 MB  ← sam3d_source 留空时用这个
-├── dinov3/             1.10 MB  ← sam_3d_body 内部的 torch.hub 按相对路径找它，必须是同级目录
-├── hamer_inference/    0.04 MB  ← hamer_source
-├── vggt-omega/         5.08 MB  ← vggt_source
-└── geocalib_inference/ 0.15 MB
+custom_nodes/ysc-flowhmr/third_party/   合计 7,900,623 B = 7.53 MiB
+├── sam-3d-body/        1,217,522 B  1.16 MiB  ← sam3d_source 留空时用这个
+├── dinov3/             1,151,020 B  1.10 MiB  ← sam_3d_body 内部的 torch.hub 按相对路径找它，必须是同级目录
+├── hamer_inference/       44,252 B  0.04 MiB  ← hamer_source
+├── vggt-omega/         5,331,148 B  5.08 MiB  ← vggt_source
+└── geocalib_inference/   156,681 B  0.15 MiB
 ```
+
+取证：`Get-ChildItem -LiteralPath third_party/<树> -Recurse -File | Measure-Object Length -Sum`
+逐棵树求和，1,217,522 + 1,151,020 + 44,252 + 5,331,148 + 156,681 = 7,900,623 B，与
+`git ls-files third_party` 里跟踪文件的总长一致。`__pycache__` 由 import 生成、在 `.gitignore`
+里，所以不算；工作区里已经带着 90 个 `__pycache__` 目录时同一条命令给 10,604,149 B = 10.11 MiB。
 
 解析顺序（`flowhmr_core/sources.py`）：
 

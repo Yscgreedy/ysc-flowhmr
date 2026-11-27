@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import copy
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 import numpy as np
 
@@ -606,18 +606,6 @@ def quat_wxyz2xyzw(quat):
     return new_quat
 
 
-def quat_mul(a, b):
-    x1, y1, z1, w1 = a[..., 0], a[..., 1], a[..., 2], a[..., 3]
-    x2, y2, z2, w2 = b[..., 0], b[..., 1], b[..., 2], b[..., 3]
-
-    w = w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2
-    x = w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2
-    y = w1 * y2 + y1 * w2 + z1 * x2 - x1 * z2
-    z = w1 * z2 + z1 * w2 + x1 * y2 - y1 * x2
-
-    return torch.stack([x, y, z, w], dim=-1)
-
-
 def quat_pos(x):
     """
     make all the real part of the quaternion positive
@@ -626,43 +614,6 @@ def quat_pos(x):
     z = (q[..., 3:] < 0).float()
     q = (1 - 2 * z) * q
     return q
-
-
-def quat_abs(x):
-    """
-    quaternion norm (unit quaternion represents a 3D rotation, which has norm of 1)
-    """
-    x = x.norm(p=2, dim=-1)
-    return x
-
-
-def quat_unit(x):
-    """
-    normalized quaternion with norm of 1
-    """
-    norm = quat_abs(x).unsqueeze(-1)
-    return x / (norm.clamp(min=1e-4))
-
-
-def quat_conjugate(x):
-    """
-    quaternion with its imaginary part negated
-    """
-    return torch.cat([-x[..., :3], x[..., 3:]], dim=-1)
-
-
-def quat_real(x):
-    """
-    real component of the quaternion
-    """
-    return x[..., 3]
-
-
-def quat_imaginary(x):
-    """
-    imaginary components of the quaternion
-    """
-    return x[..., :3]
 
 
 def quat_norm_check(x):
@@ -692,10 +643,11 @@ def quat_from_xyz(xyz):
     return torch.cat([xyz, w], dim=-1)
 
 
-def quat_identity(shape: List[int]):
+def quat_identity(shape: Sequence[int]):
     """
     Construct 3D identity rotation given shape
     """
+    shape = tuple(shape)
     w = torch.ones(shape + (1,))
     xyz = torch.zeros(shape + (3,))
     q = torch.cat([xyz, w], dim=-1)
@@ -772,14 +724,6 @@ def quat_mul_norm(x, y):
     return quat_normalize(quat_mul(x, y))
 
 
-def quat_rotate(rot, vec):
-    """
-    Rotate a 3D vector with the 3D rotation
-    """
-    other_q = torch.cat([vec, torch.zeros_like(vec[..., :1])], dim=-1)
-    return quat_imaginary(quat_mul(quat_mul(rot, other_q), quat_conjugate(rot)))
-
-
 def quat_inverse(x):
     """
     The inverse of the rotation
@@ -839,12 +783,12 @@ def transform_from_rotation_translation(r: Optional[torch.Tensor] = None, t: Opt
     return torch.cat([r, t], dim=-1)
 
 
-def transform_identity(shape: List[int]):
+def transform_identity(shape: Sequence[int]):
     """
     Identity transformation with given shape
     """
     r = quat_identity(shape)
-    t = torch.zeros(shape + [3])
+    t = torch.zeros(list(shape) + [3])
     return transform_from_rotation_translation(r, t)
 
 

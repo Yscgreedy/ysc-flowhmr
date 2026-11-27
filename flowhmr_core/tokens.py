@@ -22,6 +22,12 @@ from .sam3d_adapter import FEATURE_DIM
 CACHE_DIR = "flowhmr_tokens"
 KEY_VERSION = b"flowhmr-tokens-2"
 
+# The key is content-addressed, so a re-run reuses its file but a new clip never
+# overwrites an old one.  Without a budget the output folder grows for as long as
+# somebody keeps working, and nothing but the user ever removes a file.
+MAX_CACHED_FILES = 64
+MAX_CACHED_MB = 256
+
 FIELDS = ("tokens", "hand_boxes", "frames", "fps", "source", "created")
 
 
@@ -54,6 +60,39 @@ def save(path, tokens, hand_boxes, fps=30.0, source="sam3d", index=0):
         np.savez(handle, **payload)
     os.replace(temporary, path)
     return str(path)
+
+
+def trim(root, *, keep=MAX_CACHED_FILES, max_mb=MAX_CACHED_MB):
+    """Drop the oldest token files until the folder fits the file and size budget.
+
+    Called after a save, so the folder stays bounded without a background task.
+    A file another prompt is reading right now is already in memory by then.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        return 0
+    files = []
+    for path in root.glob("*.npz"):
+        if path.name.endswith(".part.npz"):
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        files.append((stat.st_mtime, stat.st_size, path))
+    files.sort()
+    total = sum(size for _, size, _ in files)
+    limit = max_mb * 1024 * 1024
+    removed = 0
+    while files and (len(files) > keep or total > limit):
+        _, size, path = files.pop(0)
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        total -= size
+        removed += 1
+    return removed
 
 
 def read(path, index=0):

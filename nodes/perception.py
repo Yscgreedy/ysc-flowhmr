@@ -344,10 +344,12 @@ class FlowHMRTokenCache:
                 sam3d.cpu()
         hand_pairs = torch.from_numpy(result["hand_boxes"])
         token_files.save(path, result["tokens"], hand_pairs)
+        pruned = token_files.trim(os.path.dirname(path))
         _support.free_memory()
         return (result["tokens"], hand_pairs,
                 f"cache miss | computed {len(frames)} frames | wrote {path} | "
-                f"hand_stride {hand_stride}")
+                f"hand_stride {hand_stride}"
+                + (f" | pruned {pruned} old file(s)" if pruned else ""))
 
 
 def _checkpoint(sam3d):

@@ -765,7 +765,7 @@ def quat_from_rotation_matrix(m):
 
 
 def quat_mul_norm(x, y):
-    """
+    r"""
     Combine two set of 3D rotations together using \**\* operator. The shape needs to be
     broadcastable
     """

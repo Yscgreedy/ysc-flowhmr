@@ -81,6 +81,7 @@
       "model": ["1", 0],
       "feature": ["11", 0],
       "steps": 20,
+      "solver": "euler",
       "cfg_scale": 1.0,
       "seed": 0,
       "batch_seeds": "",
@@ -102,6 +103,7 @@
       "model": ["20", 0],
       "feature": ["11", 0],
       "steps": 20,
+      "solver": "euler",
       "cfg_scale": 1.0,
       "seed": 0,
       "batch_seeds": "",
@@ -136,7 +138,12 @@
   },
   "15": {
     "class_type": "FlowHMRFloorAlign",
-    "inputs": {"motion": ["14", 0], "body": ["2", 0], "target_height": 0.0}
+    "inputs": {
+      "motion": ["14", 0],
+      "body": ["2", 0],
+      "target_height": 0.0,
+      "samples": 24
+    }
   },
   "16": {
     "class_type": "FlowHMRMotionToJoints",

@@ -483,6 +483,11 @@ Sole Level 全程不改 `trans`，踝世界位置变化 0.000000 mm，手指与 
 `ground` 的口径：它是「场景地板」，不是「脚的位置」——`Floor Align` 只移动身体不动它，`scale_body` 改身体也保留它，
 所以重设尺寸或浮空的片段接 `Floor Align(series)` 会被拉回原地面（本例 −5.9 cm），而不会跟着脚一起飘。
 
+`ground` 是 `motion` 字典里的键，不是独立连线：`Motion Metrics(floor_mode=motion)` 与 `Motion Sole Level` 直接读它，
+缺键时报 `motion is missing ground:` 并给出两条出路（先接 `Motion Foot Contact IK`，或把 `floor_mode` 改成 `fixed`），
+`rot6d` / `shapes` / `trans` 缺失同理报键名与产出它的节点。`Motion Concat` 只沿用 `motion_a` 的键——b 单独带的 `ground` 会丢，
+只有 a 带时它也不会跟着变长——这两种情况它往控制台打一行提示，拼接后要 `floor_mode=motion` 得重接一次 `Motion Foot Contact IK`。
+
 重投影把身体放在「人体像素高度 × 1.70 m 参考身高」推算的景深上，只做平移对齐、不做缩放对齐——
 一旦缩放到贴合包围盒，被测的尺度就被抵消了。所以 IoU 随 betas 单调变化，可以横向比。
 

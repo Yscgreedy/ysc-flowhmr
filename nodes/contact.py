@@ -2,7 +2,7 @@
 
 import torch
 
-from ..flowhmr_core import contact
+from ..flowhmr_core import contact, motionops
 
 CATEGORY = "YSC/FlowHMR/Postprocess"
 
@@ -12,8 +12,8 @@ class FlowHMRFootContactIK:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
+                "motion": ("FLOWHMR_MOTION", {"tooltip": "Decoded motion from FlowHMR Decode Latent (or Load Motion NPZ); the IK needs its rot6d, shapes and trans intact."}),
+                "body": ("FLOWHMR_BODY", {"tooltip": "SMPL-H body of that motion: reach and knee flex are solved against its rest skeleton, and the ground track against its skinned feet."}),
             },
             "optional": {
                 "release": ("FLOAT", {"default": 0.65, "min": 0.0, "max": 1.0, "step": 0.01,
@@ -41,6 +41,9 @@ class FlowHMRFootContactIK:
 
     def apply(self, motion, body, release=0.65, strength=1.0, plant=True, fix_skate=False,
               floor_mode="auto", floor_height=0.0, pelvis_drop=0.05, max_knee_flex=160.0):
+        motion = motionops.require_keys(
+            motion, ("rot6d", "shapes", "trans"),
+            hint="Motion Foot Contact IK solves a decoded motion: wire FlowHMR Decode Latent (or FlowHMR Load Motion NPZ) into motion")
         with torch.inference_mode():
             result, report = contact.apply_contact_ik(
                 motion, body, release=release, strength=strength, plant=plant, deskate=fix_skate,

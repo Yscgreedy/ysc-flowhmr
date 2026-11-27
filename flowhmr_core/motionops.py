@@ -31,6 +31,28 @@ FINGER_START = 22
 # Gross cap on each finger joint's total rotation, in MANO order:
 # index / middle / pinky / ring (MCP, PIP, DIP) then thumb (CMC, MCP, IP).
 FINGER_LIMITS_DEG = (100, 120, 100, 100, 120, 100, 100, 120, 100, 100, 120, 100, 70, 80, 90)
+# What the rest of the code would raise a bare KeyError over.
+GROUND_HINT = ("floor_mode 'motion' measures against the per-frame ground track Motion Foot Contact IK "
+               "writes: wire that node upstream, or set floor_mode to fixed")
+
+
+def require_keys(motion, keys, *, hint):
+    """Fail on the keys a caller is about to read, naming the ones that are gone.
+
+    The motion dict travels between nodes as a bare dict, so a pass that skipped an
+    upstream node otherwise surfaces as a KeyError from the middle of the arithmetic.
+    `hint` says which node puts the keys back.
+    """
+    missing = [key for key in keys if key not in motion]
+    if missing:
+        raise ValueError(f"motion is missing {','.join(missing)}: {hint}")
+    return motion
+
+
+def require_ground(motion):
+    """The per-frame support plane, or the two ways out of not having one."""
+    require_keys(motion, (GROUND_KEY,), hint=GROUND_HINT)
+    return motion[GROUND_KEY]
 
 
 def _filter_quats(quat, sigma_frames, radius, keep=None):

@@ -367,6 +367,18 @@ class FlowHMRMotionConcat:
         for key in motionops.DERIVED_KEYS:
             result.pop(key, None)
         result["fps"] = motion_a.get("fps", 30.0)
+        # The (B, T) ground track is walked only through motion_a's keys, so it
+        # arrives at motion_a's length or not at all.  The dict looks the same
+        # either way, and a later floor_mode 'motion' reads it, so say it out loud.
+        track = result.get(motionops.GROUND_KEY)
+        lost = None
+        if track is None and motionops.GROUND_KEY in motion_b:
+            lost = "motion_b's ground track was dropped"
+        elif track is not None and track.shape[1] != rot6d.shape[1]:
+            lost = "motion_a's ground track kept its own frame count"
+        if lost:
+            print(f"Motion Concat: {lost}: a later floor_mode 'motion' needs Motion Foot Contact IK "
+                  "on the concatenated clip")
         return (result,)
 
 

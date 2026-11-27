@@ -18,8 +18,8 @@ class FlowHMRMotionMetrics:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
+                "motion": ("FLOWHMR_MOTION", {"tooltip": "Decoded motion to measure; floor_mode 'motion' also reads the ground track Motion Foot Contact IK writes."}),
+                "body": ("FLOWHMR_BODY", {"tooltip": "SMPL-H body the motion was decoded with: skinning, bone lengths and the reprojection all read it."}),
             },
             "optional": {
                 "reference": ("FLOWHMR_MOTION",),
@@ -43,16 +43,16 @@ class FlowHMRMotionMetrics:
 
     def measure(self, motion, body, reference=None, floor_mode="auto", floor=0.0,
                 camera=None, intrinsics=None, segments=None, person=0, boxes=None):
-        body = body.to(motion["rot6d"].device)
+        motion = motionops.require_keys(
+            motion, ("rot6d", "shapes"),
+            hint="FlowHMR Decode Latent (or FlowHMR Load Motion NPZ) writes the motion this node measures")
         if floor_mode == "motion":
-            ground = motion.get("ground")
-            if ground is None:
-                raise ValueError("floor_mode 'motion' needs a ground track: run Foot Contact IK first")
-            plane = ground.float()
+            plane = motionops.require_ground(motion).float()
         elif floor_mode == "fixed":
             plane = float(floor)
         else:
             plane = None
+        body = body.to(motion["rot6d"].device)
         masks, person_boxes = None, boxes
         if segments is not None:
             index = int(person)

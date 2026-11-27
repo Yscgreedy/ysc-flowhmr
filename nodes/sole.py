@@ -1,6 +1,6 @@
 """Sole leveling node."""
 
-from ..flowhmr_core import sole
+from ..flowhmr_core import motionops, sole
 
 CATEGORY = "YSC/FlowHMR/Postprocess"
 
@@ -12,8 +12,8 @@ class FlowHMRSoleLevel:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
+                "motion": ("FLOWHMR_MOTION", {"tooltip": "Motion after Motion Foot Contact IK: its ground track is the plane the soles are levelled onto, and without one the clip floor is used."}),
+                "body": ("FLOWHMR_BODY", {"tooltip": "SMPL-H body of that motion: the heel and forefoot probes come from its LBS weights and rest shape."}),
             },
             "optional": {
                 "strength": ("FLOAT", {"default": 0.6, "min": 0.0, "max": 1.0, "step": 0.05,
@@ -31,6 +31,9 @@ class FlowHMRSoleLevel:
     CATEGORY = CATEGORY
 
     def apply(self, motion, body, strength=0.6, max_residual_deg=6.0, guard=True):
+        motion = motionops.require_keys(
+            motion, ("rot6d", "shapes"),
+            hint="Motion Sole Level levels a decoded motion: wire FlowHMR Decode Latent (or FlowHMR Load Motion NPZ) into motion")
         body = body.to(motion["rot6d"].device)
         leveled, metrics = sole.level_soles(motion, body, strength, max_residual_deg, guard)
         return (leveled, sole.report(metrics))

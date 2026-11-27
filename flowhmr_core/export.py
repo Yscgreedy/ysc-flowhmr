@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from .geometry import angle_axis_to_rotation_matrix, rotation_matrix_to_rot6d, rot6d_to_rotation_matrix
+from .motionops import TRANS_HINT, require_keys
 from .rig_names import PROFILES, bone_names
 from .smpl import JOINT_NAMES, rodrigues_to_axis_angle
 
@@ -51,18 +52,22 @@ def _conjugate(matrices):
     return yaw @ matrices @ yaw.transpose(-1, -2)
 
 
+def _root_track(motion):
+    """The root translation: 'trans' when a pass wrote one, else the decoded pelvis."""
+    trans = motion.get("trans")
+    if trans is not None:
+        return trans
+    return require_keys(motion, ("pelvis_world",), hint=TRANS_HINT)["pelvis_world"]
+
+
 def smplh_params(motion, body, index=0):
     """Extract one motion from the batch as SMPL-H parameters in metres/radians."""
     rot6d = motion["rot6d"][index]
     shapes = motion["shapes"]
     shapes = (shapes[0] if shapes.shape[0] == 1 else shapes[index])
-    trans = motion.get("trans")
-    if trans is None:
-        trans = motion["pelvis_world"][index]
-    else:
-        trans = trans[index]
-        if trans.shape[0] == 1:
-            trans = trans.expand(rot6d.shape[0], -1)
+    trans = _root_track(motion)[index]
+    if trans.shape[0] == 1:
+        trans = trans.expand(rot6d.shape[0], -1)
     matrices = _export_rotation(rot6d_to_rotation_matrix(rot6d))
     poses = rodrigues_to_axis_angle(matrices.reshape(-1, 3, 3)).reshape(matrices.shape[0], -1, 3)
     return {
@@ -185,7 +190,7 @@ def _identity_joints(motion, body, index):
     """FK on the body device: the motion may live on CUDA while the body is on CPU."""
     device = body.device
     return body.joints(motion["rot6d"][index:index + 1].to(device), motion["shapes"].to(device),
-                       motion["trans"][index:index + 1].to(device))
+                       _root_track(motion)[index:index + 1].to(device))
 
 
 def save_json(motion, body, path, fps=30.0, index=0, include_joints=True):

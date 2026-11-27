@@ -16,7 +16,7 @@ from scipy.ndimage import gaussian_filter1d
 from . import kinematics as K
 from .geometry import rot6d_to_rotation_matrix, rotation_matrix_to_rot6d
 from .lbs_function import blend_shapes
-from .motionops import DERIVED_KEYS, blend_rot6d
+from .motionops import DERIVED_KEYS, TRANS_HINT, blend_rot6d, require_keys
 
 # foot_contacts order is left ankle / left toe / right ankle / right toe.
 FOOT_POINTS = (7, 10, 8, 11)
@@ -241,6 +241,7 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
     acceleration and travel for no slip gain; the report carries the measured
     trade per clip.
     """
+    motion = require_keys(motion, ("trans",), hint=TRANS_HINT)
     rot6d = motion["rot6d"]
     dtype, device = rot6d.dtype, rot6d.device
     batch, frames = rot6d.shape[:2]

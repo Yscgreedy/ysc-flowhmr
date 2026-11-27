@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 import torch
 
+from ..flowhmr_core import motionops
 from ..flowhmr_core.smpl import JOINT_NAMES
 from . import _support
 
@@ -227,6 +228,7 @@ def _root_path(motion, index):
         if track.shape[0] == 1:
             track = track.expand(motion["rot6d"].shape[1], -1)
         return track.detach().cpu().numpy()
+    motion = motionops.require_keys(motion, ("pelvis_world",), hint=motionops.TRANS_HINT)
     return motion["pelvis_world"][index].detach().cpu().numpy()
 
 
@@ -248,6 +250,9 @@ def _plot_height(axes, motion, index):
 
 
 def _plot_contacts(axes, motion, index):
+    motion = motionops.require_keys(
+        motion, ("foot_contacts",),
+        hint="pick another channel, or wire FlowHMR Foot Contact IK so the contacts are computed")
     contacts = motion["foot_contacts"][index].detach().cpu().float().numpy()
     for column in range(contacts.shape[-1]):
         axes.plot(contacts[:, column], label=f"contact {column}")

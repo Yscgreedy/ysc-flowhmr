@@ -69,7 +69,11 @@ def _shaped_rest(body, shapes):
 def _translation(motion):
     trans = motion.get("trans")
     if trans is None:
-        return motion["pelvis_world"].to(torch.float64)
+        pelvis = motion.get("pelvis_world")
+        if pelvis is None:
+            raise ValueError("torso compose needs the root track: the motion has neither "
+                             "'trans' nor 'pelvis_world'")
+        return pelvis.to(torch.float64)
     trans = trans.to(torch.float64)
     frames = motion["rot6d"].shape[1]
     return trans.expand(-1, frames, -1) if trans.shape[1] == 1 else trans

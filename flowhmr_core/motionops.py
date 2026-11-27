@@ -34,6 +34,8 @@ FINGER_LIMITS_DEG = (100, 120, 100, 100, 120, 100, 100, 120, 100, 100, 120, 100,
 # What the rest of the code would raise a bare KeyError over.
 GROUND_HINT = ("floor_mode 'motion' measures against the per-frame ground track Motion Foot Contact IK "
                "writes: wire that node upstream, or set floor_mode to fixed")
+TRANS_HINT = ("this pass reads the root track: hand it the motion a decode produced, or keep 'trans' "
+              "through the node that dropped it")
 
 
 def require_keys(motion, keys, *, hint):

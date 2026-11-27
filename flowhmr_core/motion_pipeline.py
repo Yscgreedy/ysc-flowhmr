@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 
 from .compat import load_object
+from .motionops import require_keys
 from .config import LATENT_DIM, MOTION_COMPONENTS, NUM_JOINTS, load_config, validate_config
 
 # euler is upstream's configured default; the rest trade model calls for accuracy.
@@ -276,9 +277,12 @@ class FlowHMRModel:
         The result is (B, 1, 3): it broadcasts over frames and joints when the
         body model applies it, exactly like upstream's `trans` handling.
         """
+        motion = require_keys(motion, ("pelvis_world",),
+                              hint="this motion never went through a decode: it has no pelvis track")
         shapes = motion["shapes"]
         rest = body.j_template[None] + _blend_shapes(shapes.reshape(shapes.shape[0], -1).to(body.device), body.j_shapedirs)
-        trans = motion["pelvis_world"] - rest[:, 0:1, :].to(motion["pelvis_world"].device)
+        pelvis = motion["pelvis_world"]
+        trans = pelvis - rest[:, 0:1, :].to(pelvis.device)
         return {**motion, "shapes": shapes, "trans": trans}
 
 

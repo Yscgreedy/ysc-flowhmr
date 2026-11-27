@@ -183,7 +183,8 @@ class MotionConcatTest(unittest.TestCase):
         self.assertEqual(printed, "")
 
 
-EXPECTED_IO = {    "FlowHMRMotionMetrics": {
+EXPECTED_IO = {
+    "FlowHMRMotionMetrics": {
         "inputs": [
             ('required', 'motion', 'FLOWHMR_MOTION', {}),
             ('required', 'body', 'FLOWHMR_BODY', {}),

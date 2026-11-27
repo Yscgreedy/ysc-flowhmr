@@ -31,6 +31,11 @@ SMPL-H 蒙皮 → 接触/贴地修正 → 度量 → 导出/预览，全部在�
 
 ## 2 前置条件
 
+插件不需要任何外部可执行文件：不调用 ffmpeg 或子进程，视频帧以 ComfyUI 的 `IMAGE` 直接传进来。
+要准备的只有权重（2.1）、可选的第三方源码树（2.2）与 Python 包（2.3）。
+`examples/` 里的工作流还用到 VideoHelperSuite（`VHS_LoadVideo` / `VHS_VideoCombine`）与
+`PreviewAny`，装不装随意——插件本身不 import 它们。
+
 ### 2.1 权重放哪
 
 插件会向 ComfyUI 注册四个模型目录，都能在「模型」下拉里直接选。标「必装」的是最短链路要用的，

@@ -1,0 +1,351 @@
+"""VGGT-Omega bridge for source-camera estimation.
+
+VGGT ships as its own source tree; point `vggt_source` at the directory that
+contains the `vggt_omega` package.  Only the camera path is used here, so the
+depth head is dropped from the state dict and the camera head is kept off the
+device while the aggregator runs - that is what makes 1B parameters fit in
+8 GB alongside everything else.
+"""
+
+import math
+import sys
+from pathlib import Path
+
+import torch
+from PIL import Image
+
+IMAGE_RESOLUTION = 512
+MAX_CAMERA_FRAMES = 64
+CAMERA_FRAME_BUDGETS = (MAX_CAMERA_FRAMES, 48, 32, 16)
+
+
+def _import_vggt(source_dir):
+    source = Path(source_dir).expanduser().resolve()
+    if not (source / "vggt_omega").is_dir():
+        raise FileNotFoundError(f"vggt_source must contain the 'vggt_omega' package: {source}")
+    if str(source) not in sys.path:
+        sys.path.insert(0, str(source))
+    from vggt_omega.models import VGGTOmega
+    from vggt_omega.utils.pose_enc import encoding_to_camera
+    return VGGTOmega, encoding_to_camera
+
+
+class VGGTCameraModel:
+    def __init__(self, model, device, compact):
+        self.model = model
+        self.device = torch.device(device)
+        self.compact = compact
+
+    def activate(self, device):
+        target = torch.device(device)
+        if target == self.device:
+            return self
+        if self.compact:
+            if target.type == "cuda":
+                dtype = _vggt_dtype(target)
+                for module in self.model.aggregator.modules():
+                    if isinstance(module, (torch.nn.Linear, torch.nn.Conv2d)):
+                        module.to(device=target, dtype=dtype)
+                self.model.aggregator.to(target)
+                self.model.camera_head.to("cpu")
+            else:
+                self.model.to(target)
+        else:
+            self.model.to(target)
+        self.device = target
+        return self
+
+    def cpu(self):
+        return self.activate("cpu")
+
+
+def _vggt_dtype(device):
+    return torch.bfloat16 if device.type == "cuda" else torch.float32
+
+
+def load_vggt(source_dir, checkpoint, device="cpu", compact=True):
+    VGGTOmega, _ = _import_vggt(source_dir)
+    target = torch.device(device)
+    # Build on the meta device so the 4.3 GB checkpoint is the only copy in RAM.
+    with torch.device("meta"):
+        model = VGGTOmega(enable_depth=False, autocast=False).eval()
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+    model.load_state_dict({key: value for key, value in state.items()
+                           if not key.startswith("dense_head.")}, assign=True)
+    aggregator = model.aggregator
+    aggregator.cached_layer_indices = {aggregator.depth - 1}
+    if compact and target.type == "cuda":
+        dtype = _vggt_dtype(target)
+        # Only the layers autocast already runs in the lower dtype; keep the
+        # normalization, residual scales and tokens in float32.
+        for module in aggregator.modules():
+            if isinstance(module, (torch.nn.Linear, torch.nn.Conv2d)):
+                module.to(device=target, dtype=dtype)
+        aggregator.to(target)
+    else:
+        model.to(target)
+    model.cached_source = source_dir
+    return VGGTCameraModel(model, target, compact)
+
+
+def _preprocess_frames(frames, image_resolution=IMAGE_RESOLUTION):
+    """VGGT's balanced preprocessing on in-memory frames; the path loader needs PNGs."""
+    from torchvision import transforms as TF
+    from vggt_omega.utils.load_fn import (_balanced_target_shape,
+                                          _crop_to_supported_aspect_ratio,
+                                          _pad_images_to_common_size)
+
+    to_tensor = TF.ToTensor()
+    images, shapes = [], set()
+    arrays = (frames.clamp(0, 1) * 255.0).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+    for array in arrays:
+        image = _crop_to_supported_aspect_ratio(Image.fromarray(array, mode="RGB"))
+        width, height = image.size
+        target_h, target_w = _balanced_target_shape(height / max(width, 1), image_resolution, 16)
+        image = image.resize((target_w, target_h), Image.Resampling.BICUBIC)
+        tensor = to_tensor(image)
+        shapes.add((tensor.shape[1], tensor.shape[2]))
+        images.append(tensor)
+    if len(shapes) > 1:
+        images = _pad_images_to_common_size(images, shapes)
+    return torch.stack(images)
+
+
+def _predict_pose(camera_model, images):
+    model, device, compact = camera_model.model, camera_model.device, camera_model.compact
+    dtype = _vggt_dtype(device) if device.type == "cuda" else torch.float32
+    with torch.autocast("cuda", dtype=dtype, enabled=device.type == "cuda"):
+        tokens, patch_start = model.aggregator(images.unsqueeze(0))
+        # The camera head only reads the camera/register tokens of the last layer.
+        camera_tokens = tokens[-1][:, :, :patch_start].contiguous()
+    del tokens
+    head = model.camera_head
+    staged = compact and device.type == "cuda"
+    if staged:
+        torch.cuda.empty_cache()
+    try:
+        if staged:
+            head.to(device)
+        with torch.autocast(device.type, enabled=False):
+            return head([camera_tokens], patch_token_start=patch_start).float().cpu()
+    finally:
+        if staged:
+            head.to("cpu")
+
+
+def _yup_rotation(extrinsic):
+    """OpenCV cam<-world to the Y-up convention FlowHMR conditions on."""
+    count = extrinsic.shape[0]
+    matrix = torch.eye(4, dtype=extrinsic.dtype)
+    matrix = matrix.unsqueeze(0).repeat(count, 1, 1)
+    matrix[:, :3, :4] = extrinsic
+    flip = torch.eye(4, dtype=extrinsic.dtype)
+    flip[1, 1] = -1
+    flip[2, 2] = -1
+    return (matrix @ flip)[:, :3, :3]
+
+
+def _slerp_expand(rotation, picks, total):
+    """Fill sampled camera rotations with slerp instead of a staircase.
+
+    Nearest-neighbour repeats make every unsampled frame reuse the previous
+    rotation, so interval > 1 feeds the MMDiT a square-wave camera signal and
+    the world trajectory jitters at every sample boundary.
+    """
+    if len(picks) == total:
+        return rotation
+    if len(picks) == 1:
+        return rotation.expand(total, 3, 3)
+    from scipy.spatial.transform import Rotation, Slerp
+
+    index = torch.as_tensor(picks)
+    target = torch.arange(total).clamp(min=picks[0], max=picks[-1])
+    track = Slerp(index.numpy(), Rotation.from_matrix(rotation.double().numpy()))
+    filled = track(target.numpy()).as_matrix()
+    return torch.from_numpy(filled).to(rotation.dtype)
+
+
+def _is_static(rotation, valid=None, tolerance=1e-3):
+    """True when every frame keeps the first rotation to within `tolerance` radians."""
+    if rotation.shape[0] < 2:
+        return True
+    relative = rotation @ rotation[0].transpose(-1, -2)
+    angle = torch.acos(((relative.diagonal(dim1=-2, dim2=-1).sum(-1) - 1.0) * 0.5).clamp(-1.0, 1.0))
+    if valid is not None:
+        angle = angle[torch.as_tensor(valid).bool()]
+    return angle.numel() == 0 or float(angle.max()) <= tolerance
+
+
+def validate_camera(rotation):
+    """Per-frame rotation check -> (valid (T,) bool, report).
+
+    Upstream throws away a whole track whose rotations are not orthonormal with
+    det +1 (multishot/camera.py).  A per-frame mask is safer here: one broken
+    VGGT sample then costs that frame's camera move instead of the clip.
+    """
+    rotation = torch.as_tensor(rotation, dtype=torch.float32)
+    if rotation.dim() != 3 or tuple(rotation.shape[1:]) != (3, 3):
+        raise ValueError(f"camera rotation must be (T,3,3), got {tuple(rotation.shape)}")
+    total = rotation.shape[0]
+    identity = torch.eye(3, dtype=rotation.dtype, device=rotation.device)
+    finite = torch.isfinite(rotation).flatten(1).all(1)
+    # Feed the identity where the values are not finite so the determinant stays
+    # meaningful; those frames are already failed by `finite`.
+    clean = torch.where(finite.view(-1, 1, 1), rotation, identity)
+    orthonormal = (clean @ clean.transpose(1, 2) - identity).abs().flatten(1).amax(1) <= 1e-5
+    determinant = torch.linalg.det(clean.double())
+    handed = (determinant - 1.0).abs() <= 1e-5
+    valid = finite & orthonormal & handed
+    reasons = []
+    for index in torch.nonzero(~valid).flatten().tolist():
+        if not bool(finite[index]):
+            reasons.append(f"frame {index}: non-finite values")
+        elif not bool(orthonormal[index]):
+            error = float((clean[index] @ clean[index].T - identity).abs().amax())
+            reasons.append(f"frame {index}: not orthonormal, max |R R^T - I| = {error:.2e}")
+        else:
+            reasons.append(f"frame {index}: det = {float(determinant[index]):.6f}, expected +1")
+    summary = f"{total - int(valid.sum())}/{total} camera rotations invalid"
+    if not reasons:
+        return valid, summary
+    return valid, summary + ": " + "; ".join(reasons[:4]) + (" ..." if len(reasons) > 4 else "")
+
+
+@torch.inference_mode()
+def estimate_camera(camera_model, frames, interval=1, image_resolution=IMAGE_RESOLUTION):
+    """frames: BCHW float 0..1 -> per-frame rotation, intrinsics, validity mask, and the picks."""
+    _, encoding_to_camera = _import_vggt(camera_model.model.cached_source)
+    total = int(frames.shape[0])
+    height, width = int(frames.shape[-2]), int(frames.shape[-1])
+    # VGGT attends over every sampled frame at once, so the cost is quadratic in
+    # the sample count and an 8 GB card cannot hold the full budget.  Walk the
+    # budget down instead of failing, and let the slerp fill the gaps.
+    ladder = CAMERA_FRAME_BUDGETS if camera_model.device.type == "cuda" else CAMERA_FRAME_BUDGETS[:1]
+    for position, budget in enumerate(ladder):
+        stride = max(int(interval), math.ceil(total / budget))
+        picks = list(range(0, total, stride))
+        if picks[-1] != total - 1:
+            picks.append(total - 1)  # slerp cannot extrapolate past the last sample
+        images = _preprocess_frames(frames[picks], image_resolution).to(camera_model.device)
+        try:
+            pose = _predict_pose(camera_model, images)
+            break
+        except torch.cuda.OutOfMemoryError:
+            del images
+            torch.cuda.empty_cache()
+            if position + 1 == len(ladder):
+                raise
+            print(f"  [vggt] camera pass out of memory on {len(picks)} frames; "
+                  f"retrying at {ladder[position + 1]}")
+
+    resolution = (int(images.shape[-2]), int(images.shape[-1]))
+    extrinsic, intrinsic = encoding_to_camera(pose, (height, width))
+    extrinsic = extrinsic[0] if extrinsic.ndim == 4 else extrinsic
+    intrinsic = intrinsic[0] if intrinsic.ndim == 4 else intrinsic
+    rotation = _yup_rotation(extrinsic.detach().float().cpu())
+    sampled_valid, sampled_report = validate_camera(rotation)
+    if not bool(sampled_valid.all()):
+        print(f"  [vggt] {sampled_report}")
+
+    good = torch.nonzero(sampled_valid, as_tuple=False).flatten().tolist()
+    if len(good) == len(picks):
+        expanded_rotation = _slerp_expand(rotation, picks, total)
+    elif len(good) >= 2:
+        expanded_rotation = _slerp_expand(rotation[good], [picks[i] for i in good], total)
+    elif len(good) == 1:
+        expanded_rotation = rotation[good[0]:good[0] + 1].expand(total, 3, 3).clone()
+    else:
+        expanded_rotation = torch.eye(3, dtype=rotation.dtype).repeat(total, 1, 1)
+
+    frame_index = torch.tensor(picks)
+    # A frame is only as good as the sample it was interpolated from.
+    nearest = (torch.searchsorted(frame_index, torch.arange(total), right=True) - 1).clamp(0, len(picks) - 1)
+    valid = sampled_valid[nearest]
+    quality = "ok" if bool(valid.all()) else f"{int((~valid).sum())}/{total} frames failed the rotation check"
+    return {
+        "rotation": expanded_rotation,
+        "intrinsic": intrinsic.detach().float().cpu()[0],
+        "frame_index": frame_index,
+        "sampled": rotation,
+        "valid": valid,
+        "quality": quality,
+        "frames": total,
+        "budget": budget,
+        "resolution": resolution,
+    }
+
+
+def static_camera(frames):
+    """Identity rotation for every frame: the upstream default, with every frame valid.
+
+    Frame count alone says nothing about the image, so no intrinsic is attached.
+    """
+    count = int(frames)
+    return {"rotation": torch.eye(3).repeat(count, 1, 1),
+            "frame_index": torch.arange(count),
+            "valid": torch.ones(count, dtype=torch.bool)}
+
+
+def camera_report(camera):
+    """One-line summary of what a camera estimate actually used."""
+    rotation = torch.as_tensor(camera["rotation"]).float()
+    valid = camera.get("valid")
+    sampled = int(camera.get("sampled", rotation).shape[0])
+    parts = [f"{int(rotation.shape[0])} frames, {sampled} camera samples"]
+    resolution = camera.get("resolution")
+    if resolution is not None:
+        height, width = (int(value) for value in resolution)
+        parts.append(f"at {width}x{height}")
+    intrinsic = camera.get("intrinsic")
+    if intrinsic is None:
+        parts.append("no intrinsic")
+    else:
+        intrinsic = torch.as_tensor(intrinsic).float()
+        parts.append(f"fx={float(intrinsic[0, 0]):.1f} fy={float(intrinsic[1, 1]):.1f}")
+    parts.append("static camera" if _is_static(rotation, valid) else "moving camera")
+    invalid = 0 if valid is None else int((~torch.as_tensor(valid).bool()).sum())
+    if invalid:
+        parts.append(f"{invalid} invalid frames replaced by the first")
+    budget = camera.get("budget")
+    if budget is not None and int(budget) < MAX_CAMERA_FRAMES:
+        parts.append(f"fell back to {int(budget)} samples after out of memory")
+    else:
+        parts.append("no fallback")
+    return ", ".join(parts)
+
+
+def camera_conditioning(camera):
+    """FLOWHMR_CAMERA dict -> the (T,9) camera input plus a one-line report.
+
+    An invalid frame would hand NaN to the attention block and poison the whole
+    clip, so it repeats the first rotation: that only costs that frame's move.
+    """
+    rotation = torch.as_tensor(camera["rotation"]).float()
+    valid = camera.get("valid")
+    replaced = 0
+    if valid is not None:
+        valid = torch.as_tensor(valid).bool()
+        replaced = int((~valid).sum())
+        if replaced:
+            rotation = torch.where(valid.view(-1, 1, 1), rotation, rotation[0])
+    report = f"{rotation.shape[0]} frames, {replaced} invalid replaced by the first"
+    return camera_feature(rotation), report
+
+
+def camera_feature(rotations):
+    """Rotation relative to the first frame, flattened to the 9 values the MMDiT reads.
+
+    Absolute rotations carry whatever world axes VGGT picked; training
+    conditioned on R_t @ R_0.T (compute_camera_features), so passing the raw
+    matrices would hand the model a fixed offset it never saw.
+    """
+    rotations = rotations.float()
+    relative = rotations @ rotations[0].transpose(-1, -2)
+    return relative.reshape(rotations.shape[0], 9)
+
+
+def intrinsic_from_image(image):
+    """Default intrinsics from a frame tensor (..., H, W): diagonal focal, as upstream."""
+    height, width = image.shape[-2:]
+    focal = math.hypot(float(height), float(width))
+    return torch.tensor([[focal, 0.0, width / 2], [0.0, focal, height / 2], [0.0, 0.0, 1.0]])

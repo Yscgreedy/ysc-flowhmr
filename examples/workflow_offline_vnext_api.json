@@ -1,0 +1,360 @@
+{
+ "1": {
+  "class_type": "VHS_LoadVideo",
+  "inputs": {
+   "video": "rose_hf_48f.mp4",
+   "force_rate": 0,
+   "custom_width": 0,
+   "custom_height": 0,
+   "frame_load_cap": 48,
+   "skip_first_frames": 0,
+   "select_every_nth": 1,
+   "format": "None"
+  }
+ },
+ "2": {
+  "class_type": "YOLOXLoader",
+  "inputs": {
+   "checkpoint": "yolox_l.pth",
+   "device": "auto",
+   "bn_mode": "running"
+  }
+ },
+ "3": {
+  "class_type": "FlowHMRPersonDetections",
+  "inputs": {
+   "detector": [
+    "2",
+    0
+   ],
+   "image": [
+    "1",
+    0
+   ],
+   "score_threshold": 0.35,
+   "iou_threshold": 0.45,
+   "input_size": 640
+  }
+ },
+ "4": {
+  "class_type": "FlowHMRPersonTracker",
+  "inputs": {
+   "detections": [
+    "3",
+    0
+   ],
+   "high_threshold": 0.5,
+   "low_threshold": 0.1,
+   "iou_threshold": 0.3,
+   "max_age": 30,
+   "select": "longest",
+   "index": 0
+  }
+ },
+ "5": {
+  "class_type": "SAM2Loader",
+  "inputs": {
+   "checkpoint": "sam2\\sam2.1_hiera_small.pt",
+   "device": "auto"
+  }
+ },
+ "6": {
+  "class_type": "FlowHMRSAM2Segment",
+  "inputs": {
+   "sam2": [
+    "5",
+    0
+   ],
+   "image": [
+    "1",
+    0
+   ],
+   "detections": [
+    "3",
+    0
+   ],
+   "anchor_frame": -1,
+   "people": 0,
+   "precision": "bfloat16"
+  }
+ },
+ "7": {
+  "class_type": "FlowHMRIntrinsics",
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ],
+   "mode": "auto_focal",
+   "horizontal_fov": 60
+  }
+ },
+ "8": {
+  "class_type": "SMPLHBodyLoader",
+  "inputs": {
+   "variant": "auto",
+   "device": "auto"
+  }
+ },
+ "10": {
+  "class_type": "FlowHMRLoadMotionNPZ",
+  "inputs": {
+   "filename": "rose_stage3_hamer.npz",
+   "fps": 0,
+   "index": 0,
+   "body": [
+    "8",
+    0
+   ]
+  }
+ },
+ "11": {
+  "class_type": "FlowHMRFloorAlign",
+  "inputs": {
+   "motion": [
+    "10",
+    0
+   ],
+   "body": [
+    "8",
+    0
+   ],
+   "target_height": 0,
+   "samples": 24,
+   "mode": "median"
+  }
+ },
+ "12": {
+  "class_type": "FlowHMRFootContactIK",
+  "inputs": {
+   "motion": [
+    "11",
+    0
+   ],
+   "body": [
+    "8",
+    0
+   ],
+   "release": 0.65,
+   "strength": 1,
+   "plant": true,
+   "fix_skate": false,
+   "floor_mode": "fixed",
+   "floor_height": 0,
+   "pelvis_drop": 0.05,
+   "max_knee_flex": 160
+  }
+ },
+ "13": {
+  "class_type": "FlowHMRSoleLevel",
+  "inputs": {
+   "motion": [
+    "12",
+    0
+   ],
+   "body": [
+    "8",
+    0
+   ],
+   "strength": 0.6,
+   "max_residual_deg": 6,
+   "guard": true
+  }
+ },
+ "14": {
+  "class_type": "FlowHMRMotionMetrics",
+  "inputs": {
+   "motion": [
+    "13",
+    0
+   ],
+   "body": [
+    "8",
+    0
+   ],
+   "floor_mode": "motion",
+   "floor": 0,
+   "intrinsics": [
+    "7",
+    0
+   ],
+   "segments": [
+    "6",
+    0
+   ],
+   "person": 0
+  }
+ },
+ "15": {
+  "class_type": "FlowHMRMotionFilter",
+  "inputs": {
+   "motion": [
+    "13",
+    0
+   ],
+   "sigma_seconds": 0.12,
+   "finger_sigma_seconds": -1,
+   "protect_contact": true,
+   "contact_threshold": 0.5,
+   "body": [
+    "8",
+    0
+   ]
+  }
+ },
+ "16": {
+  "class_type": "FlowHMRFloorAlign",
+  "inputs": {
+   "motion": [
+    "15",
+    0
+   ],
+   "body": [
+    "8",
+    0
+   ],
+   "target_height": 0,
+   "samples": 24,
+   "mode": "series"
+  }
+ },
+ "17": {
+  "class_type": "FlowHMRExportNPZ",
+  "inputs": {
+   "motion": [
+    "16",
+    0
+   ],
+   "body": [
+    "8",
+    0
+   ],
+   "filename": "offline_vnext",
+   "index": 0
+  }
+ },
+ "18": {
+  "class_type": "FlowHMRLoadMotionNPZ",
+  "inputs": {
+   "filename": [
+    "17",
+    0
+   ],
+   "fps": 0,
+   "index": 0,
+   "body": [
+    "8",
+    0
+   ]
+  }
+ },
+ "19": {
+  "class_type": "FlowHMRMotionMetrics",
+  "inputs": {
+   "motion": [
+    "18",
+    0
+   ],
+   "body": [
+    "8",
+    0
+   ],
+   "reference": [
+    "13",
+    0
+   ],
+   "floor_mode": "motion",
+   "floor": 0,
+   "intrinsics": [
+    "7",
+    0
+   ],
+   "segments": [
+    "6",
+    0
+   ],
+   "person": 0
+  }
+ },
+ "30": {
+  "class_type": "PreviewAny",
+  "inputs": {
+   "source": [
+    "10",
+    1
+   ]
+  }
+ },
+ "31": {
+  "class_type": "PreviewAny",
+  "inputs": {
+   "source": [
+    "12",
+    1
+   ]
+  }
+ },
+ "32": {
+  "class_type": "PreviewAny",
+  "inputs": {
+   "source": [
+    "13",
+    1
+   ]
+  }
+ },
+ "33": {
+  "class_type": "PreviewAny",
+  "inputs": {
+   "source": [
+    "14",
+    0
+   ]
+  }
+ },
+ "34": {
+  "class_type": "PreviewAny",
+  "inputs": {
+   "source": [
+    "15",
+    1
+   ]
+  }
+ },
+ "35": {
+  "class_type": "PreviewAny",
+  "inputs": {
+   "source": [
+    "16",
+    2
+   ]
+  }
+ },
+ "36": {
+  "class_type": "PreviewAny",
+  "inputs": {
+   "source": [
+    "17",
+    0
+   ]
+  }
+ },
+ "37": {
+  "class_type": "PreviewAny",
+  "inputs": {
+   "source": [
+    "18",
+    1
+   ]
+  }
+ },
+ "38": {
+  "class_type": "PreviewAny",
+  "inputs": {
+   "source": [
+    "19",
+    0
+   ]
+  }
+ }
+}

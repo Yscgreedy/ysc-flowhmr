@@ -1,0 +1,13 @@
+# torch / torchvision come from ComfyUI itself.
+# numpy, scipy, einops, PyYAML, Pillow and tqdm are installed by ComfyUI as well;
+# they are listed here so every import the plugin makes is traceable.
+numpy
+scipy
+einops
+PyYAML
+Pillow
+matplotlib
+opencv-python
+# The SAM 2.1 nodes also need the official `sam2` package, installed from the
+# SAM 2 release next to `sam2.1_hiera_small.pt`.
+# `flash_attn` is optional: without it the vendored attention uses torch SDPA.

@@ -1,0 +1,18 @@
+# Python bytecode and packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# Local run artifacts
+*.log
+*.tmp
+*.bak
+*~
+build/
+dist/
+
+# Local outputs (the nodes write into ComfyUI/output, never into the plugin)
+output/
+tests/test_out/

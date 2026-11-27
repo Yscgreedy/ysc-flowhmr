@@ -1,0 +1,221 @@
+"""SAM 2.1 segmentation nodes: identity that survives two people crossing."""
+
+import numpy as np
+import torch
+
+from ..flowhmr_core import body_boxes, paths as core_paths, sam2_adapter
+from . import _cache, _support
+
+CATEGORY = "YSC/FlowHMR/Perception"
+PALETTE = ((0.20, 1.00, 0.35), (0.30, 0.55, 1.00), (1.00, 0.65, 0.15),
+           (1.00, 0.30, 0.55), (0.65, 0.35, 1.00), (0.20, 0.95, 0.95))
+
+
+class SAM2Loader:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "checkpoint": (_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.SAM2_CKPT),),
+                "device": (list(_support.DEVICES), {"default": "auto"}),
+            },
+        }
+
+    RETURN_TYPES = ("FLOWHMR_SAM2", "STRING")
+    RETURN_NAMES = ("sam2", "report")
+    FUNCTION = "load"
+    CATEGORY = CATEGORY
+
+    def load(self, checkpoint, device):
+        path = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.SAM2_CKPT)
+        path = _support.require(path, f"SAM 2.1 checkpoint not found under models/{core_paths.FOLDER_PERCEPTION}")
+        target = _support.torch_device(device)
+        key = ("sam2", path, str(target))
+        model = _cache.get(key) or _cache.put(key, sam2_adapter.load_predictor(path, target))
+        return (model, f"sam 2.1 | {path} | {target}")
+
+
+class FlowHMRSAM2Segment:
+    """Propagate one box per person from an anchor frame; keeps ids through a crossing."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "sam2": ("FLOWHMR_SAM2",),
+                "image": ("IMAGE",),
+                "detections": ("FLOWHMR_DETECTIONS",),
+                "anchor_frame": ("INT", {"default": -1, "min": -1, "max": 4095, "step": 1,
+                                         "tooltip": "-1 picks the opening frame where the people are furthest apart."}),
+                "people": ("INT", {"default": 0, "min": 0, "max": len(PALETTE), "step": 1,
+                                   "tooltip": "0 keeps every person found in the opening frames, up to the limit."}),
+                "precision": ([ "bfloat16", "float32" ], {"default": "bfloat16"}),
+            },
+            "optional": {
+                "offload_after": ("BOOLEAN", {"default": False,
+                                              "tooltip": "Move SAM 2.1 weights back to CPU after segmentation."}),
+            },
+        }
+
+    RETURN_TYPES = ("FLOWHMR_SEGMENTS", "STRING")
+    RETURN_NAMES = ("segments", "report")
+    FUNCTION = "segment"
+    CATEGORY = CATEGORY
+
+    def segment(self, sam2, image, detections, anchor_frame, people, precision, offload_after=False):
+        frames = _support.image_to_frames(image)
+        count = min(len(frames), len(detections))
+        boxes_by_frame = [detections[index]["boxes"].detach().cpu().numpy() for index in range(count)]
+        wanted = int(people) or _people(boxes_by_frame)
+        anchor = int(anchor_frame) if anchor_frame >= 0 else _auto_anchor(boxes_by_frame, wanted)
+        anchor = min(max(anchor, 0), count - 1)
+        prompts = _prompts(boxes_by_frame[anchor], wanted)
+        if len(prompts) == 0:
+            raise RuntimeError(f"no person detected on frame {anchor}: nothing to segment")
+        if len(prompts) > sam2_adapter.MAX_PEOPLE:
+            raise RuntimeError(f"{len(prompts)} people asked for, the limit is {sam2_adapter.MAX_PEOPLE}")
+        target = getattr(sam2, "device", _support.torch_device("auto"))
+        if str(target) == "cpu":
+            target = _support.torch_device("auto")
+        sam2.to(target)
+        try:
+            segments = sam2_adapter.segment_with_fallback(sam2, frames, anchor, prompts, precision)
+        finally:
+            if offload_after:
+                sam2.to("cpu")
+                _support.free_memory()
+        guard = sam2_adapter.guard_collisions(segments)
+        segments["detection_boxes"] = boxes_by_frame[anchor]
+        lines = [f"people {len(prompts)} | anchor {segments['anchor']}/{count} | "
+                 f"size {segments['width']}x{segments['height']} | {segments['precision']} | "
+                 f"worst overlap {guard['worst_iou']:.2f}/{guard['worst_cover']:.2f}"]
+        for index in range(len(prompts)):
+            covered = int(segments["areas"][index].sum())
+            lines.append(f"  person {index}: prompt {[round(float(v), 1) for v in prompts[index]]} "
+                         f"visible {int((segments['areas'][index] > 0).sum())}/{count} frames, "
+                         f"{covered / 1e6:.2f} Mpx total")
+        return (segments, "\n".join(lines))
+
+
+class FlowHMRMaskBodyBoxes:
+    """Turn one person's SAM 2.1 masks into body-sized crops the estimator can use."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "segments": ("FLOWHMR_SEGMENTS",),
+                "person": ("INT", {"default": 0, "min": 0, "max": len(PALETTE) - 1, "step": 1}),
+            },
+            "optional": {
+                "detector_boxes": ("FLOWHMR_BOXES", {"tooltip": "Tracked boxes for this person; unioned into reliable frames."}),
+            },
+        }
+
+    RETURN_TYPES = ("FLOWHMR_BOXES", "STRING")
+    RETURN_NAMES = ("boxes", "report")
+    FUNCTION = "build"
+    CATEGORY = CATEGORY
+
+    def build(self, segments, person, detector_boxes=None):
+        index = int(person)
+        if index >= segments["areas"].shape[0]:
+            raise IndexError(f"segments hold {segments['areas'].shape[0]} people, cannot take person {index}")
+        _annotate(segments)
+        result = body_boxes.build(segments["mask_boxes"][index], segments["reliable"][index],
+                                  None if detector_boxes is None else detector_boxes.detach().cpu().numpy())
+        boxes = np.array(result.boxes, dtype=np.float32, copy=True)
+        if not result.ready.any():
+            raise RuntimeError(f"person {index} never reached a reliable full-body frame; "
+                               "try another anchor frame or drop the SAM 2 path for this clip")
+        ready = np.flatnonzero(result.ready)
+        boxes[: ready[0]] = boxes[ready[0]]
+        report = (f"{body_boxes.summarize(result)} | anchor {segments['anchor']} | "
+                  f"masks {body_boxes.BODY_POLICY_VERSION}")
+        return (torch.from_numpy(boxes), report)
+
+
+class FlowHMRMaskOverlay:
+    """Tint one person's mask over the frames, to check identity before sampling."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "segments": ("FLOWHMR_SEGMENTS",),
+                "image": ("IMAGE",),
+                "person": ("INT", {"default": 0, "min": 0, "max": len(PALETTE) - 1, "step": 1}),
+                "alpha": ("FLOAT", {"default": 0.45, "min": 0.0, "max": 1.0, "step": 0.05}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    FUNCTION = "draw"
+    CATEGORY = "YSC/FlowHMR/Visualize"
+
+    def draw(self, segments, image, person, alpha):
+        _annotate(segments)
+        frames = _support.image_to_frames(image)
+        colour = np.asarray(PALETTE[int(person) % len(PALETTE)], dtype=np.float32)
+        result = []
+        for frame in range(min(len(frames), segments["frames"])):
+            canvas = frames[frame].astype(np.float32) / 255.0
+            mask = sam2_adapter.frame_mask(segments, int(person), frame)
+            canvas[mask] = canvas[mask] * (1.0 - alpha) + colour * alpha
+            box = segments["mask_boxes"][int(person), frame]
+            if np.isfinite(box).all():
+                _outline(canvas, box, colour)
+            result.append(np.clip(canvas * 255.0, 0, 255).astype(np.uint8))
+        return (_support.frames_to_image(result),)
+
+
+def _outline(canvas, box, colour):
+    height, width = canvas.shape[:2]
+    left, top, right, bottom = [int(round(value)) for value in box]
+    left, top = max(left, 0), max(top, 0)
+    right, bottom = min(right, width), min(bottom, height)
+    if right <= left or bottom <= top:
+        return
+    thickness = max(1, min(height, width) // 400)
+    canvas[top:top + thickness, left:right] = colour
+    canvas[bottom - thickness:bottom, left:right] = colour
+    canvas[top:bottom, left:left + thickness] = colour
+    canvas[top:bottom, right - thickness:right] = colour
+
+
+def _annotate(segments):
+    """Cache the two derived arrays on the segments dict for the next node."""
+    if "reliable" in segments:
+        return
+    segments["foreign"] = sam2_adapter.foreign_fraction(segments)
+    segments["reliable"] = sam2_adapter.reliability(segments, segments["foreign"])
+
+
+def _people(boxes_by_frame):
+    counts = [len(boxes) for boxes in boxes_by_frame[:24]] or [0]
+    return max(1, min(max(counts), sam2_adapter.MAX_PEOPLE))
+
+
+def _auto_anchor(boxes_by_frame, people):
+    best, best_score = 0, -1.0
+    for frame, boxes in enumerate(boxes_by_frame[:24]):
+        if len(boxes) < people:
+            continue
+        picked = _prompts(boxes, people)
+        score = (min(sam2_adapter.separation(picked[i], picked[j])
+                     for i in range(len(picked)) for j in range(i + 1, len(picked)))
+                 if len(picked) > 1 else 1.0)
+        if score > best_score:
+            best, best_score = frame, score
+    return best
+
+
+def _prompts(boxes, people):
+    boxes = np.asarray(boxes, dtype=np.float32)
+    if len(boxes) == 0:
+        return []
+    if len(boxes) > people:
+        area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+        boxes = boxes[np.argsort(-area)[:people]]
+    return boxes[np.argsort(boxes[:, 0])]

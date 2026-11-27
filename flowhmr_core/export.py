@@ -1,0 +1,387 @@
+"""Motion writers: SMPL-H NPZ, joints JSON/CSV, and a skeleton GLB, plus the
+NPZ reader that makes the export a round trip.
+
+The upstream desktop app negotiates FBX, VMD and VRMA through the Autodesk and
+MMD runtimes.  Inside ComfyUI the useful interchange formats are the raw SMPL-H
+parameters (NPZ), plain joint data (JSON/CSV), and a self-contained animated GLB
+that any glTF viewer can open.
+"""
+
+import json
+import struct
+from pathlib import Path
+
+import numpy as np
+
+import torch
+
+from .geometry import angle_axis_to_rotation_matrix, rotation_matrix_to_rot6d, rot6d_to_rotation_matrix
+from .rig_names import PROFILES, bone_names
+from .smpl import JOINT_NAMES, rodrigues_to_axis_angle
+
+# FlowHMR predicts in a left-handed frame (+X left, +Y up, +Z forward).  Every
+# exporter turns the result 180 degrees about Y, which is what the desktop app
+# does before writing npz/FBX, so files stay interchangeable with it.
+YAW_180 = np.asarray([-1.0, 1.0, -1.0], dtype=np.float32)
+
+
+def _yaw_matrix(device, dtype):
+    return torch.diag(torch.tensor([-1.0, 1.0, -1.0], device=device, dtype=dtype))
+
+
+def _export_rotation(matrices):
+    """Turn the root 180 degrees about Y for the SMPL parameter files.
+
+    This is the desktop app's convention: the root rotation composes with the
+    yaw and the translation is rotated, so the npz it writes matches theirs.
+    """
+    yaw = _yaw_matrix(matrices.device, matrices.dtype)
+    root = yaw @ matrices[:, 0]
+    return torch.cat([root[:, None], matrices[:, 1:]], dim=1)
+
+
+def _conjugate(matrices):
+    """Same yaw applied to every joint, as a change of basis: Y R Y^T.
+
+    The skinned GLB needs this instead of the composition above: the mesh and
+    the rest skeleton are rotated too, so a conjugated rotation keeps
+    Y * (LBS result) exactly equal to the LBS of the rotated mesh.
+    """
+    yaw = _yaw_matrix(matrices.device, matrices.dtype)
+    return yaw @ matrices @ yaw.transpose(-1, -2)
+
+
+def smplh_params(motion, body, index=0):
+    """Extract one motion from the batch as SMPL-H parameters in metres/radians."""
+    rot6d = motion["rot6d"][index]
+    shapes = motion["shapes"]
+    shapes = (shapes[0] if shapes.shape[0] == 1 else shapes[index])
+    trans = motion.get("trans")
+    if trans is None:
+        trans = motion["pelvis_world"][index]
+    else:
+        trans = trans[index]
+        if trans.shape[0] == 1:
+            trans = trans.expand(rot6d.shape[0], -1)
+    matrices = _export_rotation(rot6d_to_rotation_matrix(rot6d))
+    poses = rodrigues_to_axis_angle(matrices.reshape(-1, 3, 3)).reshape(matrices.shape[0], -1, 3)
+    return {
+        "poses": poses.detach().cpu().numpy().astype(np.float32),
+        "betas": shapes.reshape(-1)[: body.num_betas].detach().cpu().numpy().astype(np.float32),
+        "trans": (trans * torch.tensor(YAW_180, device=trans.device)).detach().cpu().numpy().astype(np.float32),
+    }
+
+
+def save_npz(motion, body, path, fps=30.0, index=0):
+    """SMPL-H npz with the same keys the desktop app writes, so either end can read it.
+
+    `rot6d` rides along beside `poses`: axis-angle cannot hold the network's
+    un-normalised 6D vector, and the re-orthonormalisation a reader would have to
+    do costs a per-frame wobble that shows up in slip and jitter.  Keeping the
+    raw rotation is what makes read(write(x)) give back x bit for bit.
+    """
+    params = smplh_params(motion, body, index)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    reference = str(motion.get("body_reference", body.variant))
+    payload = {
+        "poses": params["poses"],
+        "betas": params["betas"],
+        "trans": params["trans"],
+        "Rh": params["poses"][:, 0, :],
+        "mocap_framerate": np.int64(round(float(fps))),
+        "num_frames": np.int64(params["poses"].shape[0]),
+        "gender": np.array(reference),
+        "body_reference": np.array(reference),
+        "fps": np.float32(fps),
+        "joint_names": np.array(JOINT_NAMES),
+        "rot6d": motion["rot6d"][index].detach().cpu().numpy().astype(np.float32),
+    }
+    for name in ("foot_contacts", "local_joints_positions", "smooth_root_pos", "pelvis_world", "ground"):
+        if name in motion:
+            payload[name] = motion[name][index].detach().cpu().numpy().astype(np.float32)
+    np.savez(path, **payload)
+    return str(path)
+
+
+def read_npz(path, index=0, fps=0.0):
+    """Inverse of save_npz: a motion dict from an SMPL-H npz, plus its summary.
+
+    The writer yaws the root 180 degrees about Y and rotates the translation the
+    same way; both are their own inverse, so the file is undone in two steps.
+    Files from other tools only carry `poses`, so that path stays: it costs one
+    re-orthonormalisation per joint, which the raw `rot6d` key avoids.
+    """
+    path = Path(path)
+    with np.load(path, allow_pickle=False) as archive:
+        payload = {key: archive[key] for key in archive.files}
+    for key in ("poses", "trans"):
+        if key not in payload:
+            raise ValueError(f"{path.name} has no {key!r}: not an SMPL-H motion npz")
+    poses = torch.as_tensor(np.asarray(payload["poses"], dtype=np.float32))
+    if poses.dim() == 3:
+        poses = poses.unsqueeze(0)
+    if poses.dim() != 4 or poses.shape[2] != len(JOINT_NAMES) or poses.shape[3] != 3:
+        raise ValueError(f"{path.name}: poses must be (frames, {len(JOINT_NAMES)}, 3), "
+                         f"got {tuple(poses.shape[1:])}")
+    if not 0 <= index < poses.shape[0]:
+        raise IndexError(f"{path.name} holds {poses.shape[0]} motion(s), cannot pick {index}")
+    frames = poses.shape[1]
+
+    if "rot6d" in payload:
+        rot6d = torch.as_tensor(np.asarray(payload["rot6d"], dtype=np.float32))
+        rot6d = rot6d.unsqueeze(0) if rot6d.dim() == 3 else rot6d
+    else:
+        matrices = angle_axis_to_rotation_matrix(poses.reshape(-1, 3)).reshape(
+            poses.shape[0], frames, len(JOINT_NAMES), 3, 3)
+        yaw = _yaw_matrix(matrices.device, matrices.dtype)
+        matrices = torch.cat([(yaw @ matrices[:, :, 0]).unsqueeze(2), matrices[:, :, 1:]], dim=2)
+        rot6d = rotation_matrix_to_rot6d(matrices)
+    if rot6d.dim() != 4 or rot6d.shape[1] != frames:
+        raise ValueError(f"{path.name}: rot6d must be (frames, {len(JOINT_NAMES)}, 6), "
+                         f"got {tuple(rot6d.shape)}")
+    rot6d = rot6d[index:index + 1]
+
+    trans = torch.as_tensor(np.asarray(payload["trans"], dtype=np.float32))
+    trans = trans.unsqueeze(0) if trans.dim() == 2 else trans
+    if trans.shape[1] != frames:
+        raise ValueError(f"{path.name}: trans has {trans.shape[1]} rows but poses have {frames}")
+    trans = trans[index:index + 1] * torch.as_tensor(YAW_180)
+
+    betas = torch.as_tensor(np.asarray(payload.get("betas", np.zeros(16)), dtype=np.float32))
+    betas = betas.reshape(1, -1) if betas.dim() == 1 else betas
+    shapes = betas[index:index + 1].reshape(1, 1, -1)
+
+    motion = {
+        "rot6d": rot6d,
+        "root_rot6d": rot6d[:, :, 0],
+        "body_rot6d": rot6d[:, :, 1:],
+        "shapes": shapes,
+        "trans": trans,
+    }
+    load_fps = float(fps) if fps and float(fps) > 0 else float(payload.get("fps", 30.0))
+    motion["fps"] = load_fps
+    for key, shape in (("foot_contacts", (frames, 4)), ("ground", (frames,))):
+        if key in payload:
+            value = torch.as_tensor(np.asarray(payload[key], dtype=np.float32))
+            value = value.unsqueeze(0) if value.dim() == len(shape) else value
+            motion[key] = value[index:index + 1]
+    reference = str(payload.get("body_reference", payload.get("gender", "neutral")))
+    motion["body_reference"] = reference
+    summary = {
+        "file": path.name,
+        "frames": frames,
+        "seconds": round(frames / load_fps, 3),
+        "fps": round(load_fps, 3),
+        "body_reference": reference,
+        "contacts": "foot_contacts" in motion,
+        "ground": "ground" in motion,
+        "keys": sorted(payload.keys()),
+    }
+    return motion, summary
+
+
+def _identity_joints(motion, body, index):
+    """FK on the body device: the motion may live on CUDA while the body is on CPU."""
+    device = body.device
+    return body.joints(motion["rot6d"][index:index + 1].to(device), motion["shapes"].to(device),
+                       motion["trans"][index:index + 1].to(device))
+
+
+def save_json(motion, body, path, fps=30.0, index=0, include_joints=True):
+    params = smplh_params(motion, body, index)
+    payload = {
+        "fps": float(fps),
+        "frames": int(params["poses"].shape[0]),
+        "joint_names": list(JOINT_NAMES),
+        "poses": params["poses"].tolist(),
+        "betas": params["betas"].tolist(),
+        "trans": params["trans"].tolist(),
+    }
+    if include_joints:
+        joints = _identity_joints(motion, body, index)
+        joints = joints[0] * torch.tensor(YAW_180, device=joints.device)
+        payload["joints"] = joints.detach().cpu().numpy().astype(np.float32).tolist()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return str(path)
+
+
+def save_joints_csv(motion, body, path, index=0):
+    joints = _identity_joints(motion, body, index)[0]
+    joints = joints * torch.tensor(YAW_180, device=joints.device)
+    frames = joints.shape[0]
+    rows = ["frame,joint,x,y,z"]
+    values = joints.detach().cpu().numpy()
+    for frame in range(frames):
+        for joint, name in enumerate(JOINT_NAMES):
+            x, y, z = values[frame, joint]
+            rows.append(f"{frame},{name},{x:.6f},{y:.6f},{z:.6f}")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(rows), encoding="utf-8")
+    return str(path)
+
+
+def _quat(matrix):
+    from scipy.spatial.transform import Rotation
+    return Rotation.from_matrix(matrix).as_quat().astype(np.float32)
+
+
+def _rest_vertices(body, shapes, scale):
+    """Bind-pose mesh: template plus the predicted shape blend, in the export frame."""
+    from .lbs_function import blend_shapes
+    betas = shapes.reshape(1, -1)[:, :body.num_betas].to(body.v_template.device, body.v_template.dtype)
+    vertices = body.v_template + blend_shapes(betas, body.shapedirs)[0]
+    return vertices.cpu().numpy() * scale * YAW_180
+
+
+def _skin(body):
+    """Four bone influences per vertex, renormalised, for JOINTS_0 / WEIGHTS_0."""
+    weights = body.lbs_weights.cpu().numpy()
+    influence = min(4, weights.shape[1])
+    order = np.argsort(-weights, axis=1)[:, :influence]
+    picked = np.take_along_axis(weights, order, axis=1)
+    picked = picked / np.maximum(picked.sum(axis=1, keepdims=True), 1e-8)
+    if influence < 4:
+        pad = 4 - influence
+        order = np.pad(order, ((0, 0), (0, pad)))
+        picked = np.pad(picked, ((0, 0), (0, pad)))
+    return order.astype(np.uint16), picked.astype(np.float32)
+
+
+def save_glb(motion, body, path, fps=30.0, index=0, scale=1.0, rig="smplh"):
+    """Skinned GLB: the SMPL-H mesh plus one animated node per joint.
+
+    glTF only promotes a node to a bone when a skin references it, so a
+    skeleton-only file imports as loose empties and cannot be retargeted.
+    """
+    rot6d = motion["rot6d"][index]
+    shapes = motion["shapes"]
+    shapes = shapes[0] if shapes.shape[0] == 1 else shapes[index]
+    frames = rot6d.shape[0]
+    matrices = _conjugate(rot6d_to_rotation_matrix(rot6d)).detach().cpu().numpy()
+    quats = _quat(matrices.reshape(-1, 3, 3)).reshape(frames, -1, 4)
+
+    from .lbs_function import blend_shapes
+    parents = body.parents.cpu().numpy()
+    betas = shapes.reshape(1, -1)[:, :body.num_betas].to(body.j_template.device, body.j_template.dtype)
+    j_rest = body.j_template + blend_shapes(betas, body.j_shapedirs)[0]
+    rest = j_rest.cpu().numpy() * scale * YAW_180
+    trans = motion.get("trans")
+    if trans is not None:
+        trans = trans[index].cpu().numpy() * scale
+        trans = np.repeat(trans[:1], frames, axis=0) if trans.shape[0] == 1 else trans
+    else:
+        trans = np.zeros((frames, 3), dtype=np.float32)
+
+    times = (np.arange(frames, dtype=np.float32) / float(fps))
+    # Root translation walks the skeleton; children keep their rest offsets.
+    root_translations = (rest[0:1] + trans * YAW_180).astype(np.float32)
+    child_offsets = np.zeros((len(parents), 3), dtype=np.float32)
+    for joint in range(1, len(parents)):
+        child_offsets[joint] = (rest[joint] - rest[parents[joint]]).astype(np.float32)
+
+    vertices = _rest_vertices(body, shapes, scale)
+    faces = body.faces.cpu().numpy().astype(np.uint32).reshape(-1)
+    influences, influence_weights = _skin(body)
+
+    buffers, views, accessors = [], [], []
+
+    def add_accessor(array, component_type, accessor_type, min_max=False):
+        dtype = {5121: np.uint8, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}[component_type]
+        data = np.ascontiguousarray(array, dtype=dtype)
+        pad = (-sum(len(chunk) for chunk in buffers)) % 4
+        if pad:
+            buffers.append(b"\x00" * pad)
+        offset = sum(len(chunk) for chunk in buffers)
+        buffers.append(data.tobytes())
+        views.append({"buffer": 0, "byteOffset": offset, "byteLength": data.nbytes})
+        accessor = {"bufferView": len(views) - 1, "componentType": component_type,
+                    "count": int(data.shape[0]) if data.ndim else 1, "type": accessor_type}
+        if min_max:
+            # glTF wants arrays here even for scalar accessors.
+            accessor["min"] = np.atleast_1d(data.min(axis=0)).tolist()
+            accessor["max"] = np.atleast_1d(data.max(axis=0)).tolist()
+        accessors.append(accessor)
+        return len(accessors) - 1
+
+    time_accessor = add_accessor(times, 5126, "SCALAR", min_max=True)
+    nodes, channels, samplers = [], [], []
+
+    names = bone_names(rig, JOINT_NAMES)
+    root_node = 0
+    nodes.append({"name": names[0], "children": [
+        joint for joint in range(1, len(parents)) if parents[joint] == 0]})
+    for joint in range(1, len(parents)):
+        nodes.append({
+            "name": names[joint],
+            "translation": child_offsets[joint].tolist(),
+            "children": [child for child in range(1, len(parents)) if parents[child] == joint],
+        })
+
+    rot_accessor = add_accessor(quats[:, 0], 5126, "VEC4")
+    samplers.append({"input": time_accessor, "output": rot_accessor, "interpolation": "LINEAR"})
+    channels.append({"sampler": len(samplers) - 1, "target": {"node": root_node, "path": "rotation"}})
+
+    trans_accessor = add_accessor(root_translations, 5126, "VEC3", min_max=True)
+    samplers.append({"input": time_accessor, "output": trans_accessor, "interpolation": "LINEAR"})
+    channels.append({"sampler": len(samplers) - 1, "target": {"node": root_node, "path": "translation"}})
+
+    for joint in range(1, len(parents)):
+        accessor = add_accessor(quats[:, joint], 5126, "VEC4")
+        samplers.append({"input": time_accessor, "output": accessor, "interpolation": "LINEAR"})
+        channels.append({"sampler": len(samplers) - 1, "target": {"node": joint, "path": "rotation"}})
+
+    position = add_accessor(vertices, 5126, "VEC3", min_max=True)
+    joints_accessor = add_accessor(influences, 5123, "VEC4")
+    weights_accessor = add_accessor(influence_weights, 5126, "VEC4")
+    indices_accessor = add_accessor(faces, 5125, "SCALAR")
+    bind = np.zeros((len(parents), 4, 4), dtype=np.float32)
+    bind[:, :3, :3] = np.eye(3)
+    bind[:, :3, 3] = -rest
+    bind[:, 3, 3] = 1.0
+    bind_accessor = add_accessor(bind.transpose(0, 2, 1).reshape(len(parents), 16), 5126, "MAT4")
+
+    mesh_node = len(nodes)
+    nodes.append({"name": "SMPLH_mesh", "mesh": 0, "skin": 0})
+
+    binary = b"".join(buffers)
+    gltf = {
+        "asset": {"version": "2.0", "generator": "ysc-flowhmr", "extras": {"rig": rig}},
+        "scene": 0,
+        "scenes": [{"nodes": [root_node, mesh_node]}],
+        "nodes": nodes,
+        "meshes": [{"name": "SMPLH", "primitives": [{
+            "attributes": {"POSITION": position, "JOINTS_0": joints_accessor,
+                           "WEIGHTS_0": weights_accessor},
+            "indices": indices_accessor, "mode": 4}]}],
+        "skins": [{"name": "SMPLH", "joints": list(range(len(parents))),
+                   "inverseBindMatrices": bind_accessor, "skeleton": root_node}],
+        "bufferViews": views,
+        "accessors": accessors,
+        "buffers": [{"byteLength": len(binary)}],
+        "animations": [{
+            "name": "motion",
+            "channels": channels,
+            "samplers": samplers,
+            "extras": {"fps": float(fps), "frames": int(frames)},
+        }],
+    }
+    return _write_glb(gltf, binary, Path(path))
+
+
+def _write_glb(gltf, binary, path):
+    json_chunk = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    json_chunk += b" " * ((4 - len(json_chunk) % 4) % 4)
+    binary += b"\x00" * ((4 - len(binary) % 4) % 4)
+    total = 12 + 8 + len(json_chunk) + 8 + len(binary)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as handle:
+        handle.write(struct.pack("<III", 0x46546C67, 2, total))
+        handle.write(struct.pack("<II", len(json_chunk), 0x4E4F534A))
+        handle.write(json_chunk)
+        handle.write(struct.pack("<II", len(binary), 0x004E4942))
+        handle.write(binary)
+    return str(path)

@@ -1,0 +1,336 @@
+"""FlowHMR motion sampler: features in, SMPL-H motion out.
+
+This is the inference half of upstream `flowhmr/pipeline/pipeline_v2m.py`.
+Training losses, the GRPO path, and the dataset code are gone; the sampling
+loop, the 491 dim motion codec, and the checkpoint geometry are preserved.
+"""
+
+import json
+from pathlib import Path
+
+import torch
+
+from .compat import load_object
+from .config import LATENT_DIM, MOTION_COMPONENTS, NUM_JOINTS, load_config, validate_config
+
+# euler is upstream's configured default; the rest trade model calls for accuracy.
+SOLVERS = ("euler", "midpoint", "heun", "rk4")
+
+MEAN_STD_COMPONENTS = (
+    ("smooth_root_vel", "smooth_root_vel", ()),
+    ("smooth_root_pos", "smooth_root_pos", ()),
+    ("local_joints_positions", "local_joints_positions", (52, 3)),
+    ("global_rot_data", "global_rot_data", (52, 6)),
+    ("local_rot_data", "local_rot_data", (52, 6)),
+    ("rep_shapes", "shapes", ()),
+    ("rep_foot_contacts", "foot_contacts", ()),
+)
+
+
+def _component_splits():
+    return [width for _, width in MOTION_COMPONENTS]
+
+
+def _length_to_mask(lengths, max_len):
+    if lengths.ndim == 1:
+        lengths = lengths.unsqueeze(1)
+    return torch.arange(max_len, device=lengths.device).expand(len(lengths), max_len) < lengths
+
+
+def _manual_seed_noise(shape, seed, device, dtype):
+    generator = torch.Generator(device="cpu").manual_seed(int(seed))
+    return torch.randn(shape, generator=generator, dtype=torch.float32).to(device=device, dtype=dtype)
+
+
+PREFIXES = ("motion_transformer.", "model.motion_transformer.", "network.",
+            "module.motion_transformer.", "")
+
+
+def _locate_weights(checkpoint, target_keys):
+    """Find the sub-dictionary that holds the MMDiT weights.
+
+    Official checkpoints wrap the tensors as {"model_state_dict": {...}, "epoch": ...}
+    and prefix every key with "motion_transformer.".  The wrapping and the prefix
+    have differed between releases, so both are detected rather than assumed:
+    every nested dict is scored by how many of its (prefix-stripped) keys are
+    tensors the built network actually asks for.
+    """
+    best_overlap, best_weights = 0, None
+    stack = [checkpoint]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        for prefix in PREFIXES:
+            stripped = {key[len(prefix):]: value for key, value in node.items()
+                        if isinstance(key, str) and key.startswith(prefix)
+                        and isinstance(value, torch.Tensor)}
+            overlap = len(stripped.keys() & target_keys)
+            if overlap > best_overlap:
+                best_overlap, best_weights = overlap, stripped
+        stack.extend(value for value in node.values() if isinstance(value, dict))
+    if not best_weights:
+        raise ValueError("Checkpoint contains no motion transformer weights")
+    return best_weights
+
+
+class FlowHMRModel:
+    """Loaded MMDiT plus the motion statistics it decodes with."""
+
+    def __init__(self, network, stats, config, checkpoint_path, dtype, device):
+        self.network = network
+        self.stats = stats
+        self.config = config
+        self.checkpoint_path = str(checkpoint_path)
+        self.dtype = dtype
+        self.device = device
+        self.validation_steps = int(config["train_pipeline_args"]["infer_noise_scheduler_cfg"]["validation_steps"])
+        self.fps = float(config["train_pipeline_args"].get("fps", 30.0))
+        self.pred_type = config["train_pipeline_args"].get("pred_type", "x1")
+        self.motion_style = config["train_pipeline_args"].get("motion_style", "basic")
+        self.max_frame = int(config.get("max_frame", 360))
+        self._splits = _component_splits()
+        self._names = [name for name, _ in MOTION_COMPONENTS]
+
+    @property
+    def latent_dim(self):
+        return LATENT_DIM
+
+    def parameters(self):
+        return self.network.parameters()
+
+    def to(self, device, dtype=None):
+        self.network.to(device=device, dtype=dtype or self.dtype)
+        self.device = torch.device(device)
+        self.dtype = dtype or self.dtype
+        # Statistics stay float32: they denormalise a 491 dim vector, not model activations.
+        self.stats = {key: (mean.to(device=device, dtype=torch.float32), std.to(device=device, dtype=torch.float32))
+                      for key, (mean, std) in self.stats.items()}
+        return self
+
+    def activate(self, device):
+        """Move the weights onto `device` if they are somewhere else."""
+        device = torch.device(device)
+        if device == self.device:
+            return self
+        self.to(device)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return self
+
+    # ---------------------------------------------------------------- sampling
+
+    def _conditioning(self, feature, steps, cfg_scale, length, dtype):
+        feat = feature["feature"].to(device=self.device, dtype=dtype)
+        camera = feature["camera_R"].to(device=self.device, dtype=dtype)
+        if feat.dim() == 2:
+            feat = feat.unsqueeze(0)
+        if camera.dim() == 2:
+            camera = camera.unsqueeze(0)
+        frames = feat.shape[1]
+        ctxt = {"feature": feat, "camera_R": camera}
+        if cfg_scale > 1.0:
+            ctxt = {key: torch.cat([value, value], dim=0) if key == "camera_R"
+                    else torch.cat([torch.zeros_like(value), value], dim=0)
+                    for key, value in ctxt.items()}
+        mask = _length_to_mask(torch.tensor([length], device=self.device), frames)
+        mask = mask if cfg_scale <= 1.0 else torch.cat([mask, mask], dim=0)
+        vtxt = torch.zeros((mask.shape[0], 1, self.network.vtxt_input_dim), device=self.device, dtype=dtype)
+        return ctxt, vtxt, mask, frames
+
+    def sample(self, feature, steps=None, cfg_scale=1.0, seed=0, batch_seeds=None, solver="euler",
+               progress_callback=None):
+        """Flow integration of the 491 dim latent; euler reproduces upstream exactly."""
+        if solver not in SOLVERS:
+            raise ValueError(f"Unknown solver {solver!r}; expected one of {SOLVERS}")
+        steps = int(steps or self.validation_steps)
+        seeds = list(batch_seeds) if batch_seeds else [int(seed)]
+        dtype = self.dtype
+        frames = feature["feature"].shape[-2] if feature["feature"].dim() == 3 else feature["feature"].shape[0]
+        length = int(frames)
+
+        noise = torch.cat([
+            _manual_seed_noise((1, frames, self.latent_dim), value, self.device, dtype) for value in seeds
+        ], dim=0)
+        repeat = noise.shape[0]
+        ctxt, vtxt, mask, _ = self._conditioning(feature, steps, cfg_scale, length, dtype)
+        if repeat > 1:
+            ctxt = {key: value.repeat((repeat,) + (1,) * (value.dim() - 1)) for key, value in ctxt.items()}
+            mask = mask.repeat((repeat,) + (1,) * (mask.dim() - 1))
+        mask = mask[:, :frames]
+        vtxt = vtxt.repeat((repeat,) + (1,) * (vtxt.dim() - 1))
+
+        do_cfg = cfg_scale > 1.0
+        x = noise
+        grid = torch.linspace(0, 1, steps + 1, device=self.device, dtype=dtype)
+        t_eps = 1.0 / steps
+
+        def velocity(t, value):
+            # A multi-stage solver evaluates past the last grid point; the x1 form
+            # divides by (1 - t), so the evaluation time stops one step short of 1.
+            t = t.clamp(max=1.0 - t_eps)
+            x_input = torch.cat([value, value], dim=0) if do_cfg else value
+            pred = self.network(
+                x=x_input,
+                ctxt_input=ctxt,
+                vtxt_input=vtxt,
+                timesteps=t.expand(x_input.shape[0]),
+                x_mask_temporal=mask,
+                ctxt_mask_temporal=mask,
+            )
+            if self.pred_type == "velocity":
+                out = pred
+            elif self.pred_type == "x1":
+                out = (pred - x_input) / (1.0 - t).clamp_min(t_eps)
+            elif self.pred_type == "x1raw":
+                out = pred - (torch.cat([noise, noise], dim=0) if do_cfg else noise)
+            else:
+                raise ValueError(f"Unsupported pred_type {self.pred_type!r}")
+            if do_cfg:
+                base, text = out.chunk(2, dim=0)
+                out = base + cfg_scale * (text - base)
+            return out
+
+        # Steps run over a 460M parameter net: keeping the graph would cost more
+        # memory than the weights themselves.
+        with torch.inference_mode():
+            for index in range(steps):
+                t, dt = grid[index], grid[index + 1] - grid[index]
+                if solver == "euler":
+                    x = x + dt * velocity(t, x)
+                elif solver == "midpoint":
+                    first = velocity(t, x)
+                    x = x + dt * velocity(t + dt * 0.5, x + dt * 0.5 * first)
+                elif solver == "heun":
+                    first = velocity(t, x)
+                    x = x + dt * 0.5 * (first + velocity(t + dt, x + dt * first))
+                else:
+                    first = velocity(t, x)
+                    second = velocity(t + dt * 0.5, x + dt * 0.5 * first)
+                    third = velocity(t + dt * 0.5, x + dt * 0.5 * second)
+                    x = x + dt / 6.0 * (first + 2.0 * second + 2.0 * third
+                                        + velocity(t + dt, x + dt * third))
+                if progress_callback is not None:
+                    progress_callback(index + 1, steps)
+
+        return x.detach()
+
+    # ---------------------------------------------------------------- decoding
+
+    def _denorm(self, key, value, slice_index=None):
+        mean, std = self.stats[key]
+        if slice_index is not None:
+            mean, std = mean[..., slice_index], std[..., slice_index]
+        return value * std + mean
+
+    def decode_latent(self, latent):
+        """491 dim latent (B,T,491) -> motion fields."""
+        if latent.dim() == 2:
+            latent = latent.unsqueeze(0)
+        # The motion statistics live with the weights, so decoding follows them.
+        latent = latent.to(device=self.device, dtype=torch.float32)
+        batch, frames = latent.shape[:2]
+        parts = torch.split(latent, self._splits, dim=-1)
+        srv_xz, srp_y, ljp_flat, rot_flat, shapes_norm, fc_norm = parts
+
+        srv_xz = self._denorm("smooth_root_vel", srv_xz, [0, 2])
+        srp_y = self._denorm("smooth_root_pos", srp_y, [1])
+        ljp = ljp_flat.reshape(batch, frames, NUM_JOINTS, 3)
+        ljp = self._denorm("local_joints_positions", ljp)
+
+        rot_data = rot_flat.reshape(batch, frames, NUM_JOINTS, 6)
+        if self.motion_style != "basic":
+            raise ValueError(f"Only motion_style 'basic' is supported, checkpoint uses {self.motion_style!r}")
+        local_rot_data = self._denorm("local_rot_data", rot_data)
+        root_rot6d = local_rot_data[:, :, 0]
+        body_rot6d = local_rot_data[:, :, 1:]
+
+        shapes = self._denorm("rep_shapes", shapes_norm)
+        shapes = shapes.mean(dim=1, keepdim=True)
+        foot_contacts = self._denorm("rep_foot_contacts", fc_norm)
+
+        smooth_root_pos = torch.zeros(batch, frames, 3, device=latent.device, dtype=latent.dtype)
+        if frames > 1:
+            smooth_root_pos[:, 1:, 0] = torch.cumsum(srv_xz[:, 1:, 0] / self.fps, dim=1)
+            smooth_root_pos[:, 1:, 2] = torch.cumsum(srv_xz[:, 1:, 1] / self.fps, dim=1)
+        smooth_root_pos[..., 1] = srp_y.squeeze(-1)
+
+        pelvis_world = ljp[:, :, 0, :].clone()
+        pelvis_world[..., 0] += smooth_root_pos[..., 0]
+        pelvis_world[..., 2] += smooth_root_pos[..., 2]
+
+        return {
+            "rot6d": torch.cat([root_rot6d[:, :, None], body_rot6d], dim=2),
+            "root_rot6d": root_rot6d,
+            "body_rot6d": body_rot6d,
+            "local_joints_positions": ljp,
+            "foot_contacts": foot_contacts,
+            "smooth_root_pos": smooth_root_pos,
+            "pelvis_world": pelvis_world,
+            "shapes": shapes,
+        }
+
+    def to_smplh(self, motion, body):
+        """World translation that puts the rest pelvis on the predicted path.
+
+        The result is (B, 1, 3): it broadcasts over frames and joints when the
+        body model applies it, exactly like upstream's `trans` handling.
+        """
+        shapes = motion["shapes"]
+        rest = body.j_template[None] + _blend_shapes(shapes.reshape(shapes.shape[0], -1).to(body.device), body.j_shapedirs)
+        trans = motion["pelvis_world"] - rest[:, 0:1, :].to(motion["pelvis_world"].device)
+        return {**motion, "shapes": shapes, "trans": trans}
+
+
+def _blend_shapes(shapes, shapedirs):
+    count = min(shapes.shape[-1], shapedirs.shape[-1])
+    return torch.einsum("bl,mkl->bmk", [shapes[..., :count], shapedirs[..., :count]])
+
+
+def load_motion_stats(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        raw = json.load(handle)
+    stats = {}
+    for name, key, shape in MEAN_STD_COMPONENTS:
+        mean = torch.tensor(raw[key]["mean"], dtype=torch.float32)
+        std = torch.tensor(raw[key]["std"], dtype=torch.float32)
+        if shape:
+            mean = mean.reshape(*shape)
+            std = std.reshape(*shape)
+        std = std.clamp(min=1e-5)
+        stats[name] = (mean[None, None], std[None, None])
+    return stats
+
+
+def load_model(checkpoint_path, config_path=None, stats_path=None, device="cpu", dtype=torch.float32):
+    """Build the MMDiT, load the checkpoint, and attach the motion codec."""
+    config = validate_config(load_config(config_path))
+    network = load_object(config["network_module"], config["network_module_args"])
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    target = network.state_dict()
+    state = _locate_weights(checkpoint, set(target))
+    usable, skipped, resized = {}, [], []
+    for key, value in state.items():
+        if key not in target:
+            skipped.append(key)
+            continue
+        if target[key].shape != value.shape:
+            resized.append(f"{key} {list(target[key].shape)}->{list(value.shape)}")
+            usable[key] = torch.empty_like(target[key])
+            continue
+        usable[key] = value
+    missing, _ = network.load_state_dict(usable, strict=False)
+    if resized:
+        raise ValueError("Checkpoint geometry does not match the config: " + "; ".join(resized[:3]))
+    if len(missing) > len(target) // 2:
+        raise ValueError(f"{len(missing)} of {len(target)} network tensors are missing from the checkpoint")
+
+    network.eval()
+    network.to(device=device, dtype=dtype)
+    stats = load_motion_stats(stats_path or _default_stats_path())
+    stats = {key: (mean.to(device), std.to(device)) for key, (mean, std) in stats.items()}
+    return FlowHMRModel(network, stats, config, checkpoint_path, dtype, torch.device(device))
+
+
+def _default_stats_path():
+    return Path(__file__).resolve().parent.parent / "assets" / "motion_stats.json"

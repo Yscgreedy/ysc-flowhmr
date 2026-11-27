@@ -1,0 +1,254 @@
+"""SAM 2.1 video segmentation: one identity per person through a crossing.
+
+Ported from the desktop runtime module sam2_crossing_inputs (Apache-2.0).  What
+survives here: one anchor frame carrying one box per person, a forward and a
+backward propagation pass, and bit-packed masks so a long clip stays small.
+What was dropped: the on-disk provenance manifest, the ByteTrack fragment merge
+and the worker subprocess - ComfyUI already holds the frames and the graph
+carries the result to the next node.
+"""
+
+import contextlib
+import shutil
+import tempfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+
+# sam2.1_hiera_small is the checkpoint the desktop runtime ships for this job.
+SAM2_CONFIG = "configs/sam2.1/sam2.1_hiera_s.yaml"
+MAX_PEOPLE = 6
+# A mask smaller than this carries no body evidence.
+MIN_MASK_PIXELS = 64
+
+
+def load_predictor(checkpoint, device):
+    from sam2.build_sam import build_sam2_video_predictor
+    predictor = build_sam2_video_predictor(SAM2_CONFIG, str(checkpoint), device=str(device))
+    return predictor.eval()
+
+
+def _write_frames(frames, directory):
+    for index, frame in enumerate(frames):
+        cv2.imwrite(str(directory / f"{index:05d}.jpg"), frame[:, :, ::-1],
+                    [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+
+@contextlib.contextmanager
+def _no_progress():
+    """SAM 2.1 draws tqdm bars on stderr; a ComfyUI server log wants none of that."""
+    import tqdm.std
+    original = tqdm.std.tqdm.__init__
+
+    def quiet(self, *args, **kwargs):
+        kwargs["disable"] = True
+        original(self, *args, **kwargs)
+
+    tqdm.std.tqdm.__init__ = quiet
+    try:
+        yield
+    finally:
+        tqdm.std.tqdm.__init__ = original
+
+
+def _autocast(predictor, precision):
+    if precision == "bfloat16" and str(predictor.device).startswith("cuda"):
+        return torch.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+def segment(predictor, frames, anchor, boxes, precision="bfloat16", frame_dir=None):
+    """Propagate one box per person from the anchor frame in both directions.
+
+    Returns packed masks (people, frames, bits), per-frame mask boxes and areas.
+    """
+    total = len(frames)
+    height, width = frames[0].shape[:2]
+    count = len(boxes)
+    packed = np.zeros((count, total, (width * height + 7) // 8), dtype=np.uint8)
+    mask_boxes = np.full((count, total, 4), np.nan, dtype=np.float32)
+    areas = np.zeros((count, total), dtype=np.int64)
+    seen = np.zeros(total, dtype=bool)
+    own_dir = frame_dir is None
+    root = Path(tempfile.mkdtemp(prefix="flowhmr-sam2-")) if own_dir else Path(frame_dir)
+    state = None
+    try:
+        if own_dir:
+            _write_frames(frames, root)
+        with torch.inference_mode(), _autocast(predictor, precision), _no_progress():
+            state = predictor.init_state(video_path=str(root), offload_video_to_cpu=True,
+                                         offload_state_to_cpu=True)
+            for object_id, box in enumerate(boxes, 1):
+                predictor.add_new_points_or_box(state, frame_idx=int(anchor), obj_id=object_id,
+                                                box=np.asarray(box, dtype=np.float32))
+            for reverse in (False, True):
+                for frame, object_ids, logits in predictor.propagate_in_video(
+                        state, start_frame_idx=int(anchor), reverse=reverse):
+                    for object_id, logit in zip(object_ids, logits):
+                        mask = (logit > 0).cpu().numpy().reshape(height, width)
+                        index = int(object_id) - 1
+                        packed[index, frame] = np.packbits(mask.reshape(-1))
+                        rows, columns = np.nonzero(mask)
+                        if rows.size:
+                            mask_boxes[index, frame] = [columns.min(), rows.min(),
+                                                        columns.max() + 1, rows.max() + 1]
+                            areas[index, frame] = rows.size
+                    seen[frame] = True
+        missing = int(np.count_nonzero(~seen))
+        if missing:
+            raise RuntimeError(f"SAM 2.1 left {missing} of {total} frames untracked")
+        return {"packed": packed, "mask_boxes": mask_boxes, "areas": areas, "width": int(width),
+                "height": int(height), "anchor": int(anchor), "frames": int(total),
+                "precision": precision}
+    finally:
+        if state is not None:
+            predictor.reset_state(state)
+        if own_dir:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def segment_with_fallback(predictor, frames, anchor, boxes, precision="bfloat16"):
+    """bf16 is an optimisation, not a requirement: retry once in fp32 without re-encoding frames."""
+    root = Path(tempfile.mkdtemp(prefix="flowhmr-sam2-"))
+    try:
+        _write_frames(frames, root)
+        try:
+            return segment(predictor, frames, anchor, boxes, precision, frame_dir=root)
+        except RuntimeError:
+            if precision != "bfloat16":
+                raise
+        return segment(predictor, frames, anchor, boxes, "float32", frame_dir=root)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def unpack(packed_row, width, height):
+    return np.unpackbits(packed_row, count=width * height).reshape(height, width).astype(bool)
+
+
+def frame_mask(segments, person, frame):
+    """One person's mask for one frame, at video resolution."""
+    return unpack(segments["packed"][person, frame], segments["width"], segments["height"])
+
+
+def foreign_fraction(segments):
+    """Per person, per frame: how much of its box somebody else's mask covers."""
+    count, total = segments["areas"].shape
+    result = np.zeros((count, total), dtype=np.float32)
+    for frame in range(total):
+        masks = [frame_mask(segments, index, frame) for index in range(count)]
+        for index in range(count):
+            box = segments["mask_boxes"][index, frame]
+            if not np.isfinite(box).all():
+                continue
+            left, top, right, bottom = [int(round(value)) for value in box]
+            own = masks[index][top:bottom, left:right]
+            alien = np.zeros_like(own)
+            for other in range(count):
+                if other != index:
+                    alien |= masks[other][top:bottom, left:right]
+            covered = np.count_nonzero(own | alien)
+            if covered:
+                result[index, frame] = np.count_nonzero(alien & ~own) / covered
+    return result
+
+
+def guard_collisions(segments, min_iou=0.7, min_cover=0.85, consecutive=3):
+    """Refuse masks where two objects claim the same body on the same frames.
+
+    Mask IoU cannot settle every crossing, but two objects covering one person
+    means the identities are already mixed, and every frame after that point
+    belongs to the wrong person.  Upstream fails the whole run at that point
+    instead of exporting a plausible-looking clip of somebody else.
+    """
+    count, total = segments["areas"].shape
+    if count < 2:
+        return {"frames": 0, "worst_iou": 0.0, "worst_cover": 0.0}
+    worst_iou = worst_cover = 0.0
+    run = 0
+    for frame in range(total):
+        hit = False
+        for first in range(count):
+            box = segments["mask_boxes"][first, frame]
+            if not np.isfinite(box).all():
+                continue
+            for second in range(first + 1, count):
+                other = segments["mask_boxes"][second, frame]
+                if not np.isfinite(other).all():
+                    continue
+                if (box[2] <= other[0] or other[2] <= box[0]
+                        or box[3] <= other[1] or other[3] <= box[1]):
+                    continue
+                first_mask = frame_mask(segments, first, frame)
+                second_mask = frame_mask(segments, second, frame)
+                shared = int(np.count_nonzero(first_mask & second_mask))
+                if not shared:
+                    continue
+                first_area, second_area = int(segments["areas"][first, frame]), int(segments["areas"][second, frame])
+                iou = shared / max(first_area + second_area - shared, 1)
+                cover = shared / max(min(first_area, second_area), 1)
+                worst_iou, worst_cover = max(worst_iou, iou), max(worst_cover, cover)
+                hit = hit or (iou > min_iou and cover > min_cover)
+        run = run + 1 if hit else 0
+        if run >= consecutive:
+            raise RuntimeError(
+                f"SAM 2.1 gave two people the same body for {consecutive} frames ending at {frame} "
+                f"(IoU {worst_iou:.2f}, overlap {worst_cover:.2f}); pick a cleaner anchor frame")
+    return {"frames": total, "worst_iou": worst_iou, "worst_cover": worst_cover}
+
+
+def reliability(segments, foreign, max_foreign=0.30):
+    """Full-body visibility per person and frame.
+
+    A frame is reliable when the mask is a body-shaped silhouette (fill ratio,
+    arm-span aspect), somebody else is not covering it, and it is not a short
+    fragment compared with this person's median full-body height.
+    """
+    boxes, areas = segments["mask_boxes"], segments["areas"]
+    count, total = areas.shape
+    flags = np.zeros((count, total), dtype=bool)
+    for index in range(count):
+        box = boxes[index]
+        size = box[:, 2:] - box[:, :2]
+        height, width = size[:, 1], size[:, 0]
+        valid = np.isfinite(box).all(axis=1) & (height > 0) & (width > 0)
+        aspect = width / np.maximum(height, 1e-6)
+        fill = areas[index] / np.maximum(width * height, 1.0)
+        candidate = (valid & (areas[index] >= MIN_MASK_PIXELS) & (fill > 0.25)
+                     & (aspect > 0.22) & (aspect < 1.10))
+        if not candidate.any():
+            continue
+        reference = float(np.median(height[candidate]))
+        flags[index] = candidate & (foreign[index] < max_foreign) & (height > 0.80 * reference)
+    return flags
+
+
+def choose_anchor(segment_boxes, frame_count):
+    """The most separated frame in the opening stretch, so identities start apart."""
+    count = segment_boxes.shape[0]
+    if count < 2:
+        return 0
+    limit = min(frame_count, 24)
+    best, best_score = 0, -1.0
+    for frame in range(limit):
+        boxes = segment_boxes[:, frame, :]
+        if not np.isfinite(boxes).all():
+            continue
+        score = min(separation(boxes[i], boxes[j])
+                    for i in range(count) for j in range(i + 1, count))
+        if score > best_score:
+            best, best_score = frame, score
+    return int(best)
+
+
+def separation(first, second):
+    intersection = float(np.prod(np.maximum(
+        0, np.minimum(first[2:], second[2:]) - np.maximum(first[:2], second[:2]))))
+    area_a = float(np.prod(first[2:] - first[:2]))
+    area_b = float(np.prod(second[2:] - second[:2]))
+    iou = intersection / max(area_a + area_b - intersection, 1.0)
+    distance = float(np.linalg.norm((first[:2] + first[2:] - second[:2] - second[2:]) / 2))
+    height = max((first[3] - first[1] + second[3] - second[1]) / 2, 1.0)
+    return distance / height - 0.5 * iou

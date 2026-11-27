@@ -1,0 +1,260 @@
+"""SAM 3D Body bridge.
+
+SAM 3D Body ships as its own source tree (`third_party/sam-3d-body` upstream).
+The plugin does not vendor it: point `sam3d_source` at that directory and the
+adapter imports it.  Only the parts FlowHMR consumes are run - the body pass and
+the two hand passes, stopping at the decoder tokens that feed the MMDiT.  The
+fusion and refinement stages after the tokens are skipped.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import sys
+from pathlib import Path
+
+
+import numpy as np
+import torch
+
+FEATURE_DIM = 3072
+BODY_FRAMES = 2
+
+
+class _HandTokensReady(Exception):
+    """Control flow: the hand decoder produced its conditioning token."""
+
+
+def _import_sam(source_dir):
+    source = Path(source_dir).expanduser().resolve()
+    if not (source / "sam_3d_body").is_dir():
+        raise FileNotFoundError(
+            f"sam3d_source must contain the 'sam_3d_body' package: {source}")
+    if str(source) not in sys.path:
+        sys.path.insert(0, str(source))
+    from sam_3d_body import SAM3DBodyEstimator, load_sam_3d_body  # noqa: E402
+    return SAM3DBodyEstimator, load_sam_3d_body
+
+
+class Sam3DBody:
+    """Loaded estimator plus the token-capture hooks."""
+
+    def __init__(self, estimator, device, checkpoint=""):
+        self.estimator = estimator
+        self.device = torch.device(device)
+        self.model = estimator.model
+        # Kept for the token cache key: two checkpoints never share tokens.
+        self.checkpoint = str(checkpoint)
+
+    @property
+    def transform(self):
+        return self.estimator.transform
+
+    @property
+    def transform_hand(self):
+        return self.estimator.transform_hand
+
+    def hand_boxes(self, image, box, camera):
+        """Body pass only: returns the left/right hand boxes for one frame."""
+        return self.tokens([image], [box], [camera], hands=False)["hand_boxes"]
+
+    def activate(self, device):
+        target = torch.device(device)
+        if target != self.device:
+            self.model.to(target)
+            self.estimator.device = target
+            self.device = target
+        return self
+
+    def cpu(self):
+        return self.activate("cpu")
+
+
+def load_sam3d(source_dir, checkpoint, mhr_path, device="cpu"):
+    SAM3DBodyEstimator, load_sam_3d_body = _import_sam(source_dir)
+    # Two upstream shapes are in the wild: (model, model_cfg) and
+    # (model, model_cfg, mhr_path).  Only the first two entries are used here.
+    loaded = load_sam_3d_body(checkpoint_path=str(checkpoint), mhr_path=str(mhr_path), device=device)
+    if isinstance(loaded, tuple) and len(loaded) >= 2:
+        model, model_cfg = loaded[0], loaded[1]
+    else:
+        raise TypeError("load_sam_3d_body must return (model, model_cfg[, mhr_path])")
+    model.eval()
+    estimator = SAM3DBodyEstimator(sam_3d_body_model=model, model_cfg=model_cfg)
+    return Sam3DBody(estimator, estimator.device, checkpoint=checkpoint)
+
+
+def _interpolate_rows(sampled, positions, total):
+    """Linear fill of the unsampled frames; hands move little frame to frame."""
+    if len(positions) >= total:
+        return sampled
+    if len(positions) == 1:
+        return sampled.expand(total, -1)
+    device = sampled.device
+    idx = torch.as_tensor(positions, device=device)
+    frames = torch.arange(total, device=device)
+    right = torch.searchsorted(idx, frames, right=True).clamp(1, len(positions) - 1)
+    left = right - 1
+    span = (idx[right] - idx[left]).clamp_min(1).to(sampled.dtype)
+    weight = ((frames - idx[left]).to(sampled.dtype) / span).clamp(0, 1)
+    return sampled[left] * (1 - weight)[:, None] + sampled[right] * weight[:, None]
+
+
+@torch.no_grad()
+def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1, progress_callback=None):
+    """RGB uint8 frames + one xyxy box and 3x3 intrinsic per frame -> tokens.
+
+    Returns ``{"tokens": (T, 3072), "hand_boxes": (T, 2, 4)}``, matching the
+    body / left hand / right hand layout the MMDiT was trained on.
+
+    Frames run one at a time.  This is not a memory compromise: on a laptop GPU
+    the attention backend makes a batch of N frames 10x slower per frame than N
+    single-frame calls, so batch size 1 is both leaner and faster.
+    """
+    from sam_3d_body.data.utils.prepare_batch import prepare_batch
+
+    if not images or not (len(images) == len(boxes) == len(cameras)):
+        raise ValueError("Expected equally sized, nonempty images, boxes and cameras")
+    boxes = np.asarray(boxes, dtype=np.float32).reshape(-1, 4)
+    cameras = torch.as_tensor(np.asarray(cameras, dtype=np.float32).reshape(-1, 3, 3))
+    model = body_model.model
+    device = body_model.device
+    estimator = body_model.estimator
+    total = len(images)
+
+    body_tokens, hand_tokens = [], []
+
+    def capture_body(_module, _args, output):
+        body_tokens.append(output[0][:, 0].detach().clone())
+
+    def capture_hand(_module, _args, output):
+        hand_tokens.append(output[0][:, 0].detach().clone())
+        raise _HandTokensReady
+
+    context = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+    state_names = ("_batch_size", "_max_num_person", "_person_valid", "body_batch_idx", "hand_batch_idx")
+    state = {name: getattr(model, name) for name in state_names if hasattr(model, name)}
+
+    def prepare_frame(image, box, camera, transform):
+        batch = prepare_batch(image, transform, box[None], cam_int=camera[None])
+        return {key: value.to(device) if isinstance(value, torch.Tensor) else value
+                for key, value in batch.items()}
+
+    body_batches = [list(range(start, min(start + BODY_FRAMES, total))) for start in range(0, total, BODY_FRAMES)]
+    stride = max(int(hand_stride), 1)
+    hand_frames = list(range(0, total, stride)) if hands else []
+    total_steps = len(body_batches) + len(hand_frames)
+    done_steps = 0
+
+    def _tick():
+        nonlocal done_steps
+        done_steps += 1
+        if progress_callback is not None:
+            progress_callback(done_steps, total_steps)
+
+    hand_pairs = np.zeros((total, 2, 4), dtype=np.float32)
+    body_handle = model.decoder.register_forward_hook(capture_body)
+    try:
+        with context, ThreadPoolExecutor(max_workers=2) as pool:
+            def _prep_body(indices):
+                return [prepare_frame(images[idx], boxes[idx], cameras[idx], estimator.transform) for idx in indices]
+
+            next_fut = pool.submit(_prep_body, body_batches[0]) if body_batches else None
+            for b_idx, indices in enumerate(body_batches):
+                prepared = next_fut.result()
+                if b_idx + 1 < len(body_batches):
+                    next_fut = pool.submit(_prep_body, body_batches[b_idx + 1])
+                batch = prepared[0] if len(prepared) == 1 else _merge_people(*prepared)
+                model._initialize_batch(batch)
+                body = model.forward_step(batch, decoder_type="body")
+                geometry = {"affine_trans": batch["affine_trans"].flatten(0, 1).unsqueeze(0)}
+                left_boxes, right_boxes = model._get_hand_box(body, geometry)
+                for offset, index in enumerate(indices):
+                    hand_pairs[index, 0] = left_boxes[offset]
+                    hand_pairs[index, 1] = right_boxes[offset]
+                del body, batch
+                _tick()
+    finally:
+        body_handle.remove()
+        _restore(model, state_names, state)
+
+    body_count = sum(token.shape[0] for token in body_tokens)
+    if body_count != total:
+        raise RuntimeError(f"SAM produced {body_count} body tokens for {total} frames")
+    body_feat = torch.cat(body_tokens, dim=0)
+    if not hands:
+        return {"tokens": None, "hand_boxes": hand_pairs}
+
+    hand_handle = model.decoder_hand.register_forward_hook(capture_hand)
+    try:
+        with context, ThreadPoolExecutor(max_workers=2) as pool:
+            def _prep_hand(index):
+                image = images[index]
+                # The hand decoders are left-side models; mirror the crop.
+                left_box = hand_pairs[index, 0].copy()
+                left_box[[0, 2]] = image.shape[1] - left_box[[2, 0]] - 1
+                return _merge_people(
+                    prepare_frame(image[:, ::-1], left_box, cameras[index], estimator.transform_hand),
+                    prepare_frame(image, hand_pairs[index, 1].copy(), cameras[index], estimator.transform_hand),
+                )
+
+            next_fut = pool.submit(_prep_hand, hand_frames[0]) if hand_frames else None
+            for h_idx, index in enumerate(hand_frames):
+                batch = next_fut.result()
+                if h_idx + 1 < len(hand_frames):
+                    next_fut = pool.submit(_prep_hand, hand_frames[h_idx + 1])
+                model._initialize_batch(batch)
+                try:
+                    model.forward_step(batch, decoder_type="hand")
+                except _HandTokensReady:
+                    pass
+                else:
+                    raise RuntimeError("SAM hand decoder did not produce conditioning tokens")
+                del batch
+                _tick()
+            pairs = torch.stack(hand_tokens, dim=0)
+    finally:
+        hand_handle.remove()
+        _restore(model, state_names, state)
+
+    if pairs.shape[0] != len(hand_frames) or pairs.shape[1] != 2:
+        raise RuntimeError(f"hand pass produced {tuple(pairs.shape)} for {len(hand_frames)} frames")
+    hands_feat = torch.cat([pairs[:, 0], pairs[:, 1]], dim=-1)
+    hands_feat = _interpolate_rows(hands_feat, hand_frames, total)
+    tokens = torch.cat([body_feat, hands_feat.to(body_feat.dtype)], dim=-1)
+    if tokens.shape != (total, FEATURE_DIM):
+        raise RuntimeError(f"Unexpected SAM token shape: {tuple(tokens.shape)}")
+    return {"tokens": tokens.to(device="cpu", dtype=torch.float32), "hand_boxes": hand_pairs}
+
+def _merge_people(*batches):
+    """Stack single-person batches into one batch along the person axis."""
+    merged = {}
+    for key, value in batches[0].items():
+        if key == "img_ori":
+            merged[key] = [image for batch in batches for image in batch[key]]
+        elif torch.is_tensor(value) and value.dim() > 1 and value.shape[:2] == (1, 1):
+            merged[key] = torch.cat([batch[key] for batch in batches], dim=1)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _restore(model, names, state):
+    for name in names:
+        if name in state:
+            setattr(model, name, state[name])
+        elif hasattr(model, name):
+            delattr(model, name)
+
+
+def body_center_crop_scale(image_size, box, expand=1.2):
+    """Square crop around a person box, as SAM 3D's body pass expects."""
+    height, width = image_size
+    cx = (box[0] + box[2]) * 0.5
+    cy = (box[1] + box[3]) * 0.5
+    side = max(box[2] - box[0], box[3] - box[1]) * expand
+    side = min(side, min(height, width))
+    left = int(round(cx - side / 2))
+    top = int(round(cy - side / 2))
+    left = max(0, min(left, width - int(side)))
+    top = max(0, min(top, height - int(side)))
+    return [left, top, left + int(side), top + int(side)]

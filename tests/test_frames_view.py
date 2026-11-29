@@ -194,7 +194,7 @@ class Nodes(unittest.TestCase):
 
     def test_the_box_drawing_reads_the_clip_the_same_way(self):
         before, after = self._both_ways(
-            lambda: visualize.FlowHMRDrawBoxes().draw(self.image, self.boxes, 2))
+            lambda: visualize.FlowHMRDrawBoxes.execute(self.image, self.boxes, 2).args)
         self.assertEqual(len(before), len(after))
         self.assertEqual(before[0].numpy().tobytes(), after[0].numpy().tobytes())
 

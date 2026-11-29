@@ -4,6 +4,8 @@ import cv2
 import numpy as np
 import torch
 
+from comfy_api.latest import io
+
 from ..flowhmr_core import motionops
 from ..flowhmr_core.smpl import JOINT_NAMES
 from . import _support
@@ -16,31 +18,36 @@ BONES = (
     (13, 16), (14, 17), (16, 18), (17, 19), (18, 20), (19, 21),
 )
 
+JOINTS = io.Custom("JOINTS")
+BOXES = io.Custom("FLOWHMR_BOXES")
+CAMERA = io.Custom("FLOWHMR_CAMERA")
+MOTION = io.Custom("FLOWHMR_MOTION")
 
-class FlowHMRDrawSkeleton:
+
+class FlowHMRDrawSkeleton(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "joints": ("JOINTS",),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-                "thickness": ("INT", {"default": 2, "min": 1, "max": 12, "step": 1}),
-                "radius": ("INT", {"default": 3, "min": 0, "max": 16, "step": 1}),
-                "mode": (["orthographic", "camera"], {"default": "orthographic"}),
-                "distance": ("FLOAT", {"default": 2.5, "min": 0.5, "max": 20.0, "step": 0.1}),
-            },
-            "optional": {
-                "camera": ("FLOWHMR_CAMERA",),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRDrawSkeleton",
+            display_name="Draw Skeleton",
+            category=CATEGORY,
+            inputs=[
+                io.Image.Input("image"),
+                JOINTS.Input("joints"),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+                io.Int.Input("thickness", default=2, min=1, max=12, step=1),
+                io.Int.Input("radius", default=3, min=0, max=16, step=1),
+                io.Combo.Input("mode", options=["orthographic", "camera"], default="orthographic"),
+                io.Float.Input("distance", default=2.5, min=0.5, max=20.0, step=0.1),
+                CAMERA.Input("camera", optional=True),
+            ],
+            outputs=[
+                io.Image.Output("image"),
+            ],
+        )
 
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("image",)
-    FUNCTION = "draw"
-    CATEGORY = CATEGORY
-
-    def draw(self, image, joints, index, thickness, radius, mode, distance, camera=None):
+    @classmethod
+    def execute(cls, image, joints, index, thickness, radius, mode, distance, camera=None) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         track = joints[index] if joints.dim() == 4 else joints
@@ -56,26 +63,28 @@ class FlowHMRDrawSkeleton:
                 for point in points[:22]:
                     _disc(canvas, point, radius)
             out.append(canvas)
-        return (_support.frames_to_image(out),)
+        return io.NodeOutput(_support.frames_to_image(out))
 
 
-class FlowHMRDrawBoxes:
+class FlowHMRDrawBoxes(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "boxes": ("FLOWHMR_BOXES",),
-                "thickness": ("INT", {"default": 2, "min": 1, "max": 12, "step": 1}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRDrawBoxes",
+            display_name="Draw Person Boxes",
+            category=CATEGORY,
+            inputs=[
+                io.Image.Input("image"),
+                BOXES.Input("boxes"),
+                io.Int.Input("thickness", default=2, min=1, max=12, step=1),
+            ],
+            outputs=[
+                io.Image.Output("image"),
+            ],
+        )
 
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("image",)
-    FUNCTION = "draw"
-    CATEGORY = CATEGORY
-
-    def draw(self, image, boxes, thickness):
+    @classmethod
+    def execute(cls, image, boxes, thickness) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         boxes = _support.boxes_to_xyxy(boxes, width, height).numpy()
@@ -86,29 +95,32 @@ class FlowHMRDrawBoxes:
             left, top, right, bottom = [int(round(value)) for value in box]
             _rect(canvas, left, top, right, bottom, thickness)
             out.append(canvas)
-        return (_support.frames_to_image(out),)
+        return io.NodeOutput(_support.frames_to_image(out))
 
 
-class FlowHMRMotionCurve:
+class FlowHMRMotionCurve(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-                "channels": (["root_velocity", "root_height", "foot_contacts", "joint_rotation_norm"],
-                             {"default": "root_velocity"}),
-                "height": ("INT", {"default": 320, "min": 128, "max": 1024, "step": 32}),
-                "width": ("INT", {"default": 960, "min": 256, "max": 2048, "step": 32}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionCurve",
+            display_name="Motion Curve Plot",
+            category=CATEGORY,
+            inputs=[
+                MOTION.Input("motion"),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+                io.Combo.Input("channels", options=["root_velocity", "root_height", "foot_contacts",
+                                                    "joint_rotation_norm"],
+                               default="root_velocity"),
+                io.Int.Input("height", default=320, min=128, max=1024, step=32),
+                io.Int.Input("width", default=960, min=256, max=2048, step=32),
+            ],
+            outputs=[
+                io.Image.Output("image"),
+            ],
+        )
 
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("image",)
-    FUNCTION = "plot"
-    CATEGORY = CATEGORY
-
-    def plot(self, motion, index, channels, height, width):
+    @classmethod
+    def execute(cls, motion, index, channels, height, width) -> io.NodeOutput:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
@@ -129,26 +141,29 @@ class FlowHMRMotionCurve:
         figure.canvas.draw()
         buffer = np.asarray(figure.canvas.buffer_rgba())[..., :3]
         plt.close(figure)
-        return (torch.from_numpy(buffer.astype(np.float32) / 255.0)[None],)
+        return io.NodeOutput(torch.from_numpy(buffer.astype(np.float32) / 255.0)[None])
 
 
-class FlowHMRRootTrajectory:
+class FlowHMRRootTrajectory(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-                "size": ("INT", {"default": 640, "min": 128, "max": 2048, "step": 32}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRRootTrajectory",
+            display_name="Root Trajectory Plot",
+            category=CATEGORY,
+            inputs=[
+                MOTION.Input("motion"),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+                io.Int.Input("size", default=640, min=128, max=2048, step=32),
+            ],
+            outputs=[
+                io.Image.Output("image"),
+                io.Float.Output("travel_m"),
+            ],
+        )
 
-    RETURN_TYPES = ("IMAGE", "FLOAT")
-    RETURN_NAMES = ("image", "travel_m")
-    FUNCTION = "draw"
-    CATEGORY = CATEGORY
-
-    def draw(self, motion, index, size):
+    @classmethod
+    def execute(cls, motion, index, size) -> io.NodeOutput:
         path = _root_path(motion, index)
         canvas = np.full((size, size, 3), 255, dtype=np.uint8)
         margin = max(8, size // 20)
@@ -162,7 +177,7 @@ class FlowHMRRootTrajectory:
             _disc(canvas, points[0], max(3, size // 100), color=(20, 160, 60))
             _disc(canvas, points[-1], max(3, size // 100), color=(200, 40, 40))
         travel = float(np.linalg.norm(np.diff(path[:, [0, 2]], axis=0), axis=-1).sum())
-        return (torch.from_numpy(canvas.astype(np.float32) / 255.0)[None], travel)
+        return io.NodeOutput(torch.from_numpy(canvas.astype(np.float32) / 255.0)[None], travel)
 
 
 def _project(track, width, height, camera, distance):

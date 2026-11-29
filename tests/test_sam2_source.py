@@ -241,9 +241,9 @@ class Report(unittest.TestCase):
                            for _ in range(len(self.clip))]
 
     def _run(self):
-        return segmentation.FlowHMRSAM2Segment().segment(
+        return segmentation.FlowHMRSAM2Segment.execute(
             StubPredictor(), self.image, self.detections, anchor_frame=0, people=1,
-            precision="float32")
+            precision="float32").args
 
     def test_the_report_names_the_mask_frame_source(self):
         segments, report = self._run()

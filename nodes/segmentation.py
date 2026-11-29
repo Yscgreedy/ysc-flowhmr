@@ -3,6 +3,8 @@
 import numpy as np
 import torch
 
+from comfy_api.latest import io
+
 from ..flowhmr_core import body_boxes, paths as core_paths, sam2_adapter
 from . import _cache, _support
 
@@ -10,59 +12,69 @@ CATEGORY = "YSC/FlowHMR/Perception"
 PALETTE = ((0.20, 1.00, 0.35), (0.30, 0.55, 1.00), (1.00, 0.65, 0.15),
            (1.00, 0.30, 0.55), (0.65, 0.35, 1.00), (0.20, 0.95, 0.95))
 
+SAM2 = io.Custom("FLOWHMR_SAM2")
+SEGMENTS = io.Custom("FLOWHMR_SEGMENTS")
+DETECTIONS = io.Custom("FLOWHMR_DETECTIONS")
+BOXES = io.Custom("FLOWHMR_BOXES")
 
-class SAM2Loader:
+
+class SAM2Loader(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "checkpoint": (_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.SAM2_CKPT),),
-                "device": (list(_support.DEVICES), {"default": "auto"}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="SAM2Loader",
+            display_name="SAM 2.1 Loader",
+            category=CATEGORY,
+            inputs=[
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.SAM2_CKPT)),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
+            ],
+            outputs=[
+                SAM2.Output("sam2"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_SAM2", "STRING")
-    RETURN_NAMES = ("sam2", "report")
-    FUNCTION = "load"
-    CATEGORY = CATEGORY
-
-    def load(self, checkpoint, device):
+    @classmethod
+    def execute(cls, checkpoint, device) -> io.NodeOutput:
         path = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.SAM2_CKPT)
         path = _support.require(path, f"SAM 2.1 checkpoint not found under models/{core_paths.FOLDER_PERCEPTION}")
         target = _support.torch_device(device)
         key = ("sam2", path, str(target))
         model = _cache.get(key) or _cache.put(key, sam2_adapter.load_predictor(path, target))
-        return (model, f"sam 2.1 | {path} | {target}")
+        return io.NodeOutput(model, f"sam 2.1 | {path} | {target}")
 
 
-class FlowHMRSAM2Segment:
+class FlowHMRSAM2Segment(io.ComfyNode):
     """Propagate one box per person from an anchor frame; keeps ids through a crossing."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "sam2": ("FLOWHMR_SAM2",),
-                "image": ("IMAGE",),
-                "detections": ("FLOWHMR_DETECTIONS",),
-                "anchor_frame": ("INT", {"default": -1, "min": -1, "max": 4095, "step": 1,
-                                         "tooltip": "-1 picks the opening frame where the people are furthest apart."}),
-                "people": ("INT", {"default": 0, "min": 0, "max": len(PALETTE), "step": 1,
-                                   "tooltip": "0 keeps every person found in the opening frames, up to the limit."}),
-                "precision": ([ "bfloat16", "float32" ], {"default": "bfloat16"}),
-            },
-            "optional": {
-                "offload_after": ("BOOLEAN", {"default": False,
-                                              "tooltip": "Move SAM 2.1 weights back to CPU after segmentation."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRSAM2Segment",
+            display_name="SAM 2.1 Person Segment",
+            category=CATEGORY,
+            inputs=[
+                SAM2.Input("sam2"),
+                io.Image.Input("image"),
+                DETECTIONS.Input("detections"),
+                io.Int.Input("anchor_frame", default=-1, min=-1, max=4095, step=1,
+                             tooltip="-1 picks the opening frame where the people are furthest apart."),
+                io.Int.Input("people", default=0, min=0, max=len(PALETTE), step=1,
+                             tooltip="0 keeps every person found in the opening frames, up to the limit."),
+                io.Combo.Input("precision", options=["bfloat16", "float32"], default="bfloat16"),
+                io.Boolean.Input("offload_after", default=False, optional=True,
+                                 tooltip="Move SAM 2.1 weights back to CPU after segmentation."),
+            ],
+            outputs=[
+                SEGMENTS.Output("segments"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_SEGMENTS", "STRING")
-    RETURN_NAMES = ("segments", "report")
-    FUNCTION = "segment"
-    CATEGORY = CATEGORY
-
-    def segment(self, sam2, image, detections, anchor_frame, people, precision, offload_after=False):
+    @classmethod
+    def execute(cls, sam2, image, detections, anchor_frame, people, precision, offload_after=False) -> io.NodeOutput:
         frames = _support.frames_view(image)
         count = min(len(frames), len(detections))
         boxes_by_frame = [detections[index]["boxes"].detach().cpu().numpy() for index in range(count)]
@@ -95,30 +107,32 @@ class FlowHMRSAM2Segment:
             lines.append(f"  person {index}: prompt {[round(float(v), 1) for v in prompts[index]]} "
                          f"visible {int((segments['areas'][index] > 0).sum())}/{count} frames, "
                          f"{covered / 1e6:.2f} Mpx total")
-        return (segments, "\n".join(lines))
+        return io.NodeOutput(segments, "\n".join(lines))
 
 
-class FlowHMRMaskBodyBoxes:
+class FlowHMRMaskBodyBoxes(io.ComfyNode):
     """Turn one person's SAM 2.1 masks into body-sized crops the estimator can use."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "segments": ("FLOWHMR_SEGMENTS",),
-                "person": ("INT", {"default": 0, "min": 0, "max": len(PALETTE) - 1, "step": 1}),
-            },
-            "optional": {
-                "detector_boxes": ("FLOWHMR_BOXES", {"tooltip": "Tracked boxes for this person; unioned into reliable frames."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMaskBodyBoxes",
+            display_name="SAM 2.1 Body Boxes",
+            category=CATEGORY,
+            inputs=[
+                SEGMENTS.Input("segments"),
+                io.Int.Input("person", default=0, min=0, max=len(PALETTE) - 1, step=1),
+                BOXES.Input("detector_boxes", optional=True,
+                            tooltip="Tracked boxes for this person; unioned into reliable frames."),
+            ],
+            outputs=[
+                BOXES.Output("boxes"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_BOXES", "STRING")
-    RETURN_NAMES = ("boxes", "report")
-    FUNCTION = "build"
-    CATEGORY = CATEGORY
-
-    def build(self, segments, person, detector_boxes=None):
+    @classmethod
+    def execute(cls, segments, person, detector_boxes=None) -> io.NodeOutput:
         index = int(person)
         if index >= segments["areas"].shape[0]:
             raise IndexError(f"segments hold {segments['areas'].shape[0]} people, cannot take person {index}")
@@ -133,29 +147,31 @@ class FlowHMRMaskBodyBoxes:
         boxes[: ready[0]] = boxes[ready[0]]
         report = (f"{body_boxes.summarize(result)} | anchor {segments['anchor']} | "
                   f"masks {body_boxes.BODY_POLICY_VERSION}")
-        return (torch.from_numpy(boxes), report)
+        return io.NodeOutput(torch.from_numpy(boxes), report)
 
 
-class FlowHMRMaskOverlay:
+class FlowHMRMaskOverlay(io.ComfyNode):
     """Tint one person's mask over the frames, to check identity before sampling."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "segments": ("FLOWHMR_SEGMENTS",),
-                "image": ("IMAGE",),
-                "person": ("INT", {"default": 0, "min": 0, "max": len(PALETTE) - 1, "step": 1}),
-                "alpha": ("FLOAT", {"default": 0.45, "min": 0.0, "max": 1.0, "step": 0.05}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMaskOverlay",
+            display_name="SAM 2.1 Mask Overlay",
+            category="YSC/FlowHMR/Visualize",
+            inputs=[
+                SEGMENTS.Input("segments"),
+                io.Image.Input("image"),
+                io.Int.Input("person", default=0, min=0, max=len(PALETTE) - 1, step=1),
+                io.Float.Input("alpha", default=0.45, min=0.0, max=1.0, step=0.05),
+            ],
+            outputs=[
+                io.Image.Output("image"),
+            ],
+        )
 
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("image",)
-    FUNCTION = "draw"
-    CATEGORY = "YSC/FlowHMR/Visualize"
-
-    def draw(self, segments, image, person, alpha):
+    @classmethod
+    def execute(cls, segments, image, person, alpha) -> io.NodeOutput:
         _annotate(segments)
         frames = _support.frames_view(image)
         colour = np.asarray(PALETTE[int(person) % len(PALETTE)], dtype=np.float32)
@@ -168,7 +184,7 @@ class FlowHMRMaskOverlay:
             if np.isfinite(box).all():
                 _outline(canvas, box, colour)
             result.append(np.clip(canvas * 255.0, 0, 255).astype(np.uint8))
-        return (_support.frames_to_image(result),)
+        return io.NodeOutput(_support.frames_to_image(result))
 
 
 def _outline(canvas, box, colour):

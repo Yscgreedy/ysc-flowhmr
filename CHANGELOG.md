@@ -22,6 +22,9 @@ frame-rate convention, and one source of truth behind every export.
 - Three internal seams: `flowhmr_core/identity.py` (the fields a cache key is
   built from), `flowhmr_core/vram.py` (the single VRAM/RAM admission point),
   and `flowhmr_core/worker/` (heavy work in a cancellable subprocess).
+- `tests/perf_run.py`: the 16 frame benchmark that writes `tests/perf/latest.json`
+  (sampling and decode only, so one run stays under five minutes), plus the
+  `tests/perf_history.jsonl` record the perf group compares against.
 - `tests/comfy_stub.py`: one `folder_paths` double for every test module.
 
 ### Changed

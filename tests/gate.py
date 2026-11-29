@@ -71,6 +71,22 @@ class GateFailure(Exception):
     """The check ran and found something wrong."""
 
 
+MODELS_ROOT = None   # --models-root, else FLOWHMR_MODELS_ROOT, else the ComfyUI folder next door
+
+
+def _models_root():
+    """Where the models are.  Nothing writes os.environ: a child process has to
+    see the same environment a plain checkout would, or the clean group stops
+    meaning "run this repo somewhere else"."""
+    if MODELS_ROOT:
+        return Path(MODELS_ROOT)
+    from_env = os.environ.get("FLOWHMR_MODELS_ROOT")
+    if from_env:
+        return Path(from_env)
+    candidate = _comfy_root() / "models"
+    return candidate if candidate.is_dir() else None
+
+
 def _short(path):
     """A path that reads from the plugin root, absolute when it lives outside it."""
     try:
@@ -289,11 +305,26 @@ def _glb_violations(path):
 def _probe_glb(folder):
     """A silent 16 frame export, written by the same writer the node calls."""
     paths, smpl, export = _plugin("flowhmr_core.paths", "flowhmr_core.smpl", "flowhmr_core.export")
+    return _probe_glb_with(paths, smpl, export, folder)
+
+
+def _probe_glb_with(paths, smpl, export, folder):
+    root = _models_root()
+    if root is None:
+        raise Skip("no models folder: pass --models-root, set FLOWHMR_MODELS_ROOT, or install under ComfyUI")
+    previous = os.environ.get("FLOWHMR_MODELS_ROOT")
+    os.environ["FLOWHMR_MODELS_ROOT"] = str(root)
     try:
-        body_path, variant = paths.resolve_body_variant("auto")
-    except FileNotFoundError:
-        raise Skip("no SMPL-H body model under models/flowhmr_body/smplh/ (--models-root)")
-    body = smpl.load_body(body_path, device="cpu", variant=variant)
+        try:
+            body_path, variant = paths.resolve_body_variant("auto")
+        except FileNotFoundError:
+            raise Skip(f"no SMPL-H body model under {root}/flowhmr_body/smplh/")
+        body = smpl.load_body(body_path, device="cpu", variant=variant)
+    finally:
+        if previous is None:
+            os.environ.pop("FLOWHMR_MODELS_ROOT", None)
+        else:
+            os.environ["FLOWHMR_MODELS_ROOT"] = previous
     frames = 16
     rot6d = torch.zeros(1, frames, len(smpl.JOINT_NAMES), 6)
     rot6d[..., 0] = 1.0
@@ -370,16 +401,23 @@ def check_perf():
     if not latest.is_file():
         raise Skip(f"{_short(latest)} is not there yet: the 16 frame benchmark writes it")
     measured = json.loads(latest.read_text(encoding="utf-8"))
+    if measured.get("error"):
+        raise Skip(f"the benchmark could not run: {measured['error']}")
+    if all(measured.get(key) is None for key in METRICS):
+        raise Skip(f"{_short(latest)} has no measurement in it")
     entry = {"at": datetime.now().isoformat(timespec="seconds"), "rev": _git_rev(),
-             "clip": measured.get("clip", "unknown"), "frames": measured.get("frames")}
+             "clip": measured.get("clip", "unknown"), "frames": measured.get("frames"),
+             "steps": measured.get("steps")}
     entry.update({key: measured.get(key) for key in METRICS})
     previous = _previous_perf()
     _record_perf(entry)
     if previous is None:
         return f"first run on {entry['clip']}: baseline written to {PERF_HISTORY.name}, nothing to compare"
-    if previous.get("clip") != entry["clip"] or previous.get("frames") != entry["frames"]:
-        return (f"new baseline for {entry['clip']} {entry['frames']} frames: the last line was "
-                f"{previous.get('clip')} {previous.get('frames')} frames")
+    if (previous.get("clip") != entry["clip"] or previous.get("frames") != entry["frames"]
+            or previous.get("steps") != entry["steps"]):
+        return (f"new baseline for {entry['clip']} {entry['frames']} frames x {entry['steps']} steps:"
+                f" the last line was {previous.get('clip')} {previous.get('frames')} frames"
+                f" x {previous.get('steps')} steps")
     slower, failed = [], []
     for key in METRICS:
         if not previous.get(key) or entry[key] is None:
@@ -476,10 +514,8 @@ def main(argv=None):
                         help="ComfyUI models folder for the export probe (or FLOWHMR_MODELS_ROOT)")
     args = parser.parse_args(argv)
 
-    if args.models_root:
-        os.environ["FLOWHMR_MODELS_ROOT"] = args.models_root
-    elif "FLOWHMR_MODELS_ROOT" not in os.environ and (_comfy_root() / "models").is_dir():
-        os.environ["FLOWHMR_MODELS_ROOT"] = str(_comfy_root() / "models")
+    global MODELS_ROOT
+    MODELS_ROOT = args.models_root
     comfy_stub.install(ROOT)
     version = importlib.import_module(_plugin("version")[0].__name__).__version__
 

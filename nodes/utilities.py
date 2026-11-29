@@ -2,8 +2,11 @@
 
 import os
 
+import torch
+
 from ..flowhmr_core import paths as core_paths, rig_names, sources
 from ..flowhmr_core.smpl import JOINT_NAMES
+from ..version import __version__
 
 CATEGORY = "YSC/FlowHMR/Utils"
 
@@ -38,7 +41,8 @@ class FlowHMRModelPaths:
                 sources_lines.append(f"          copy the {row['package']} tree to {row['bundled']}")
             if not row["path"]:
                 missing.append(row["name"] + " source")
-        header = (f"model root: {core_paths.search_roots()}\n"
+        header = (f"ysc-flowhmr {__version__} | torch {torch.__version__}\n"
+                  f"model root: {core_paths.search_roots()}\n"
                   f"bodies: {core_paths.available_bodies() or 'none'}")
         return ("\n".join([header, *sources_lines, *lines]), "\n".join(missing) or "(none)")
 

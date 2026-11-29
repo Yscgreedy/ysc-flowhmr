@@ -1,0 +1,19 @@
+{
+  "at": "2026-11-29T20:47:01",
+  "chain": "flowhmr sample+decode",
+  "clip": "synthetic/zeros",
+  "excluded": [
+    "yolox",
+    "sam3d tokens",
+    "sam2"
+  ],
+  "frames": 16,
+  "load_s": 3.131,
+  "peak_rss_gb": 4.589,
+  "peak_vram_gb": 0.931,
+  "precision": "bfloat16",
+  "rev": "bacca05",
+  "s_per_frame": 0.1849,
+  "seconds": 2.958,
+  "steps": 20
+}

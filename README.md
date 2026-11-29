@@ -902,10 +902,24 @@ custom_nodes/ysc-flowhmr/third_party/   合计 7,900,623 B = 7.53 MiB
 `tests/perf/latest.json` 要一次 16 帧基准跑才有），不是失败，原因就印在同一行。
 全部 pass 或 skip → 退出码 0；任一 fail → 1。
 
+测试模块一律在**子进程**里跑（`sys.executable -m unittest discover`），不在门自己的进程里 import：
+门要报的是"别人 checkout 下来跑一遍"的结果，而不是被门自己灌满的 `sys.modules`。
+同理，门不为任何一组改写 `os.environ`——模型目录只在 `export` 探针取 body 的那一刻临时设、随即复原。
+
 **性能只做前后对比，不做绝对阈值。** 2.2 s/帧这类数字是某台机器某一天的，换卡就失效；
 `perf` 组每次把 s/帧、峰值显存（`torch.cuda.max_memory_allocated`）、峰值 RSS 追加到
-`tests/perf_history.jsonl`（带时间、git rev、素材名、帧数），再与上一条同素材记录比：
+`tests/perf_history.jsonl`（带时间、git rev、素材名、帧数、步数），再与上一条同素材记录比：
 1.25x 以内正常，1.25–2x 只在行里打 `WARN`、退出码仍是 0，超过 2x 才算失败；第一次跑只写基线。
+
+数字由 `python tests/perf_run.py` 产出（16 帧、20 步、bfloat16；跑之前自己拿 `_analysis/_gpu.lock`）：
+
+    python tests/perf_run.py                  # 写 tests/perf/latest.json
+    python tests/perf_run.py --frames 89      # 换素材长度，clip 名字要跟着换
+
+链路是 FlowHMR 网络本身（加载 → 采样 → 解码到 SMPL-H），不含 YOLOX / SAM 3D / SAM 2.1：
+那三个各自要一份权重，凑一起单次就超过 5 分钟。`latest.json` 里的 `chain` 与 `excluded`
+写明量到哪一步；跑不起来时（没卡、没权重、显存不够、锁被占 10 分钟）原因写进 `error` 字段，
+退出码仍是 0，门看到就 skip。
 
 数值证据也只有两种：golden 逐位（`numerics`，`tests/make_golden.py --check`）与解析用例
 （`time`，`tests/test_metrics_analytic.py`）。没有"与外部工具对齐"的组——那既没有可复算的真值，

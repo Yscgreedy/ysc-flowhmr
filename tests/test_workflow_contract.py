@@ -43,6 +43,12 @@ spec = importlib.util.spec_from_file_location(
 package = importlib.util.module_from_spec(spec)
 sys.modules["ysc_flowhmr"] = package
 
+# discover imports every test file into one process, and the modules that need
+# the plugin without its registry leave their skeleton in sys.modules.  A
+# leftover skeleton would hand this module an empty registry.
+for stale in ("ysc_flowhmr.nodes", "ysc_flowhmr.flowhmr_core"):
+    sys.modules.pop(stale, None)
+
 NODES = importlib.import_module("ysc_flowhmr.nodes")
 MAPPINGS = NODES.NODE_CLASS_MAPPINGS
 

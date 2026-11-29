@@ -24,8 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from flowhmr_core.worker import (Cancelled, Child, WorkerFailed, WorkerUnavailable, jobs,
-                                 payload, protocol, run, shutdown)
+from flowhmr_core.worker import (Cancelled, Child, WorkerFailed, WorkerNotReady,
+                                 WorkerUnavailable, jobs, payload, protocol, run, shutdown)
 
 FAKE = ROOT / "tests" / "worker_fake_stage.py"
 
@@ -167,6 +167,73 @@ class Spawned(unittest.TestCase):
         shutdown("probe")
         after = self.count(model="shutdown")
         self.assertNotEqual(after["pid"], before["pid"])
+
+
+class ReadyTimeout(unittest.TestCase):
+    """A child that is not ready inside its budget is killed, and its lane stops trying.
+
+    The module this child loads sleeps at import time, which is what an import
+    stuck in a third-party DLL load looks like from the parent's side.  The budget
+    here is set below even the boot cost of this build, which is the point: the
+    number, not the import, decides - and the answer the node layer catches is the
+    in-process one.
+    """
+
+    READY = "0.1"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp(prefix="flowhmr-ready-")
+        cls.stalled = Path(cls.root, "stalled_stage.py")
+        cls.stalled.write_text("import time\n\ntime.sleep(60)\n", encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutdown()
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def setUp(self):
+        self.output = tempfile.mkdtemp(prefix="flowhmr-ready-out-", dir=self.root)
+        os.environ["FLOWHMR_WORKER_READY_TIMEOUT"] = self.READY
+
+    def tearDown(self):
+        os.environ.pop("FLOWHMR_WORKER_READY_TIMEOUT", None)
+        shutdown()
+        shutil.rmtree(self.output, ignore_errors=True)
+
+    def job(self):
+        return {"stage": "stalled", "output": {"dir": self.output}}
+
+    def test_a_child_that_is_not_ready_in_time_hands_the_stage_back(self):
+        started = time.monotonic()
+        with self.assertRaises(WorkerNotReady) as caught:
+            run(self.job(), stages=(str(self.stalled),))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 10.0, "the budget, not the import, ends the wait")
+        self.assertIn(f"not ready in {self.READY} s", str(caught.exception))
+        self.assertIn("stalled", str(caught.exception))
+        # The node layer's fallback is exactly this: a WorkerUnavailable answer.
+        self.assertIsInstance(caught.exception, WorkerUnavailable)
+
+    def test_the_lane_does_not_pay_the_budget_twice(self):
+        with self.assertRaises(WorkerNotReady):
+            run(self.job(), stages=(str(self.stalled),))
+        started = time.monotonic()
+        with self.assertRaises(WorkerNotReady) as again:
+            run(self.job(), stages=(str(self.stalled),))
+        self.assertLess(time.monotonic() - started, 0.2, "a second prompt must not re-pay it")
+        self.assertIn("not retrying", str(again.exception))
+
+    def test_off_switches_the_child_path_off_without_a_process(self):
+        os.environ["FLOWHMR_WORKER"] = "off"
+        try:
+            started = time.monotonic()
+            with self.assertRaises(WorkerUnavailable) as caught:
+                run(self.job(), stages=(str(self.stalled),))
+            self.assertLess(time.monotonic() - started, 0.2)
+            self.assertIn("FLOWHMR_WORKER is off", str(caught.exception))
+        finally:
+            os.environ.pop("FLOWHMR_WORKER", None)
 
 
 class TokenJob(unittest.TestCase):

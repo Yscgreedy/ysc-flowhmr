@@ -10,11 +10,11 @@ stages themselves are in stages.py and are only imported by the child, so this
 package stays importable without torch for the boot path.
 """
 
-from .child import (Child, WorkerFailed, WorkerUnavailable, enabled, interrupted, run,
-                    shutdown)
+from .child import (Child, WorkerFailed, WorkerNotReady, WorkerUnavailable, enabled,
+                    interrupted, ready_timeout, run, shutdown)
 from .protocol import Event, ProtocolError, StreamDecoder, decode, encode
 from .runner import CancelFlag, Cancelled
 
 __all__ = ["CancelFlag", "Cancelled", "Child", "Event", "ProtocolError", "StreamDecoder",
-           "WorkerFailed", "WorkerUnavailable", "decode", "enabled", "encode", "interrupted",
-           "run", "shutdown"]
+           "WorkerFailed", "WorkerNotReady", "WorkerUnavailable", "decode", "enabled", "encode",
+           "interrupted", "ready_timeout", "run", "shutdown"]

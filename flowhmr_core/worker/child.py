@@ -6,7 +6,11 @@ stdin and writes protocol events to stdout until it has been idle for IDLE_SECON
 Spawning, feeding and stopping that child is all here; the stages it runs are in
 stages.py.
 
-Three things are this module's to guarantee, and each is one path below:
+A fourth thing is the machine's to break: a fresh interpreter can sit for minutes
+inside one third-party DLL load, so a child that is not ready inside READY_TIMEOUT
+is killed and its lane answers from this process for the rest of the session.
+
+Four things are this module's to guarantee, and each is one path below:
 
 - a result arrives whole or not at all - the child writes an npz through
   os.replace and payload.read checks the shapes the event declared;
@@ -15,7 +19,9 @@ Three things are this module's to guarantee, and each is one path below:
 - a child that died takes nothing with it - its exit code and the last lines of
   stderr become the error, and the next call spawns a new child.  A child that
   never managed to emit an event is Unavailable instead, which is the answer the
-  node layer falls back to the in-process call on.
+  node layer falls back to the in-process call on;
+- a child that is not ready in time is a lane that stops trying, not a prompt that
+  waits (WorkerNotReady, latched per stage until shutdown()).
 
 Contract: docs/contracts/worker.md.
 """
@@ -49,6 +55,11 @@ IDLE_SECONDS = 300.0
 CANCEL_GRACE = 1.5
 POLL = 0.1
 STDERR_LINES = 40
+# How long a fresh child has to say it is ready.  A first import inside a new
+# interpreter is normally seconds; on a machine where a DLL load stalls it can be
+# minutes, and a prompt must not wait that long.  FLOWHMR_WORKER_READY_TIMEOUT
+# overrides it; 0 waits forever, which is the pre-timeout behaviour.
+READY_TIMEOUT = 120.0
 
 
 class WorkerFailed(RuntimeError):
@@ -57,6 +68,15 @@ class WorkerFailed(RuntimeError):
 
 class WorkerUnavailable(RuntimeError):
     """No child could be started: the caller may run the stage in this process."""
+
+
+class WorkerNotReady(WorkerUnavailable):
+    """The child never became ready inside its budget.
+
+    Kept apart from the other Unavailable answers because it is the one that
+    latches: a machine that cannot start a child in two minutes will not start one
+    for the next prompt either, and every prompt must not pay the budget again.
+    """
 
 
 class Child:
@@ -73,6 +93,8 @@ class Child:
         self.stderr = collections.deque(maxlen=STDERR_LINES)
         self.seen = 0
         self.job_id = 0
+        self.ready_limit = ready_timeout()
+        self.fresh = True
         self._lock = threading.Lock()
 
     def alive(self):
@@ -100,7 +122,38 @@ class Child:
         threading.Thread(target=self._read_stderr,
                          args=(io.BufferedReader(self.process.stderr),),
                          name=f"{self.name}-stderr", daemon=True).start()
-        return self
+        self.fresh = True
+        return self._await_ready()
+
+    def _await_ready(self):
+        """Wait for the child's ready event, or take the tree down and say why.
+
+        Ready means the interpreter came up and the stage module imported.  Past
+        the budget the child is no use to this prompt and may never be any use to
+        the next: the tree is killed and the caller runs the stage here.
+        """
+        started = time.monotonic()
+        while True:
+            left = None
+            if self.ready_limit > 0:
+                left = self.ready_limit - (time.monotonic() - started)
+                if left <= 0:
+                    self.kill()
+                    raise WorkerNotReady(
+                        f"{self.name}: not ready in {self.ready_limit:g} s, "
+                        f"killed the process tree{self._tail()}")
+            try:
+                event = self.events.get(timeout=POLL if left is None else min(left, POLL))
+            except queue.Empty:
+                continue
+            if event is None:
+                raise self._died()
+            if event.kind == protocol.READY:
+                return self
+            if event.kind == protocol.FAILED:
+                self.seen += 1
+                raise WorkerUnavailable(f"{self.name}: the child could not start: "
+                                        + self._failure(event.payload) + self._tail())
 
     def run(self, job, on_event=None, cancel=None):
         """Run one job in the child and return its result dict.
@@ -153,16 +206,26 @@ class Child:
         # Every job is numbered: a cancel names one, so a cancel that crosses its
         # own result on the wire cannot stop the job after it.
         self.job_id += 1
+        sent = time.monotonic()
         self._send({"op": "job", "id": self.job_id, "job": job})
         deadline = None
         while True:
             try:
                 event = self.events.get(timeout=POLL)
             except queue.Empty:
+                now = time.monotonic()
                 if deadline is None:
+                    # A child that never got ready can still swallow the first job
+                    # whole - the import that stalls happens inside the stage - so
+                    # the same budget covers the first answer it owes.
+                    if self.fresh and self.ready_limit > 0 and now - sent > self.ready_limit:
+                        self.kill()
+                        raise WorkerNotReady(
+                            f"{self.name}: no event in {self.ready_limit:g} s on its first job, "
+                            f"killed the process tree{self._tail()}")
                     if cancel is not None and cancel():
                         deadline = self._ask_to_cancel()
-                elif time.monotonic() >= deadline:
+                elif now >= deadline:
                     self.kill()
                     raise Cancelled(f"{self.name}: no answer to cancel in {CANCEL_GRACE:g} s,"
                                     " killed the process tree")
@@ -171,10 +234,11 @@ class Child:
                 raise self._died()
             self.seen += 1
             if event.kind == protocol.RESULT:
+                self.fresh = False
                 return event.payload
             if event.kind == protocol.FAILED:
-                reason = event.payload.get("reason")
-                if reason == "cancelled":
+                self.fresh = False
+                if event.payload.get("reason") == "cancelled":
                     raise Cancelled(f"{self.name}: cancelled")
                 raise WorkerFailed(self._failure(event.payload))
             if on_event is not None:
@@ -220,15 +284,19 @@ class Child:
             except subprocess.TimeoutExpired:
                 self.kill()
                 code = None
-        tail = " | ".join(list(self.stderr)[-4:])
+        tail = self._tail()
         name, seen = self.name, self.seen
         self._drop()
-        detail = f"the child exited with code {code}" + (f": {tail}" if tail else "")
+        detail = f"the child exited with code {code}" + tail
         if seen:
             return WorkerFailed(f"{name}: {detail}")
         # Nothing ever arrived: the interpreter, the boot script or an import is
         # broken, and the stage itself never ran - the caller may run it here.
         return WorkerUnavailable(f"{name}: no event before exit, {detail}")
+
+    def _tail(self, lines=4):
+        """The last stderr lines, as a suffix for an error message."""
+        return "".join(f" | {line}" for line in list(self.stderr)[-lines:])
 
     @staticmethod
     def _failure(payload_):
@@ -285,6 +353,20 @@ class Child:
 
 
 _CHILDREN = {}
+# Stages whose child never became ready: every later prompt would pay the same
+# budget for the same answer, so the lane answers from memory instead.
+_BROKEN = {}
+
+
+def ready_timeout():
+    """Seconds a fresh child has to say it is ready; 0 waits forever."""
+    value = os.environ.get("FLOWHMR_WORKER_READY_TIMEOUT", "").strip()
+    if not value:
+        return READY_TIMEOUT
+    try:
+        return max(float(value), 0.0)
+    except ValueError:
+        return READY_TIMEOUT
 
 
 def enabled():
@@ -313,21 +395,38 @@ def run(job, on_event=None, cancel=None, stages=()):
     child that has to be started, which is how a lane keeps a stage outside
     stages.py.
     """
+    if not enabled():
+        raise WorkerUnavailable("FLOWHMR_WORKER is off")
     stage = job.get("stage") if isinstance(job, dict) else None
     if not isinstance(stage, str) or not stage:
         raise ValueError(f"a job needs a stage name, got {job!r:.120}")
+    broken = _BROKEN.get(stage)
+    if broken is not None:
+        raise WorkerNotReady(f"{broken} (not retrying)")
     child = _CHILDREN.get(stage)
     if child is None or not child.alive():
         child = _CHILDREN[stage] = Child(stage, stages=stages)
-    return child.run(job, on_event, cancel)
+    try:
+        return child.run(job, on_event, cancel)
+    except WorkerUnavailable as error:
+        _CHILDREN.pop(stage, None)
+        if isinstance(error, WorkerNotReady):
+            _BROKEN[stage] = str(error)
+        raise
 
 
 def shutdown(stage=None):
-    """Stop one resident child, or all of them, and wait for the trees to go."""
+    """Stop one resident child, or all of them, and forget what would not start.
+
+    Forgetting the latched failures is what makes this the way out of a bad
+    machine state: the next prompt tries a child again.
+    """
     for name in [stage] if stage else list(_CHILDREN):
         child = _CHILDREN.pop(name, None)
         if child is not None:
             child.close()
+    for name in [stage] if stage else list(_BROKEN):
+        _BROKEN.pop(name, None)
 
 
 atexit.register(shutdown)

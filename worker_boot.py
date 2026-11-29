@@ -10,13 +10,16 @@ stdin.
 
 In --serve mode stdin carries one JSON line per command:
 
-    {"op": "job", "job": {...}}      run it; progress/result/failed come back
-    {"op": "cancel"}                 set the flag the running stage polls
-    {"op": "stop"}                   exit between jobs
+    {"op": "job", "id": 7, "job": {...}}   run it; progress/ready/result/failed come back
+    {"op": "cancel", "id": 7}              set the flag the running stage polls
+    {"op": "stop"}                         exit between jobs
 
-The cancel line is answered by the reader thread while the stage is running,
-which is the only way to reach a flag inside a pass that owns the CPU.  The
-process exits after --idle seconds without a job, and that timeout is what
+ready goes out once the stage modules are imported, and is what the parent's
+budget waits for.  The cancel line is answered by the reader thread while the
+stage is running, which is the only way to reach a flag inside a pass that owns
+the CPU; that thread looks at the pipe instead of blocking on it (see _Commands),
+because a read parked on stdin makes the next DLL load in this process crawl.
+The process exits after --idle seconds without a job, and that timeout is what
 bounds how long a resident model outlives the prompt that loaded it.
 
 --stages adds a stage module (a dotted name or a .py path) beside the ones this
@@ -30,16 +33,29 @@ keeps going after a cancelled or failed job; the code is the last job's only in
 one-shot mode.
 """
 
+import ctypes
 import importlib
 import importlib.util
 import json
 import os
 import queue
+import select
 import signal
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+
+    _PEEK = ctypes.windll.kernel32.PeekNamedPipe
+    _PEEK.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                      ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p)
+    _PEEK.restype = ctypes.c_int
+else:
+    _PEEK = None
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -81,15 +97,18 @@ def _import(name):
     return module
 
 
-def _load_stages(extra=()):
+def _load_stages(emit, extra=()):
     """Register the stages this build ships, plus any module the parent named.
 
     Called after the job is known to be one: a bad JSON file or an unknown stage
     must not pay for torch, and that is the whole reason it is not an import at
-    the top of this file.
+    the top of this file.  The ready event goes out when it returns, because until
+    then the process cannot run anything - and an import that never returns is
+    exactly what the parent's ready budget is there to stop waiting for.
     """
     for name in (STAGES_MODULE,) + tuple(extra):
         _import(name)
+    emit(protocol.Event(protocol.READY, {"pid": os.getpid()}))
 
 
 def _trace_after():
@@ -120,13 +139,24 @@ def _run_job(job, emit, flag):
 
 
 class _Commands:
-    """stdin as commands, read ahead so a cancel is seen while a job runs."""
+    """stdin as commands, read without parking a thread inside a read.
+
+    A thread blocked in a read on stdin makes the next DLL load in this process
+    crawl: measured here, `import torchmetrics` takes 9.8 s on its own and more
+    than 150 s with such a thread in the process.  The stages import their
+    third-party trees while serving, so this thread looks at the pipe instead of
+    waiting on it - PeekNamedPipe on Windows, select on POSIX - and only calls
+    os.read when there is something to read.
+    """
+
+    INTERVAL = 0.05
 
     def __init__(self, stream, flag):
         self.queue = queue.Queue()
         self.flag = flag
         self.cancelled = set()
-        threading.Thread(target=self._read, args=(stream,), daemon=True).start()
+        self.fd = stream.fileno()
+        threading.Thread(target=self._read, daemon=True).start()
 
     def get(self, timeout):
         return self.queue.get(timeout=timeout)
@@ -143,32 +173,61 @@ class _Commands:
             return False
         return True
 
-    def _read(self, stream):
+    def _read(self):
+        buffer = b""
         try:
-            for line in stream:
-                text = line.decode("utf-8", "replace").strip()
-                if not text:
+            while True:
+                waiting = self._waiting()
+                if waiting < 0:
+                    break
+                if not waiting:
+                    time.sleep(self.INTERVAL)
                     continue
-                try:
-                    message = json.loads(text)
-                except ValueError:
-                    continue        # a stray line from the parent is not a reason to stop
-                if isinstance(message, dict) and message.get("op") == "cancel":
-                    # Answered here rather than by the job loop: the stage that has
-                    # to see this is running, and the loop is not looking.
-                    self.cancelled.add(message.get("id"))
-                    self.flag.set()
-                else:
-                    self.queue.put(message)
+                chunk = os.read(self.fd, 65536)
+                if not chunk:
+                    break
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    self._take(line)
+        except OSError:
+            pass
         finally:
+            if buffer.strip():
+                self._take(buffer)
             self.queue.put(None)
+
+    def _waiting(self):
+        """Bytes waiting on stdin: >0 something, 0 nothing yet, <0 the pipe is gone."""
+        if _PEEK is not None:
+            count = ctypes.c_ulong(0)
+            handle = msvcrt.get_osfhandle(self.fd)
+            if not _PEEK(ctypes.c_void_p(handle), None, 0, None, ctypes.byref(count), None):
+                return -1
+            return int(count.value)
+        ready, _, _ = select.select([self.fd], [], [], 0)
+        return 1 if ready else 0
+
+    def _take(self, raw):
+        text = raw.decode("utf-8", "replace").strip()
+        if not text:
+            return
+        try:
+            message = json.loads(text)
+        except ValueError:
+            return              # a stray line from the parent is not a reason to stop
+        if isinstance(message, dict) and message.get("op") == "cancel":
+            # Answered here rather than by the job loop: the stage that has to see
+            # this is running, and the loop is not looking.
+            self.cancelled.add(message.get("id"))
+            self.flag.set()
+        else:
+            self.queue.put(message)
 
 
 def _serve(emit, flag, idle, stages=()):
     """Jobs until the parent stops us or nothing has come for 'idle' seconds."""
-    _load_stages(stages)
-    # stdin.buffer is already buffered; a second BufferedReader around it would
-    # read ahead with read(n) and only hand over a line once the pipe closed.
+    _load_stages(emit, stages)
     commands = _Commands(sys.stdin.buffer, flag)
     while True:
         try:
@@ -230,7 +289,7 @@ def main(argv=None):
         emit(protocol.Event(protocol.FAILED, {"reason": "bad job", "error": str(error)}))
         return runner.EXIT_FAILED
     try:
-        _load_stages(stages)
+        _load_stages(emit, stages)
     except (OSError, ValueError, ImportError) as error:
         emit(protocol.Event(protocol.FAILED, {"reason": "bad stage module", "error": str(error)}))
         return runner.EXIT_FAILED

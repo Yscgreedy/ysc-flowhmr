@@ -26,9 +26,10 @@ MAX_LINE = 64 * 1024
 
 PROGRESS = "progress"
 COMPUTE_PLAN = "compute_plan"
+READY = "ready"
 RESULT = "result"
 FAILED = "failed"
-KINDS = (PROGRESS, COMPUTE_PLAN, RESULT, FAILED)
+KINDS = (PROGRESS, COMPUTE_PLAN, READY, RESULT, FAILED)
 
 
 class ProtocolError(ValueError):

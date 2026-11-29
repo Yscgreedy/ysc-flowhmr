@@ -6,6 +6,21 @@ decode that chose its own root path, are enough to say whether the join steps.
 The real fixture under ComfyUI/output/flowhmr/ is used where a p95 of
 frame-to-frame steps means something; everything else is synthetic, so a failure
 names the property rather than the picture.
+
+The long shot the plan is checked against is five of the rose shots joined end to
+end.  All 24 are h264 1920x1080 30 fps, so the join is a stream copy:
+
+    cd /d/works/BlenderProject/projects/rose/refs/source/shots
+    ls shot19a_*.mp4 shot19b_*.mp4 shot19c_*.mp4 shot20_*.mp4 shot21_*.mp4 \
+        | sed "s|^|file 'D:/works/BlenderProject/projects/rose/refs/source/shots/|; s|$|'|" \
+        > list.txt
+    ffmpeg -f concat -safe 0 -i list.txt -c copy -y joined.mp4
+
+which is 1105 frames / 36.833 s at 30 fps: four segments of 360 with a 12 frame
+overlap, three seams, and a joined length of 1105 - a hard cut would carry the
+36 shared frames twice and run 1.2 s long.  The frames a seam is measured on
+need a decode, so the motion there is the recorded fixture; the plan and the
+length are the real shot.
 """
 
 import contextlib

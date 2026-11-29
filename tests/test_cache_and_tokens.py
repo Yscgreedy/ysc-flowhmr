@@ -17,6 +17,8 @@ import types
 import unittest
 from pathlib import Path
 
+import comfy_stub
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -29,18 +31,39 @@ def _register(name, directory):
     return module
 
 
-sys.modules.setdefault("folder_paths", types.ModuleType("folder_paths"))
-if "ysc_flowhmr" not in sys.modules:
-    _register("ysc_flowhmr", ROOT)
-    _register("ysc_flowhmr.nodes", ROOT / "nodes")   # skip the registry __init__
-    core = _register("ysc_flowhmr.flowhmr_core", ROOT / "flowhmr_core")
-    stub = types.ModuleType("ysc_flowhmr.flowhmr_core.sam3d_adapter")
-    stub.FEATURE_DIM = 3072
-    sys.modules["ysc_flowhmr.flowhmr_core.sam3d_adapter"] = stub
-    core.sam3d_adapter = stub
+PINNED = ("ysc_flowhmr", "ysc_flowhmr.nodes", "ysc_flowhmr.flowhmr_core",
+          "ysc_flowhmr.flowhmr_core.sam3d_adapter")
 
-cache = importlib.import_module("ysc_flowhmr.nodes._cache")
-tokens = importlib.import_module("ysc_flowhmr.flowhmr_core.tokens")
+
+def _import_pinned(*names):
+    """Import 'names' with the package skeleton pinned, then put sys.modules back.
+
+    The pins are only needed while 'tokens' reads FEATURE_DIM at module scope.
+    discover imports every test file before running any of them, so a stub left
+    in sys.modules here becomes test_source_import's adapter and hands
+    test_workflow_contract an empty node registry.
+    """
+    kept = {name: sys.modules.get(name) for name in PINNED + names}
+    if "ysc_flowhmr" not in sys.modules:
+        _register("ysc_flowhmr", ROOT)
+        _register("ysc_flowhmr.nodes", ROOT / "nodes")   # skip the registry __init__
+        core = _register("ysc_flowhmr.flowhmr_core", ROOT / "flowhmr_core")
+        stub = types.ModuleType("ysc_flowhmr.flowhmr_core.sam3d_adapter")
+        stub.FEATURE_DIM = 3072
+        sys.modules["ysc_flowhmr.flowhmr_core.sam3d_adapter"] = stub
+        core.sam3d_adapter = stub
+    try:
+        return tuple(importlib.import_module(name) for name in names)
+    finally:
+        for name, module in kept.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+comfy_stub.install(ROOT)
+cache, tokens = _import_pinned("ysc_flowhmr.nodes._cache", "ysc_flowhmr.flowhmr_core.tokens")
 
 
 class ModelCache(unittest.TestCase):

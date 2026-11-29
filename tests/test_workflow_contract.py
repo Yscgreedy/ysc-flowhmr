@@ -17,9 +17,10 @@ import importlib
 import importlib.util
 import json
 import sys
-import types
 import unittest
 from pathlib import Path
+
+import comfy_stub
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
@@ -35,21 +36,7 @@ PLATFORM_OUTPUTS = {
 }
 
 
-def _folder_paths():
-    """Just enough of ComfyUI's model registry for INPUT_TYPES() to run."""
-    module = types.ModuleType("folder_paths")
-    module.models_dir = str(ROOT / "models")
-    module.get_filename_list = lambda name: []
-    module.get_folder_paths = lambda name: []
-    module.get_full_path = lambda name, value: None
-    module.get_output_directory = lambda: str(ROOT / "output")
-    module.get_input_directory = lambda: str(ROOT / "input")
-    module.get_temp_directory = lambda: str(ROOT / "temp")
-    module.add_model_folder_path = lambda *args, **kwargs: None
-    return module
-
-
-sys.modules["folder_paths"] = _folder_paths()
+comfy_stub.install(ROOT)
 
 spec = importlib.util.spec_from_file_location(
     "ysc_flowhmr", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])

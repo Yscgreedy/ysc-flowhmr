@@ -16,6 +16,7 @@ FlowHMR 视频动捕搬进 ComfyUI：普通视频 → 3D 人体动作 → SMPL-H
 - 8 排错
 - 9 实现说明 — 9.1 token 落盘复用 / 9.2 源码树随插件分发 / 9.3 相机链口径修正 / 9.4 旋钮变更
 - 10 许可与致谢
+- 11 版本与测试
 
 ## 1 简介
 
@@ -859,3 +860,57 @@ custom_nodes/ysc-flowhmr/third_party/   合计 7,900,623 B = 7.53 MiB
   凡是你发布的、包含 SMPL-H 衍生网格或动作的内容，都继承这些条款。
 - 致谢：FlowHMR 作者（动作生成网络与桌面管线）、Meta AI（SAM 3D Body、DINOv3、SAM 2.1、VGGT-Omega）、
   Megvii（YOLOX）、HaMeR 作者（手部重建）。
+
+## 11 版本与测试
+
+版本只有一个来源：`version.py` 的 `__version__`，包级可见 `ysc_flowhmr.__version__`（在 `__all__` 里），
+每个版本由 `CHANGELOG.md` 记录。要报版本就读这个字符串，不要再抄一份。
+
+### 11.1 单元测试
+
+不需要权重、不需要 GPU，fixtures 全在仓库里：
+
+    python -m unittest discover -s tests
+
+**入口只认这一种写法。** 本机 site-packages 里另有一个 top-level 包 `tests`
+（`ComfyUI-aki-v3/python/Lib/site-packages/tests`），所以 `python -m unittest tests.test_motion_keys`
+解析到的是它，跑出来是别人的用例；`discover -s tests` 把 `tests/` 自己放进 `sys.path`、按裸模块名
+导入，才落在本插件上。单文件调试仍然可以 `python tests/test_motion_keys.py`。
+
+测试文件共用同一个 `folder_paths` 桩（`tests/comfy_stub.py`）：discover 把全部测试放进同一个进程，
+而 `nodes/_support` 在导入时就把 `folder_paths` 绑定了，所以桩必须幂等、并且能替换更薄的桩。
+
+### 11.2 一键验收门
+
+按计划 §7 分成七组：
+
+    python tests/gate.py --list      # 七组、各自要什么、lane 归属
+    python tests/gate.py --all       # 一次跑全部
+    python tests/gate.py --lane L-E  # 只跑一条 lane 的组
+
+| 组 | 查什么 | 需要 |
+|---|---|---|
+| `schema` | `examples/*.json` 与节点 schema 一致 | 无 |
+| `numerics` | golden 逐位（max abs diff = 0） | `tests/golden/` 与 `tests/make_golden.py --check` |
+| `time` | 24/30/60 fps 的解析用例（时间量的口径） | `tests/test_metrics_analytic.py` |
+| `export` | GLB 规范：POSITION 的 min/max 是数组、JOINTS_0 无符号、WEIGHTS_0 逐顶点和为 1、rig 骨骼数对齐 | SMPL-H body 模型 |
+| `perf` | s/帧、峰值显存、RSS 与上一次跑同一段的比值 | CUDA，以及一次 16 帧基准跑写出的 `tests/perf/latest.json` |
+| `robust` | worker seam 的 OOM / 取消 / 版本漂移用例 | `flowhmr_core/worker/` |
+| `clean` | 没有 `*.part.npz` 半文件；整套测试在一个进程里干净 | 无 |
+
+读法：每组一行，`[pass]` / `[skip]` / `[fail]`。`skip` 是这一组的素材还没到位（例如
+`tests/perf/latest.json` 要一次 16 帧基准跑才有），不是失败，原因就印在同一行。
+全部 pass 或 skip → 退出码 0；任一 fail → 1。
+
+**性能只做前后对比，不做绝对阈值。** 2.2 s/帧这类数字是某台机器某一天的，换卡就失效；
+`perf` 组每次把 s/帧、峰值显存（`torch.cuda.max_memory_allocated`）、峰值 RSS 追加到
+`tests/perf_history.jsonl`（带时间、git rev、素材名、帧数），再与上一条同素材记录比：
+1.25x 以内正常，1.25–2x 只在行里打 `WARN`、退出码仍是 0，超过 2x 才算失败；第一次跑只写基线。
+
+数值证据也只有两种：golden 逐位（`numerics`，`tests/make_golden.py --check`）与解析用例
+（`time`，`tests/test_metrics_analytic.py`）。没有"与外部工具对齐"的组——那既没有可复算的真值，
+也不该由门来假装。
+
+`export` 组用一个 16 帧的静默姿态写一个 GLB 到临时目录再做规范检查，只需要 SMPL-H body 模型、
+不碰权重；模型不在默认位置时用 `--models-root PATH` 或环境变量 `FLOWHMR_MODELS_ROOT` 指过去。
+

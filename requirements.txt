@@ -1,13 +1,22 @@
-# torch / torchvision come from ComfyUI itself.
-# numpy, scipy, einops, PyYAML, Pillow and tqdm are installed by ComfyUI as well;
-# they are listed here so every import the plugin makes is traceable.
-numpy
-scipy
-einops
-PyYAML
-Pillow
-matplotlib
-opencv-python
+# torch / torchvision come from ComfyUI itself and are not pinned here.
+#
+# Each line is a compatible range: the lower bound is the oldest release with
+# the API this plugin calls, the upper bound is the next major, so a breaking
+# bump fails at install instead of surfacing as a wrong number three nodes
+# later.  Verified against what this machine runs: numpy 2.3.5, scipy 1.17.0,
+# einops 0.8.1, PyYAML 6.0.3, Pillow 12.1.0, opencv 4.13.0, matplotlib 3.10.8.
+numpy>=1.23,<3          # arrays and dtypes only; no 2.x-only call, 3.0 would break them
+scipy>=1.9,<2           # spatial.transform Rotation/Slerp, ndimage, optimize
+einops>=0.6,<1          # rearrange, used by the vendored network modules
+PyYAML>=6,<7            # yaml.safe_load for config.yml
+Pillow>=9,<13           # PIL.Image, reached only on the VGGT image path
+opencv-python>=4.6,<5   # cv2 resize/warp in the perception and metric paths
+# Optional visualization path: only the plot node needs it, and it is imported
+# inside that node (nodes/visualize.py, the plot method), so a workflow that
+# never draws a motion runs without matplotlib installed.
+matplotlib>=3.5,<4
+
 # The SAM 2.1 nodes also need the official `sam2` package, installed from the
-# SAM 2 release next to `sam2.1_hiera_small.pt`.
+# SAM 2 release next to `sam2.1_hiera_small.pt`; upstream publishes no PyPI
+# distribution to pin.
 # `flash_attn` is optional: without it the vendored attention uses torch SDPA.

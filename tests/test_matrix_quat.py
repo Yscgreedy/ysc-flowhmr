@@ -15,10 +15,10 @@ import importlib
 import importlib.util
 import math
 import sys
-import types
 import unittest
 from pathlib import Path
 
+import comfy_stub
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +34,7 @@ def _register(name, directory):
     return module
 
 
-sys.modules.setdefault("folder_paths", types.ModuleType("folder_paths"))
+comfy_stub.install(ROOT)
 if "ysc_flowhmr" not in sys.modules:
     _register("ysc_flowhmr", ROOT)
 

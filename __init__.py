@@ -9,6 +9,7 @@ import os
 import folder_paths
 
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+from .version import __version__
 
 MODEL_FOLDERS = {
     "flowhmr": "flowhmr",
@@ -20,4 +21,4 @@ MODEL_FOLDERS = {
 for name, folder in MODEL_FOLDERS.items():
     folder_paths.add_model_folder_path(name, os.path.join(folder_paths.models_dir, folder))
 
-__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "__version__"]

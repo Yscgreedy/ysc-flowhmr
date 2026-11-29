@@ -1,9 +1,15 @@
-"""Node registry for ysc-flowhmr."""
+"""Node registry for ysc-flowhmr.
+
+ComfyUI's loader takes NODE_CLASS_MAPPINGS or comfy_entrypoint, never both
+(nodes.py), so this module exposes only the entrypoint.  Nodes migrated to V3
+are collected as they are; the ones still written against INPUT_TYPES go through
+nodes/v3.py, and node_classes() is the same list without the async for the tests.
+"""
+
+from comfy_api.latest import ComfyExtension, io
 
 from . import body, contact, exporting, loading, metrics, motion, perception, postprocess, segmentation, sole, utilities, visualize
-
-NODE_CLASS_MAPPINGS = {}
-NODE_DISPLAY_NAME_MAPPINGS = {}
+from .v3 import as_comfy_node, legacy_view
 
 MODULES = (loading, perception, segmentation, motion, body, postprocess, contact, sole, exporting, visualize, utilities, metrics)
 
@@ -72,19 +78,39 @@ DISPLAY_NAMES = {
     "FlowHMRDrawBoxes": "Draw Person Boxes",
     "FlowHMRMotionCurve": "Motion Curve Plot",
     "FlowHMRRootTrajectory": "Root Trajectory Plot",
-    "FlowHMRModelPaths": "FlowHMR Model Paths",
-    "FlowHMRRigBoneMap": "FlowHMR Rig Bone Map",
-    "FlowHMRFrameCount": "Image Batch Info",
-    "FlowHMRSeed": "Seed",
-    "FlowHMRPathJoin": "Path Join",
 }
 
-for module in MODULES:
-    for attribute in dir(module):
-        value = getattr(module, attribute)
-        if not isinstance(value, type) or not hasattr(value, "FUNCTION"):
-            continue
-        NODE_CLASS_MAPPINGS[attribute] = value
-        NODE_DISPLAY_NAME_MAPPINGS[attribute] = DISPLAY_NAMES.get(attribute, attribute)
 
-__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
+def _collect():
+    """Every node class in MODULES order: V3 classes as they are, V1 classes bridged."""
+    classes = []
+    for module in MODULES:
+        for attribute in sorted(dir(module)):
+            value = getattr(module, attribute)
+            if not isinstance(value, type):
+                continue
+            if issubclass(value, io.ComfyNode):
+                classes.append(value)
+            elif hasattr(value, "FUNCTION"):
+                classes.append(as_comfy_node(value, DISPLAY_NAMES.get(attribute, attribute)))
+    return classes
+
+
+NODES = tuple(_collect())
+
+
+def node_classes():
+    """The registry as a list, for the parity test and for the entrypoint."""
+    return list(NODES)
+
+
+class FlowHMRExtension(ComfyExtension):
+    async def get_node_list(self):
+        return node_classes()
+
+
+async def comfy_entrypoint():
+    return FlowHMRExtension()
+
+
+__all__ = ["comfy_entrypoint", "node_classes", "legacy_view"]

@@ -4,6 +4,8 @@ import os
 
 import torch
 
+from comfy_api.latest import io
+
 from ..flowhmr_core import paths as core_paths, rig_names, sources
 from ..flowhmr_core.smpl import JOINT_NAMES
 from ..version import __version__
@@ -11,17 +13,24 @@ from ..version import __version__
 CATEGORY = "YSC/FlowHMR/Utils"
 
 
-class FlowHMRModelPaths:
+class FlowHMRModelPaths(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"show_found": ("BOOLEAN", {"default": True})}}
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRModelPaths",
+            display_name="FlowHMR Model Paths",
+            category=CATEGORY,
+            inputs=[
+                io.Boolean.Input("show_found", default=True),
+            ],
+            outputs=[
+                io.String.Output("report"),
+                io.String.Output("missing"),
+            ],
+        )
 
-    RETURN_TYPES = ("STRING", "STRING")
-    RETURN_NAMES = ("report", "missing")
-    FUNCTION = "report"
-    CATEGORY = CATEGORY
-
-    def report(self, show_found):
+    @classmethod
+    def execute(cls, show_found) -> io.NodeOutput:
         rows = core_paths.optional_report()
         lines, missing = [], []
         for row in rows:
@@ -44,28 +53,35 @@ class FlowHMRModelPaths:
         header = (f"ysc-flowhmr {__version__} | torch {torch.__version__}\n"
                   f"model root: {core_paths.search_roots()}\n"
                   f"bodies: {core_paths.available_bodies() or 'none'}")
-        return ("\n".join([header, *sources_lines, *lines]), "\n".join(missing) or "(none)")
+        return io.NodeOutput("\n".join([header, *sources_lines, *lines]),
+                             "\n".join(missing) or "(none)")
 
 
-class FlowHMRFrameCount:
+class FlowHMRFrameCount(io.ComfyNode):
     """Batch size and size, plus the frame-rate guard the pipeline needs."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {"image": ("IMAGE",)},
-            "optional": {
-                "source_fps": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 240.0, "step": 0.01,
-                                         "tooltip": "Frame rate the clip was shot at, wired from the video loader. Everything downstream assumes 30; anything else plays at the wrong speed, so the mismatch is reported instead of silently ignored. 0 skips the check."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRFrameCount",
+            display_name="Image Batch Info",
+            category=CATEGORY,
+            inputs=[
+                io.Image.Input("image"),
+                io.Float.Input("source_fps", default=0.0, min=0.0, max=240.0, step=0.01,
+                               optional=True,
+                               tooltip="Frame rate the clip was shot at, wired from the video loader. Everything downstream assumes 30; anything else plays at the wrong speed, so the mismatch is reported instead of silently ignored. 0 skips the check."),
+            ],
+            outputs=[
+                io.Int.Output("frames"),
+                io.Int.Output("height"),
+                io.Int.Output("width"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("INT", "INT", "INT", "STRING")
-    RETURN_NAMES = ("frames", "height", "width", "report")
-    FUNCTION = "count"
-    CATEGORY = CATEGORY
-
-    def count(self, image, source_fps=0.0):
+    @classmethod
+    def execute(cls, image, source_fps=0.0) -> io.NodeOutput:
         frames, height, width = int(image.shape[0]), int(image.shape[1]), int(image.shape[2])
         report = f"{frames} frames at {width}x{height}"
         rate = float(source_fps)
@@ -74,63 +90,74 @@ class FlowHMRFrameCount:
             if abs(rate - 30.0) > 0.01:
                 report += (f": NOT 30 fps, the encode assumes 30 - retime the export or the clip will "
                            f"play {30.0 / rate:.2f}x off speed")
-        return (frames, height, width, report)
+        return io.NodeOutput(frames, height, width, report)
 
 
-class FlowHMRSeed:
+class FlowHMRSeed(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF})}}
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRSeed",
+            display_name="Seed",
+            category=CATEGORY,
+            inputs=[
+                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF),
+            ],
+            outputs=[
+                io.Int.Output("seed"),
+            ],
+        )
 
-    RETURN_TYPES = ("INT",)
-    RETURN_NAMES = ("seed",)
-    FUNCTION = "pass_seed"
-    CATEGORY = CATEGORY
-
-    def pass_seed(self, seed):
-        return (seed,)
-
-
-class FlowHMRPathJoin:
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "base": ("STRING", {"default": ""}),
-                "name": ("STRING", {"default": "motion"}),
-            },
-        }
+    def execute(cls, seed) -> io.NodeOutput:
+        return io.NodeOutput(seed)
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("path",)
-    FUNCTION = "join"
-    CATEGORY = CATEGORY
 
-    def join(self, base, name):
-        return (os.path.join(base, name) if base.strip() else name,)
+class FlowHMRPathJoin(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRPathJoin",
+            display_name="Path Join",
+            category=CATEGORY,
+            inputs=[
+                io.String.Input("base", default=""),
+                io.String.Input("name", default="motion"),
+            ],
+            outputs=[
+                io.String.Output("path"),
+            ],
+        )
 
-class FlowHMRRigBoneMap:
+    @classmethod
+    def execute(cls, base, name) -> io.NodeOutput:
+        return io.NodeOutput(os.path.join(base, name) if base.strip() else name)
+
+
+class FlowHMRRigBoneMap(io.ComfyNode):
     """Print the smplh -> target bone name table for manual retargeting."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "rig": (list(rig_names.PROFILES), {"default": "mixamo"}),
-                "only_renamed": ("BOOLEAN", {"default": True}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRRigBoneMap",
+            display_name="FlowHMR Rig Bone Map",
+            category=CATEGORY,
+            inputs=[
+                io.Combo.Input("rig", options=list(rig_names.PROFILES), default="mixamo"),
+                io.Boolean.Input("only_renamed", default=True),
+            ],
+            outputs=[
+                io.String.Output("mapping"),
+            ],
+        )
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("mapping",)
-    FUNCTION = "map_names"
-    CATEGORY = CATEGORY
-
-    def map_names(self, rig, only_renamed):
+    @classmethod
+    def execute(cls, rig, only_renamed) -> io.NodeOutput:
         target = rig_names.bone_names(rig, JOINT_NAMES)
         lines = [f"{rig}: {len(target)} bones"]
         for source, name in zip(JOINT_NAMES, target):
             if only_renamed and source == name:
                 continue
             lines.append(f"{source:18s} -> {name}")
-        return ("\n".join(lines),)
+        return io.NodeOutput("\n".join(lines))

@@ -50,7 +50,14 @@ for stale in ("ysc_flowhmr.nodes", "ysc_flowhmr.flowhmr_core"):
     sys.modules.pop(stale, None)
 
 NODES = importlib.import_module("ysc_flowhmr.nodes")
-MAPPINGS = NODES.NODE_CLASS_MAPPINGS
+MAPPINGS = {cls.GET_SCHEMA().node_id: cls for cls in NODES.node_classes()}
+VIEWS = {name: NODES.legacy_view(cls) for name, cls in MAPPINGS.items()}
+
+
+def _input_types(view):
+    """The INPUT_TYPES dict a legacy view describes, combos as choice lists."""
+    return {section: {name: tuple(view["inputs"][name]) for name in names}
+            for section, names in zip(("required", "optional"), view["input_order"])}
 
 
 def _declared(schema, name):
@@ -96,7 +103,7 @@ class WorkflowContract(unittest.TestCase):
                 class_type = node["class_type"]
                 if class_type in PLATFORM_OUTPUTS:
                     continue
-                required = MAPPINGS[class_type].INPUT_TYPES().get("required", {})
+                required = _input_types(VIEWS[class_type]).get("required", {})
                 missing = [name for name in required if name not in node.get("inputs", {})]
                 with self.subTest(workflow=path.name, node=node_id, cls=class_type):
                     self.assertEqual(missing, [], class_type + " needs " + str(missing))
@@ -115,7 +122,7 @@ class WorkflowContract(unittest.TestCase):
                         if source["class_type"] in PLATFORM_OUTPUTS:
                             available = PLATFORM_OUTPUTS[source["class_type"]]
                         else:
-                            available = MAPPINGS[source["class_type"]].RETURN_TYPES
+                            available = VIEWS[source["class_type"]]["return_types"]
                         self.assertLess(index, len(available),
                                         source["class_type"] + " has " + str(len(available))
                                         + " outputs")
@@ -126,7 +133,7 @@ class WorkflowContract(unittest.TestCase):
                 class_type = node["class_type"]
                 if class_type in PLATFORM_OUTPUTS:
                     continue
-                schema = MAPPINGS[class_type].INPUT_TYPES()
+                schema = _input_types(VIEWS[class_type])
                 for name, value in node.get("inputs", {}).items():
                     if not (isinstance(value, list) and len(value) == 2
                             and isinstance(value[0], str)):
@@ -138,7 +145,7 @@ class WorkflowContract(unittest.TestCase):
                     if source["class_type"] in PLATFORM_OUTPUTS:
                         produced = PLATFORM_OUTPUTS[source["class_type"]][value[1]]
                     else:
-                        produced = MAPPINGS[source["class_type"]].RETURN_TYPES[value[1]]
+                        produced = VIEWS[source["class_type"]]["return_types"][value[1]]
                     with self.subTest(workflow=path.name, node=node_id, input=name):
                         self.assertTrue(_compatible(produced, declared),
                                         str(produced) + " into " + str(declared))
@@ -146,11 +153,11 @@ class WorkflowContract(unittest.TestCase):
     def test_input_types_have_a_producer(self):
         """A socket nobody produces is a node that can never be wired."""
         produced = set()
-        for cls in MAPPINGS.values():
-            produced.update(cls.RETURN_TYPES)
+        for view in VIEWS.values():
+            produced.update(view["return_types"])
         orphans = {}
-        for class_type, cls in MAPPINGS.items():
-            schema = cls.INPUT_TYPES()
+        for class_type, view in VIEWS.items():
+            schema = _input_types(view)
             for section in ("required", "optional"):
                 for name, entry in schema.get(section, {}).items():
                     kind = entry[0]
@@ -164,9 +171,13 @@ class WorkflowContract(unittest.TestCase):
 
     def test_every_node_has_a_callable(self):
         for class_type, cls in MAPPINGS.items():
+            function = getattr(cls, "V1_FUNCTION", None)
             with self.subTest(cls=class_type):
-                self.assertTrue(callable(getattr(cls, getattr(cls, "FUNCTION", "") or "execute", None)),
+                self.assertTrue(callable(getattr(cls, "execute", None)),
                                 class_type + " has no entry point")
+                if function is not None:
+                    self.assertTrue(callable(getattr(cls.V1_CLASS, function, None)),
+                                    class_type + " bridges " + function + ", which the class does not have")
 
 
 if __name__ == "__main__":

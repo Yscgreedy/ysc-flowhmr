@@ -35,7 +35,7 @@ version = importlib.import_module("ysc_flowhmr.version")
 
 class Report(unittest.TestCase):
     def setUp(self):
-        self.report, self.missing = utilities.FlowHMRModelPaths().report(show_found=False)
+        self.report, self.missing = utilities.FlowHMRModelPaths.execute(show_found=False).args
         self.lines = self.report.split("\n")
 
     def test_the_version_is_semantic(self):

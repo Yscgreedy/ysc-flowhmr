@@ -12,6 +12,9 @@ own counter.
     for level, admitted in vram.plan(LADDER, measure):
         ...                         # first admitted level is the one to run
 
+    vram.require(1.9e9, "the FlowHMR checkpoint")   # loader: ask or refuse in words
+    level, result, notes = vram.climb("hamer hands", LADDER, run)  # ladder + OOM retry
+
 Contract: docs/contracts/vram.md.
 """
 
@@ -96,3 +99,75 @@ def plan(ladder, measure, device=None):
         yield level, admitted
         if admitted:
             return
+
+
+GIB = float(2 ** 30)
+
+
+class Budget(Exception):
+    """No rung fits and there is nothing left to trade.
+
+    Deliberately not a RuntimeError: the stages here catch RuntimeError to retry
+    a pass another way (SAM 2.1 falls back to float32 that way), and a budget
+    answer is not that retry - it has to reach the user with its numbers.
+    """
+
+
+def _gib(nbytes):
+    return f"{int(nbytes) / GIB:.2f} GiB"
+
+
+def _free(device):
+    """How much is free after one cache drop, for a message and not a decision."""
+    soft_empty_cache()
+    return info(device)["free"]
+
+
+def require(nbytes, what, device=None):
+    """reserve(), or a Budget that names the number and the two ways out.
+
+    For the stages with one number to hit and no smaller form: a checkpoint that
+    either fits on this device or does not, a `.to(device)` with nowhere to go.
+    A stage that can drop frames or a precision walks climb() instead.
+    """
+    if reserve(nbytes, device):
+        return True
+    room = info(device)
+    raise Budget(f"{what} needs {_gib(nbytes)} on {room['device']} and {_gib(_free(device))} "
+                 f"is free after a cache drop: unload a model (FlowHMR Model Unload) "
+                 f"or pick a smaller precision")
+
+
+def climb(what, levels, run, measure=None, device=None):
+    """Run 'run' at the roomiest rung of 'levels' that fits, stepping down on failure.
+
+    Every stage here was doing the same three things by hand: ask how much room a
+    rung needs, drop the cache when the answer is no, and step one rung down when
+    the allocation still raises OutOfMemoryError - an estimate is not a
+    measurement.  'levels' is ordered most-to-least demanding and holds the
+    stage's own knob.  'measure' returns the bytes a rung needs, or None when the
+    stage has no estimate for it: an unmeasured rung is tried, and only the OOM
+    moves it down.
+
+    Every rung that was skipped or that failed is printed here and returned in
+    'notes', so the stage can repeat it in its report instead of leaving the user
+    to grep the server log.  Returns (level, result, notes); raises Budget when no
+    rung survived.
+    """
+    notes = []
+    for index, level in enumerate(levels):
+        need = None if measure is None else measure(level)
+        if need is not None and not reserve(need, device):
+            notes.append(f"at {level}: {_gib(need)} does not fit, {_gib(_free(device))} free")
+        else:
+            try:
+                result = run(level)
+            except torch.cuda.OutOfMemoryError:
+                soft_empty_cache()
+                notes.append(f"at {level}: out of memory")
+            else:
+                if notes:
+                    print(f"  [{what}] ran at {level} of {levels[0]}: " + "; ".join(notes))
+                return level, result, notes
+        print(f"  [{what}] {notes[-1]}")
+    raise Budget(f"{what}: no rung of {tuple(levels)} fits (" + "; ".join(notes) + ")")

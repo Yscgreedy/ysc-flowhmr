@@ -2,8 +2,8 @@
 
 import torch
 
-from ..flowhmr_core import motionops, paths as core_paths, sources, torso
-from ..flowhmr_core.motion_pipeline import SOLVERS
+from ..flowhmr_core import motionops, paths as core_paths, sources, torso, vram
+from ..flowhmr_core.motion_pipeline import FPS_MODES, SOLVERS, frame_budget
 from ..flowhmr_core.hamer_adapter import load_hamer, merge_fingers, refine_hands
 from ..flowhmr_core.smpl import JOINT_NAMES
 from . import _cache, _support
@@ -30,29 +30,58 @@ class FlowHMRMotionSampler:
                 "device": (list(_support.DEVICES), {"default": "auto"}),
                 "offload_after": ("BOOLEAN", {"default": False,
                                               "tooltip": "Send the weights back to system memory after sampling."}),
+                "source_fps": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 240.0, "step": 0.01,
+                                         "tooltip": "Frame rate the clip was shot at, wired from the video loader. Over 30 the frames are subsampled onto the trained grid; 24-30 they go in as shot and the result carries the real rate. 0 assumes 30 and the report says so."}),
+                "fps_mode": (list(FPS_MODES), {"default": "auto",
+                                               "tooltip": "auto subsamples above 30 and keeps everything below; off stamps the trained rate whatever the source was, which is what every graph did before this input existed; strict would also refit clips below 30, and that half is not implemented yet."}),
             },
         }
 
-    RETURN_TYPES = ("FLOWHMR_LATENT", "INT")
-    RETURN_NAMES = ("latent", "frames")
+    RETURN_TYPES = ("FLOWHMR_LATENT", "INT", "FLOAT", "STRING")
+    RETURN_NAMES = ("latent", "frames", "effective_fps", "report")
     FUNCTION = "sample"
     CATEGORY = CATEGORY
 
     def sample(self, model, feature, steps, solver, cfg_scale, seed, batch_seeds="", device="auto",
-               offload_after=False):
+               offload_after=False, source_fps=0.0, fps_mode="auto"):
         seeds = [int(part) for part in batch_seeds.replace(" ", "").split(",") if part] or None
+        feature, info = model.timebase(feature, source_fps=source_fps, mode=fps_mode)
         frames = int(feature["feature"].shape[-2])
-        if frames > model.max_frame:
-            raise ValueError(f"clip is {frames} frames but the checkpoint was trained on "
-                             f"{model.max_frame}: cap the source with a frame_load_cap, or split the shot")
-        model.activate(_support.torch_device(device))
+        budget = frame_budget(frames, info["effective_fps"], model.max_frame, model.fps)
+        if budget["over"]:
+            over_by = ("the frame count is over the cap" if budget["by_frames"] else
+                       f"the frame count fits but {info['effective_fps']:g} fps makes it too long")
+            raise ValueError(
+                f"clip is {frames} frames at {info['effective_fps']:g} fps = {budget['seconds']:.3f} s, "
+                f"over the {budget['limit_seconds']:g} s the checkpoint was trained on "
+                f"({model.max_frame} frames at {model.fps:g} fps): {over_by}. "
+                f"Cap the source with a frame_load_cap, or split the shot")
+        target = _support.torch_device(device)
+        if target.type == "cuda" and model.device.type != "cuda":
+            # The weights are the floor; what a seed batch adds on top is what the
+            # ladder below trades away.
+            vram.require(_weights_bytes(model.parameters()), "the FlowHMR MMDiT weights", target)
+        model.activate(target)
         pbar = _support.Progress(steps)
-        latent = model.sample(feature, steps=steps, cfg_scale=cfg_scale, seed=seed, batch_seeds=seeds,
-                              solver=solver, progress_callback=pbar.update)
+        notes = []
+        if not seeds or len(seeds) == 1:
+            latent = model.sample(feature, steps=steps, cfg_scale=cfg_scale, seed=seed,
+                                  batch_seeds=seeds, solver=solver, progress_callback=pbar.update)
+        else:
+            # One more seed is one more residual stream through the 460 M net: drop
+            # the batch, not the run, when the card cannot hold all of them.
+            _, latent, notes = vram.climb(
+                "mmdit seed batch", _halving(len(seeds)),
+                lambda count: model.sample(feature, steps=steps, cfg_scale=cfg_scale, seed=seed,
+                                           batch_seeds=seeds[:count], solver=solver,
+                                           progress_callback=pbar.update))
         if offload_after:
             model.activate(torch.device("cpu"))
             _support.free_memory()
-        return (latent, latent.shape[1])
+        report = _timebase_report(info, budget)
+        if notes:
+            report += f"  |  seeds {latent.shape[0]} of {len(seeds)}: " + "; ".join(notes)
+        return (latent, latent.shape[1], info["effective_fps"], report)
 
 
 class FlowHMRMotionDecode:
@@ -64,6 +93,10 @@ class FlowHMRMotionDecode:
                 "latent": ("FLOWHMR_LATENT",),
                 "body": ("FLOWHMR_BODY",),
             },
+            "optional": {
+                "fps": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 240.0, "step": 0.01,
+                                  "tooltip": "Effective frame rate, wired from Motion Sampler's effective_fps. 0 keeps the checkpoint rate. The root track is integrated at this rate, so a clip the sampler left at 24 fps has to be decoded at 24."}),
+            },
         }
 
     RETURN_TYPES = ("FLOWHMR_MOTION", "STRING")
@@ -71,10 +104,14 @@ class FlowHMRMotionDecode:
     FUNCTION = "decode"
     CATEGORY = CATEGORY
 
-    def decode(self, model, latent, body):
-        motion = model.decode_latent(latent)
+    def decode(self, model, latent, body, fps=0.0):
+        rate = float(fps)
+        # The trained rate keeps the divide-by-fps path: a graph that declares 30
+        # has to come out with the bits of the one that declares nothing.
+        step = 1.0 / rate if rate > 0.0 and rate != model.fps else None
+        motion = model.decode_latent(latent, step)
         motion = model.to_smplh(motion, body)
-        motion["fps"] = model.fps
+        motion["fps"] = model.fps if step is None else rate
         return (motion, _summary(motion))
 
 
@@ -226,12 +263,18 @@ class FlowHMRHandRefine:
         model = _cache.get(key) or _cache.put(key, load_hamer(
             source, ckpt, layout["config"], layout["mean"], layout["mano"],
             device=target))
+        if target.type == "cuda" and model.device.type != "cuda":
+            vram.require(_weights_bytes([model.backbone, model.head]), "the HaMeR weights", target)
         model.activate(target)
         frames = image.permute(0, 3, 1, 2).float()
         pbar = _support.Progress(max(1, frames.shape[0] // max(int(stride), 1)))
+        requested = max(int(batch_size), 1)
         try:
-            rotations, valid, crops = refine_hands(model, frames, hand_boxes, stride=int(stride),
-                                                   batch_size=int(batch_size), progress_callback=pbar.update)
+            # A crop batch is batch_size hands of 224 px: half it rather than fail.
+            batch, (rotations, valid, crops), notes = vram.climb(
+                "hamer hand batch", _halving(requested),
+                lambda count: refine_hands(model, frames, hand_boxes, stride=int(stride),
+                                           batch_size=count, progress_callback=pbar.update))
         finally:
             if offload_after:
                 model.cpu()
@@ -239,6 +282,8 @@ class FlowHMRHandRefine:
         refined, written = merge_fingers(motion, rotations, valid)
         report = (f"crops {crops} | frames {motion['rot6d'].shape[1]} | "
                   f"valid L {int(valid[:,0].sum())} R {int(valid[:,1].sum())} | joints written {written}")
+        if notes:
+            report += f" | hands batch {batch} of {requested}: " + "; ".join(notes)
         return (refined, report)
 
 
@@ -269,6 +314,30 @@ class FlowHMRJointNames:
 
     def name(self, index):
         return (JOINT_NAMES[index],)
+
+
+def _halving(level):
+    """One rung per halving, down to a single item: the shape every stage here trades."""
+    ladder = [max(int(level), 1)]
+    while ladder[-1] > 1:
+        ladder.append(max(ladder[-1] // 2, 1))
+    return ladder
+
+
+def _weights_bytes(modules):
+    """What these modules take on the device, as a floor and not a prediction."""
+    return sum(parameter.numel() * parameter.element_size()
+               for module in modules for parameter in module.parameters())
+
+
+def _timebase_report(info, budget):
+    report = (f"source_fps {info['source_fps']:g}  effective_fps {info['effective_fps']:g}  "
+              f"fps_basis {info['fps_basis']}  |  frames {info['kept']} of {info['frames']}  |  "
+              f"seconds {budget['seconds']:.3f} of {budget['limit_seconds']:g} usable at "
+              f"{info['effective_fps']:g} fps")
+    if info["note"]:
+        report += f"  |  {info['note']}"
+    return report
 
 
 def _summary(motion):

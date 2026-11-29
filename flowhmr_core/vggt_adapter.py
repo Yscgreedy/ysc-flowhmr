@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 from PIL import Image
 
+from . import vram
 from .source_import import ensure_package
 
 IMAGE_RESOLUTION = 512
@@ -221,24 +222,17 @@ def estimate_camera(camera_model, frames, interval=1, image_resolution=IMAGE_RES
     # the sample count and an 8 GB card cannot hold the full budget.  Walk the
     # budget down instead of failing, and let the slerp fill the gaps.
     ladder = CAMERA_FRAME_BUDGETS if camera_model.device.type == "cuda" else CAMERA_FRAME_BUDGETS[:1]
-    for position, budget in enumerate(ladder):
+
+    def attempt(budget):
         stride = max(int(interval), math.ceil(total / budget))
         picks = list(range(0, total, stride))
         if picks[-1] != total - 1:
             picks.append(total - 1)  # slerp cannot extrapolate past the last sample
         images = _preprocess_frames(frames[picks], image_resolution).to(camera_model.device)
-        try:
-            pose = _predict_pose(camera_model, images)
-            break
-        except torch.cuda.OutOfMemoryError:
-            del images
-            torch.cuda.empty_cache()
-            if position + 1 == len(ladder):
-                raise
-            print(f"  [vggt] camera pass out of memory on {len(picks)} frames; "
-                  f"retrying at {ladder[position + 1]}")
+        return picks, _predict_pose(camera_model, images), (int(images.shape[-2]), int(images.shape[-1]))
 
-    resolution = (int(images.shape[-2]), int(images.shape[-1]))
+    # The sampled batch dies with the attempt: pose encoding reads the pose, not the images.
+    budget, (picks, pose, resolution), _ = vram.climb("vggt camera pass", ladder, attempt)
     extrinsic, intrinsic = encoding_to_camera(pose, (height, width))
     extrinsic = extrinsic[0] if extrinsic.ndim == 4 else extrinsic
     intrinsic = intrinsic[0] if intrinsic.ndim == 4 else intrinsic

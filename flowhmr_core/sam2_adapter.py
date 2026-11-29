@@ -17,6 +17,8 @@ import cv2
 import numpy as np
 import torch
 
+from . import vram
+
 # sam2.1_hiera_small is the checkpoint the desktop runtime ships for this job.
 SAM2_CONFIG = "configs/sam2.1/sam2.1_hiera_s.yaml"
 MAX_PEOPLE = 6
@@ -25,8 +27,11 @@ MIN_MASK_PIXELS = 64
 
 
 def load_predictor(checkpoint, device):
+    target = torch.device(device)
+    if target.type == "cuda":
+        vram.require(Path(checkpoint).stat().st_size, f"SAM 2.1 {Path(checkpoint).name}", target)
     from sam2.build_sam import build_sam2_video_predictor
-    predictor = build_sam2_video_predictor(SAM2_CONFIG, str(checkpoint), device=str(device))
+    predictor = build_sam2_video_predictor(SAM2_CONFIG, str(checkpoint), device=str(target))
     return predictor.eval()
 
 

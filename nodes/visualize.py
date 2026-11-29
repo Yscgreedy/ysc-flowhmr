@@ -41,7 +41,7 @@ class FlowHMRDrawSkeleton:
     CATEGORY = CATEGORY
 
     def draw(self, image, joints, index, thickness, radius, mode, distance, camera=None):
-        frames = _support.image_to_frames(image)
+        frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         track = joints[index] if joints.dim() == 4 else joints
         track = track.detach().cpu().numpy()
@@ -76,7 +76,7 @@ class FlowHMRDrawBoxes:
     CATEGORY = CATEGORY
 
     def draw(self, image, boxes, thickness):
-        frames = _support.image_to_frames(image)
+        frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         boxes = _support.boxes_to_xyxy(boxes, width, height).numpy()
         out = []

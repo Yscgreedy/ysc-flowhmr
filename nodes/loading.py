@@ -2,7 +2,7 @@
 
 import os
 
-from ..flowhmr_core import paths as core_paths
+from ..flowhmr_core import paths as core_paths, vram
 from ..flowhmr_core.motion_pipeline import load_model
 from ..flowhmr_core.smpl import load_body
 from . import _cache, _support
@@ -46,6 +46,7 @@ class FlowHMRModelLoader:
         cached = _cache.get(key)
         if cached is not None:
             return cached, _report(cached)
+        _admit(path, precision, target)
         model = load_model(path, config_path=config_path, device=target, dtype=dtype)
         _cache.put(key, model)
         return model, _report(model)
@@ -79,6 +80,7 @@ class FlowHMRBaseModelLoader:
         if cached is not None:
             return (cached,)
         sibling = os.path.join(os.path.dirname(path), core_paths.FLOWHMR_CONFIG)
+        _admit(path, precision, target)
         model = load_model(path, config_path=sibling if os.path.isfile(sibling) else None,
                            device=target, dtype=dtype)
         _cache.put(key, model)
@@ -151,6 +153,22 @@ class FlowHMRModelUnload:
         _support.free_memory()
         return (f"released {len(removed)} entries: " + ", ".join(
             "|".join(str(part) for part in key) for key in removed),)
+
+
+def _admit(path, precision, device):
+    """Ask the budget before the weights are mapped onto the card.
+
+    The size on disk is a floor, not a prediction: the shipped checkpoints are
+    float32, so a bfloat16 load is smaller than the file.  A half precision file
+    loaded as float32 is the case this floor misses, and that one ends in the
+    allocation it was always going to end in.
+    """
+    if device.type != "cuda":
+        return
+    need = os.path.getsize(path)
+    if precision == "bfloat16":
+        need //= 2
+    vram.require(need, f"{os.path.basename(path)} at {precision}", device)
 
 
 def _report(model):

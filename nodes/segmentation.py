@@ -63,7 +63,7 @@ class FlowHMRSAM2Segment:
     CATEGORY = CATEGORY
 
     def segment(self, sam2, image, detections, anchor_frame, people, precision, offload_after=False):
-        frames = _support.image_to_frames(image)
+        frames = _support.frames_view(image)
         count = min(len(frames), len(detections))
         boxes_by_frame = [detections[index]["boxes"].detach().cpu().numpy() for index in range(count)]
         wanted = int(people) or _people(boxes_by_frame)
@@ -156,7 +156,7 @@ class FlowHMRMaskOverlay:
 
     def draw(self, segments, image, person, alpha):
         _annotate(segments)
-        frames = _support.image_to_frames(image)
+        frames = _support.frames_view(image)
         colour = np.asarray(PALETTE[int(person) % len(PALETTE)], dtype=np.float32)
         result = []
         for frame in range(min(len(frames), segments["frames"])):

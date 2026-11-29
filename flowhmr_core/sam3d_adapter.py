@@ -7,6 +7,7 @@ the two hand passes, stopping at the decoder tokens that feed the MMDiT.  The
 fusion and refinement stages after the tokens are skipped.
 """
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -15,10 +16,14 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from . import vram
 from .source_import import ensure_package
 
 FEATURE_DIM = 3072
 BODY_FRAMES = 2
+# Frames per body pass batch, then the same pass one frame at a time: the batch
+# axis is the only thing that can shrink without changing which frames run.
+BODY_BATCHES = (BODY_FRAMES, 1)
 
 
 class _HandTokensReady(Exception):
@@ -59,6 +64,9 @@ class Sam3DBody:
     def activate(self, device):
         target = torch.device(device)
         if target != self.device:
+            if target.type == "cuda":
+                vram.require(_weights_bytes(self.model),
+                             f"SAM 3D Body weights ({os.path.basename(self.checkpoint) or 'loaded'})", target)
             self.model.to(target)
             self.estimator.device = target
             self.device = target
@@ -69,6 +77,11 @@ class Sam3DBody:
 
 
 def load_sam3d(source_dir, checkpoint, mhr_path, device="cpu"):
+    target = torch.device(device)
+    if target.type == "cuda":
+        # The checkpoint size is the floor for what the weights take; a CPU load
+        # is not this module's to refuse.
+        vram.require(os.path.getsize(checkpoint), f"SAM 3D Body {os.path.basename(str(checkpoint))}", target)
     SAM3DBodyEstimator, load_sam_3d_body = _import_sam(source_dir)
     # Two upstream shapes are in the wild: (model, model_cfg) and
     # (model, model_cfg, mhr_path).  Only the first two entries are used here.
@@ -102,8 +115,10 @@ def _interpolate_rows(sampled, positions, total):
 def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1, progress_callback=None):
     """RGB uint8 frames + one xyxy box and 3x3 intrinsic per frame -> tokens.
 
-    Returns ``{"tokens": (T, 3072), "hand_boxes": (T, 2, 4)}``, matching the
-    body / left hand / right hand layout the MMDiT was trained on.
+    Returns ``{"tokens": (T, 3072), "hand_boxes": (T, 2, 4), "ladder": [...]}``,
+    matching the body / left hand / right hand layout the MMDiT was trained on.
+    "ladder" is empty unless the body pass had to drop to a smaller batch after an
+    out-of-memory, and holds the line to put in the caller's report.
 
     Frames run one at a time.  This is not a memory compromise: on a laptop GPU
     the attention backend makes a batch of N frames 10x slower per frame than N
@@ -138,30 +153,33 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
         return {key: value.to(device) if isinstance(value, torch.Tensor) else value
                 for key, value in batch.items()}
 
-    body_batches = [list(range(start, min(start + BODY_FRAMES, total))) for start in range(0, total, BODY_FRAMES)]
     stride = max(int(hand_stride), 1)
     hand_frames = list(range(0, total, stride)) if hands else []
-    total_steps = len(body_batches) + len(hand_frames)
-    done_steps = 0
+    progress = {"done": 0, "total": 0}
 
     def _tick():
-        nonlocal done_steps
-        done_steps += 1
+        progress["done"] += 1
         if progress_callback is not None:
-            progress_callback(done_steps, total_steps)
+            progress_callback(progress["done"], progress["total"])
 
     hand_pairs = np.zeros((total, 2, 4), dtype=np.float32)
-    body_handle = model.decoder.register_forward_hook(capture_body)
-    try:
+
+    def body_pass(frames_per_batch):
+        """One body pass at 'frames_per_batch'; a retry after an OOM starts it over."""
+        del body_tokens[:]
+        hand_pairs[:] = 0.0
+        batches = [list(range(start, min(start + frames_per_batch, total)))
+                   for start in range(0, total, frames_per_batch)]
+        progress["done"], progress["total"] = 0, len(batches) + len(hand_frames)
         with context, ThreadPoolExecutor(max_workers=2) as pool:
             def _prep_body(indices):
                 return [prepare_frame(images[idx], boxes[idx], cameras[idx], estimator.transform) for idx in indices]
 
-            next_fut = pool.submit(_prep_body, body_batches[0]) if body_batches else None
-            for b_idx, indices in enumerate(body_batches):
+            next_fut = pool.submit(_prep_body, batches[0])
+            for b_idx, indices in enumerate(batches):
                 prepared = next_fut.result()
-                if b_idx + 1 < len(body_batches):
-                    next_fut = pool.submit(_prep_body, body_batches[b_idx + 1])
+                if b_idx + 1 < len(batches):
+                    next_fut = pool.submit(_prep_body, batches[b_idx + 1])
                 batch = prepared[0] if len(prepared) == 1 else _merge_people(*prepared)
                 model._initialize_batch(batch)
                 body = model.forward_step(batch, decoder_type="body")
@@ -172,6 +190,11 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
                     hand_pairs[index, 1] = right_boxes[offset]
                 del body, batch
                 _tick()
+
+    body_handle = model.decoder.register_forward_hook(capture_body)
+    try:
+        _, _, body_notes = vram.climb("sam 3d body pass",
+                                      [size for size in BODY_BATCHES if size <= total], body_pass)
     finally:
         body_handle.remove()
         _restore(model, state_names, state)
@@ -181,7 +204,7 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
         raise RuntimeError(f"SAM produced {body_count} body tokens for {total} frames")
     body_feat = torch.cat(body_tokens, dim=0)
     if not hands:
-        return {"tokens": None, "hand_boxes": hand_pairs}
+        return {"tokens": None, "hand_boxes": hand_pairs, "ladder": body_notes}
 
     hand_handle = model.decoder_hand.register_forward_hook(capture_hand)
     try:
@@ -222,7 +245,14 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     tokens = torch.cat([body_feat, hands_feat.to(body_feat.dtype)], dim=-1)
     if tokens.shape != (total, FEATURE_DIM):
         raise RuntimeError(f"Unexpected SAM token shape: {tuple(tokens.shape)}")
-    return {"tokens": tokens.to(device="cpu", dtype=torch.float32), "hand_boxes": hand_pairs}
+    return {"tokens": tokens.to(device="cpu", dtype=torch.float32), "hand_boxes": hand_pairs,
+            "ladder": body_notes}
+
+
+def _weights_bytes(module):
+    """What this module's parameters will take on the device they are moving to."""
+    return sum(parameter.numel() * parameter.element_size() for parameter in module.parameters())
+
 
 def _merge_people(*batches):
     """Stack single-person batches into one batch along the person axis."""

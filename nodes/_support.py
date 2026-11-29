@@ -1,6 +1,8 @@
 """Shared helpers for the FlowHMR nodes."""
 
+import collections
 import os
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -87,13 +89,94 @@ def resolve_model_file(folder, name, relative_default):
     return None
 
 
+_FRAMES_KEPT = 2
+_FRAME_CHUNK = 64 * 2 ** 20
+
+
+class _FrameStore:
+    """The last clips converted, keyed by the tensor they came from.
+
+    ComfyUI hands the same IMAGE tensor to every node that reads it, and each of
+    them used to run its own float->uint8 pass, one `.cpu()` per frame.  Keyed by
+    the tensor's identity and version, so an in-place edit converts again and an
+    id that torch reuses cannot hit.  Two clips deep, and the input is held
+    weakly: a clip whose tensor is gone takes its converted bytes with it at the
+    next conversion, so nothing here outlives the prompt that asked for it.
+    """
+
+    def __init__(self, kept=_FRAMES_KEPT):
+        self.kept = kept
+        self.entries = collections.OrderedDict()
+        self.conversions = 0
+        self.hits = 0
+
+    @staticmethod
+    def _key(image):
+        return (id(image), image.data_ptr(), tuple(image.shape), image.dtype,
+                image.device, image._version)
+
+    def views(self, image):
+        key = self._key(image)
+        entry = self.entries.get(key)
+        if entry is not None and entry[0]() is image:
+            self.hits += 1
+            self.entries.move_to_end(key)
+            return entry[1]
+        if entry is not None:
+            del self.entries[key]
+        views = _convert(image)
+        self.entries[key] = (weakref.ref(image), views)
+        self.conversions += 1
+        for stale in [stale for stale, held in self.entries.items() if held[0]() is None]:
+            del self.entries[stale]
+        while len(self.entries) > self.kept:
+            self.entries.popitem(last=False)
+        return views
+
+
+def _convert(image):
+    """One uint8 buffer for the clip, filled a chunk at a time.
+
+    Chunked so the float32 temporary is bounded (a 274 frame 1080p clip would
+    otherwise need a 6.8 GB one), and one `.cpu()` per chunk instead of one per
+    frame: each of those is a synchronising copy on a CUDA image.
+    """
+    count, height, width, channels = image.shape
+    out = torch.empty((count, height, width, channels), dtype=torch.uint8)
+    step = max(1, _FRAME_CHUNK // max(1, height * width * channels * 4))
+    for start in range(0, count, step):
+        stop = min(start + step, count)
+        out[start:stop] = (image[start:stop].clamp(0, 1) * 255.0).round().to(torch.uint8).cpu()
+    array = out.numpy()
+    views = []
+    for index in range(count):
+        view = array[index]
+        view.flags.writeable = False
+        views.append(view)
+    return views
+
+
+_FRAMES = _FrameStore()
+
+
+def frames_view(image, start=None, stop=None):
+    """ComfyUI IMAGE (B,H,W,C float 0..1) -> HWC uint8 RGB frames, as read-only views.
+
+    The frames are slices of one buffer, so the nodes that read the same clip
+    share one materialisation instead of one each, and `frames_view(image, a, b)`
+    is the slice they used to build by hand.  Read-only on purpose: an in-place
+    edit here would show up in every other node holding the same clip, so copy a
+    frame before writing to it.
+    """
+    views = _FRAMES.views(image)
+    if start is None and stop is None:
+        return list(views)
+    return list(views[start:stop])
+
+
 def image_to_frames(image):
-    """ComfyUI IMAGE (B,H,W,C float 0..1) -> list of HWC uint8 RGB arrays."""
-    frames = []
-    for index in range(image.shape[0]):
-        frame = (image[index].clamp(0, 1) * 255.0).round().to(torch.uint8).cpu().numpy()
-        frames.append(np.ascontiguousarray(frame))
-    return frames
+    """Every frame of one IMAGE as uint8 arrays; the same call as frames_view()."""
+    return frames_view(image)
 
 
 def frames_to_image(frames):

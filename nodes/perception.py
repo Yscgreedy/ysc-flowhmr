@@ -271,7 +271,7 @@ class SAM3DFeatureExtract:
     CATEGORY = CATEGORY
 
     def extract(self, sam3d, image, boxes, hand_stride, intrinsics=None, offload_after=False):
-        frames = _support.image_to_frames(image)
+        frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         boxes = _support.boxes_to_xyxy(boxes, width, height).numpy()
         camera = _camera_array(image, intrinsics, len(frames))
@@ -292,10 +292,11 @@ class FlowHMRTokenCache:
 
     A second run of the same shot should not spend 18 s and 3.5 GB of weights
     on numbers it already has.  The key covers the frames, the boxes, the
-    intrinsics, the checkpoint and the hand stride, so a hit means the stored
-    tokens are the ones this run would have computed.  On a miss the model runs
-    exactly as SAM 3D Body Tokens does and the result is written for the next
-    prompt.
+    intrinsics, the checkpoint, the hand stride and the build itself, so a hit
+    means the stored tokens are the ones this build would have computed.  On a
+    miss the model runs exactly as SAM 3D Body Tokens does and the result is
+    written for the next prompt, with the report saying why the key was not
+    there: nobody had run the clip, another build had, or its file is broken.
 
     Leave 'sam3d' unwired to read-only the cache: the loader is then not
     executed at all, which is what keeps a hit inside a gigabyte.
@@ -326,24 +327,30 @@ class FlowHMRTokenCache:
     CATEGORY = CATEGORY
 
     def extract(self, image, boxes, hand_stride, cache_key, sam3d=None, intrinsics=None, offload_after=False):
-        frames = _support.image_to_frames(image)
+        frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         box_array = _support.boxes_to_xyxy(boxes, width, height).numpy()
         camera = _camera_array(image, intrinsics, len(frames))
-        key = token_files.digest(frames, box_array, camera, _checkpoint(sam3d), hand_stride, cache_key)
-        path = os.path.join(folder_paths.get_output_directory(), token_files.CACHE_DIR, f"{key}.npz")
+        names = token_files.keys(frames, box_array, camera, _checkpoint(sam3d), hand_stride, cache_key)
+        path = os.path.join(folder_paths.get_output_directory(), token_files.CACHE_DIR, f"{names['key']}.npz")
+        # The second line of every report: which build asked, for which key, and what
+        # came of it.  Without the build in the line a hit and a stale hit read alike.
+        stamp = f"identity {names['identity'][:12]} | key {names['key'][:12]}"
         if os.path.isfile(path):
             payload, info = token_files.read(path)
             if info["frames"] != len(frames):
-                raise ValueError(f"{path} holds {info['frames']} frames, this clip has {len(frames)}: "
-                                 "the key matched but the file does not, delete it")
+                raise ValueError(f"{stamp} | hit:no | reason:shape-mismatch | {path} holds "
+                                 f"{info['frames']} frames, this clip has {len(frames)}: delete it, "
+                                 "the next run computes it again")
             return (payload["tokens"], payload["hand_boxes"],
                     f"cache hit | {info['file']} ({info['size_kb']} KB) | {info['frames']} frames x "
                     f"{payload['tokens'].shape[-1]} | hand_stride {hand_stride} | created {info['created']} | "
-                    f"{'sam3d wired but not run' if sam3d is not None else 'no model loaded'}")
+                    f"{'sam3d wired but not run' if sam3d is not None else 'no model loaded'}\n"
+                    f"{stamp} | hit:yes | reason:-")
+        reason = token_files.why_miss(os.path.dirname(path), names)
         if sam3d is None:
             raise FileNotFoundError(
-                f"cache miss for key {key[:16]}: wire FlowHMR SAM 3D Body to compute it "
+                f"{stamp} | hit:no | reason:{reason} | wire FlowHMR SAM 3D Body to compute it "
                 f"(looked for {path})")
         target = sam3d.device if sam3d.device.type != "cpu" else _support.torch_device("auto")
         sam3d.activate(target)
@@ -354,13 +361,14 @@ class FlowHMRTokenCache:
             if offload_after:
                 sam3d.cpu()
         hand_pairs = torch.from_numpy(result["hand_boxes"])
-        token_files.save(path, result["tokens"], hand_pairs)
+        token_files.save(path, result["tokens"], hand_pairs, names=names)
         pruned = token_files.trim(os.path.dirname(path))
         _support.free_memory()
         return (result["tokens"], hand_pairs,
                 f"cache miss | computed {len(frames)} frames | wrote {path} | "
                 f"hand_stride {hand_stride}"
-                + (f" | pruned {pruned} old file(s)" if pruned else ""))
+                + (f" | pruned {pruned} old file(s)" if pruned else "")
+                + f"\n{stamp} | hit:no | reason:{reason}")
 
 
 def _checkpoint(sam3d):
@@ -445,7 +453,7 @@ class FlowHMRStaticCameraCheck:
     CATEGORY = CATEGORY
 
     def check(self, image, threshold_pct=1.5, box=None):
-        frames = _support.image_to_frames(image)
+        frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         if box is not None:
             box = _support.boxes_to_xyxy(box, width, height).numpy()

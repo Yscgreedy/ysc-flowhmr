@@ -42,6 +42,21 @@ ROWS = (
     ("bone_error_max_mm", "bone error max", "mm", "<"),
 )
 
+# What the rows above have been checked against, carried in every result so a
+# report can never claim more than it has.  "analytic-only": every row recovers
+# a closed-form value on synthetic motion (tests/test_metrics_analytic.py) and
+# nothing has set a scale or a threshold from an outside tool, so two runs of
+# this pack are comparable with each other and not with another pipeline.
+# "externally-validated" is the other status, and it is only reached by writing
+# the comparison into docs/metrics.md and naming the dataset and date here.
+CALIBRATION = {
+    "status": "analytic-only",
+    "dataset": None,
+    "date": "2026-11-29",
+    "source": "docs/metrics.md",
+    "notes": "closed forms on synthetic motion; no external tool comparison yet",
+}
+
 
 def contact_mask(joints, foot_contacts, threshold=0.5, floor_tol=0.05, swing_speed=0.05):
     """(B,T,4) bool: which foot point is planted on the ground.
@@ -255,6 +270,8 @@ def summarize(motion, body, fps=30.0, floor=None, reference=None):
         "body_tilt_p95_deg": tilt["p95_deg"],
         "bone_error_mean_mm": bones["mean_mm"],
         "bone_error_max_mm": bones["max_mm"],
+        # Copy, so a caller editing the result cannot change the next report.
+        "calibration": dict(CALIBRATION),
     }
     if reference is not None:
         # Same plane for both, otherwise the delta compares two different grounds.

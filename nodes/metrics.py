@@ -72,6 +72,10 @@ class FlowHMRMotionMetrics:
                        f"[{overlap['source']}, {overlap['frames']} frames, body at {overlap['depth_m']:.2f} m "
                        f"for a {overlap['reference_m']:.2f} m reference]")
             iou, series = overlap["median"], overlap["series"]
+        # Last line on purpose: the rows above are the measurement, this says how
+        # far those rows have been checked.
+        report += (f"\n  calibration: {values['calibration']['status']} "
+                   f"(source: {values['calibration']['source']})")
         return (report, values["slip_p95_cm"], values["penetration_max_cm"], values["jitter"],
                 values["body_tilt_median_deg"], float(iou), series)
 

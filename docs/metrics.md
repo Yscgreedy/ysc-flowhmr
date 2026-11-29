@@ -1,0 +1,221 @@
+# FlowHMR 运动度量：定义、单位、已知偏差
+
+> **标定状态：analytic-only（仅解析验证）。**
+>
+> 这里的每个指标都已在合成动作上用闭式解验证过：`tests/test_metrics_analytic.py`
+> 用已知真值的输入（匀速滑移、三次多项式、抛物线、已知倾角、已知下沉深度）反推指标，
+> 期望值全部来自推导，不取自指标自己的输出。**但没有任何一条与外部工具对齐过**：
+> 没有在 Blender 里手工量过足部滑移，也没有和 RGBMocap / FootMR / 上游后处理在同素材上比过数。
+>
+> 因此：
+>
+> * 同一插件、同一素材、前后两次运行之间**可比**——这是所有"改善 x%"成立的唯一范围；
+> * 与其它 pipeline、论文数值、别人的 slip / jitter **不可直接比较**，除非先做 §11 的对齐。
+>
+> Metrics 节点报尾的 `calibration: analytic-only (source: docs/metrics.md)` 就是这一行，
+> 它与 `flowhmr_core/metrics.py` 的 `CALIBRATION` 常量、`summarize()` 返回的 `calibration` 段同源；
+> 状态只有两个取值：`analytic-only`、`externally-validated`。
+
+| 字段 | 当前值 | 含义 |
+|---|---|---|
+| `status` | `analytic-only` | 只做过解析式验证 |
+| `dataset` | `null` | 没有任何外部数据集参与 |
+| `date` | `2026-11-29` | 最近一次确认解析验证通过的日期 |
+| `source` | `docs/metrics.md` | 本文是唯一定义 |
+| `notes` | `closed forms on synthetic motion; no external tool comparison yet` | — |
+| 验证入口 | `python -m unittest discover -s tests -p "test_metrics_analytic.py" -v` | 24 个用例 |
+
+## 0 这张表怎么读
+
+指标全部只读 motion dict（`rot6d` / `shapes` / `trans` / `foot_contacts` / `fps`），
+不写回任何东西，所以 Metrics 节点可以挂在任意分支上。三个约定：
+
+1. **长度**：世界单位是米，`0.1` 就是 10 cm；滑移与穿透按 cm 上报，骨骼按 mm，倾角按度。
+2. **时间**：所有时间量都从调用方给的 `fps` 推出来，没有任何一处读源视频帧率（见 §10 的 DP-FPS 偏差）。
+3. **平均**：`jitter` / `jerk` / `root_accel` 是"差的范数的算术平均"，不是 RMS。
+
+## 1 采样与时间口径
+
+| 量 | 用在哪 | 窗口 |
+|---|---|---|
+| `fps` | `slip` 的 `100*fps/30` 归一化；`jitter` 的 `fps^3`；`jerk` / `root_accel` 的 `fps^2`；`seconds = frames/fps` | 整段一个值 |
+| 帧数 `T` | `slip` 用相邻帧对（`T-1` 个）；`jitter` 需要 `T>=4`，样本 `T-3` 个；`jerk` 样本 `T-2` 个；穿透、倾角、骨骼逐帧全用 | 整段 |
+| contact 门限 | `threshold=0.5`（概率）、`floor_tol=0.05` m（离地）、`swing_speed=0.05` m/帧（摆动） | 每帧每脚 |
+| 地面 | `auto` = 全片足部最低点的 5% 分位；`fixed` = 节点 `floor`；`motion` = Foot Contact IK 写的逐帧地面 | 整段 / 逐帧 |
+
+**没有任何重采样。** 传入 `fps` 只改时间标定，不改帧。
+
+## 2 slip_p95_cm —— 脚滑
+
+* **定义**：同一只脚点在相邻两帧都被判为"着地"时，它在地面平面（x/z）上走过的距离。
+* **公式**：
+  * 脚点 = 关节 `7, 10, 8, 11`（左踝、左趾、右踝、右趾），取 `(x, z)` 两轴；
+  * `s_t = || p_t - p_(t-1) ||_xz * 100 * fps / 30`（单位：cm / (1/30 s)）；
+  * 样本集 = 两端 contact 都为真的帧对；`p95 = quantile(samples, 0.95)`（线性插值），同时给 `mean` / `max`；
+  * 上报保留 4 位小数。
+* **解析真值**：以 v m/s 匀速滑移、全程着地 → 每帧位移 `v/fps`，乘 `100*fps/30` 后 **恒等于 `100*v/30`**，
+  与 fps 无关（24 / 30 / 60 fps 同值）。0 位移 → 0。
+* **单位**：cm，具体是"30 fps 下的单帧位移"（见下面的单位陷阱）；上报 4 位小数。
+* **单位陷阱**：`cm` 指"30 fps 下的一帧位移"，**不是 cm/s**。要换成速度乘 30：3.33 cm 的读数 = 1 m/s 的滑移。
+* **已知偏差**：
+  * 只看 x/z，纯竖直方向的滑移读 0；
+  * `contact_mask` 会把单帧位移 > `swing_speed`（5 cm）的脚判为摆动：30 fps 下等价于 **1.5 m/s 以上的滑移被整体丢弃**（读 0，不是读小）；
+  * 只统计相邻帧对，抬脚换位置（step）不计入——这是有意的，但也意味着"每次接触都在挪"的脚被低估；
+  * 概率门限 0.5 加两个几何门，读数必须连着 `contact_ratio` 一起看。
+* **不可比项**：cm/s 计的外部件脚滑；包含竖直分量的 3D 足部位移；按接触段而不是按帧对统计的实现。
+
+## 3 penetration_max_cm / float_cm / floor_m —— 穿地
+
+* **定义**：脚部蒙皮最低点在支撑面以下的深度（`penetration`），以及整段相对支撑面的中位高度（`float_cm`）。
+* **公式**：
+  * 脚部顶点 = `lbs_weights[:, [7,10,8,11]].sum(-1) > 0.5`（neutral SMPL-H 上 **508 / 6890** 个）；
+  * 逐帧 `low_t = min_v y_v(t)`（LBS 用 `rot6d` / `shapes` / `trans`，按 `VERTEX_CHUNK=96` 帧分块）；
+  * `auto`：`floor = quantile(low, 0.05)`（整段展平，含 batch）；`fixed`：直接用节点给的米值；`motion`：逐帧地面张量；
+  * `depth_t = max(floor - low_t, 0)`；`penetration_max_cm = 100 * max_t depth_t`；
+  * `float_cm = 100 * median_t(low_t - floor)`（负 = 整体下沉，正 = 整体悬空）；
+  * `penetration_frames_over_1cm` / `penetration_frames` 分别数 `depth>1cm` / `depth>0` 的帧；
+  * `floor_m = round(floor, 4)`（`auto` / `fixed`）或逐帧地面的中位数（`motion`）。
+* **单位**：`penetration_max_cm` / `float_cm` 是 cm，`floor_m` 是米（世界单位）；上报 4 位小数。
+* **解析真值**：把平面钉在静止姿势的足部最低点，整体下移 d → `penetration_max_cm = 100*d`、`float_cm = -100*d`；
+  上移 d → 穿透 0、`float_cm = +100*d`（`clamp_min(0)` 生效）；完全静止 → 0 / 0（5% 分位就是那个最小值）。
+* **已知偏差**：
+  * 只蒙脚部主导顶点：手撑地、膝/臀穿地**不在**统计内；
+  * `auto` 地面跟着素材走：整段下沉会被当成"地面更低"，只有低于 5% 分位的部分才算穿透；
+  * 需要一次蒙皮（比别的行贵），只算子集，但长片上仍按 `VERTEX_CHUNK` 分块；
+  * `floor_mode=auto` 的绝对高度没有物理意义，只有相对量有意义。
+* **不可比项**：全网格穿透（含手、膝、自穿）；固定 0 平面的"脚底绝对高度"；按顶点百分比而不是按厘米的穿透率。
+
+## 4 jitter —— 三阶抖动
+
+* **定义**：关节位置三阶前向差分（加加速度）的范数平均，再乘 1/10 的归一化。
+* **公式**：`J_t = || p_(t+3) - 3p_(t+2) + 3p_(t+1) - p_t ||`（逐关节，double 计算）；
+  `jitter = mean(J_t) * fps^3 / 10`，单位写作 `m/s^3`，保留 6 位小数。
+* **解析真值**：`p(t)=c*t^3/6` 时四点差分恒为 `c*h^3`（`h=1/fps`），故 `jitter = c/10`，与 fps 无关。
+* **已知偏差**：
+  * `/10` 是为了跟上游 `evaluation/metrics.compute_jitter` 的数值对齐而保留的，**不是裸的三阶差分**；
+  * 是范数平均不是 RMS，冲击帧会被平均掉；
+  * 逐关节独立算再平均：整体平移不计（刚体平移三阶差分为 0），单关节抖动按 1/52 稀释；
+  * `fps` 错报的放大是三次方（60 fps 素材按 30 上报 → 8 倍）。
+* **不可比项**：加速度口径的 jitter、按骨长归一化的 jitter、RMS 口径、逐帧而非整段平均的 jitter。
+
+## 5 jerk —— 二阶抖动
+
+* **定义 / 公式**：`A_t = || p_(t+2) - 2p_(t+1) + p_t ||`，`jerk = mean(A_t) * fps^2`（`m/s^2`）。
+* **解析真值**：`p(t)=a*t^2/2` → 二阶差分恒为 `a*h^2`，`jerk = a`；
+  只有根关节动时 `jerk = a/52`（其余关节贡献 0，均值按 52 个关节摊）。
+* **已知偏差**：含根关节，走/跑的根位移会主导该行；与 `root_accel` 的差就是"身体相对根的抖动"。
+* **不可比项**：以顶点加速度计的平滑度；按秒归一化到骨长的 jerk。
+
+## 6 root_accel —— 根加速度
+
+* **定义 / 公式**：同一个二阶模板只取关节 0：`root_accel = mean(||A_t^(0)||) * fps^2`（`m/s^2`）。
+* **解析真值**：`p(t)=a*t^2/2` 的根 → `root_accel = a`（不摊 52）。
+* **已知偏差**：只反映世界系根轨迹，不反映身体相对根的抖动；`trans` 里的平移会全部计入。
+* **不可比项**：以 COM 计的加速度；滤波后的加速度。
+
+## 7 body_tilt_median_deg / body_tilt_p95_deg —— 体轴倾角
+
+* **定义**：髋中点到肩中点的轴与世界 +Y 的夹角。
+* **公式**：`axis = mean(肩 16,17) - mean(髋 1,2)`，`theta = acos(axis_y / ||axis||) * 180/pi`；
+  整段（含 batch）取中位数与 95 分位，保留 4 位小数。
+* **解析真值**：髋在原点、肩在 `(sin t, cos t, 0)` → 读数就是 t（0 / 30 / 60 / 120 度均复原）；整体平移不改读数。
+* **已知偏差**：neutral SMPL-H 静止姿势本身 **4.2348°**（肩在髋后），所以绝对值不为 0，**只有相对参考的差值有意义**；
+  `axis_y < 0`（倒立、仰躺）时读数 > 90°，不能读成"倾角小 = 好"。
+* **不可比项**：与重力方向对齐（腰部朝向）算的倾角；多段脊柱拟合的倾角。
+
+## 8 bone_error_mean_mm / bone_error_max_mm —— 骨骼形变
+
+* **定义**：当前姿势下逐骨长度与"同一 betas 塑形后的静止骨架"逐骨长度之差。
+* **公式**：`L_posed = || j_child - j_parent ||`（`body.joints(rot6d, shapes, trans)`，double），
+  `L_rest` 来自 `j_template + blend_shapes(betas, j_shapedirs)`；`error = |L_posed - L_rest| * 1000`（mm），
+  51 根骨 × 全帧取均值与最大值，保留 6 位小数。
+* **解析真值**：静止姿势与任意刚体运动（随机旋转 + 随机平移）都必须是 0；实测噪声地板 `max ≈ 2e-6 mm`（float32 舍入）。
+* **已知偏差**：两侧用同一个 `betas`，所以**对 shape 向量错误完全盲**（betas=1 也读 0）——
+  这一行只回答"上游有没有把骨架掰坏"，不回答"体型对不对"；顶点级塌陷、自穿、关节限位都不在统计内。
+* **不可比项**：与参考骨架比对的骨长误差；蒙皮后的边长误差。
+
+## 9 其余上报字段
+
+| 字段 | 含义 |
+|---|---|
+| `frames` / `seconds` | 帧数 / `frames/fps` |
+| `batch` | motion 的 batch |
+| `fps` | 调用方传入并回显的帧率 |
+| `floor_mode` | `auto` / `fixed` / `motion` |
+| `contact_ratio` | contact 掩码里为真的比例（4 个脚槽） |
+| `relative`（可选，带参考时） | 每行相对参考的 `delta` 与 `percent`，两侧用同一地面 |
+| `calibration` | §0 的状态块，原样来自 `CALIBRATION` |
+
+## 10 已知偏差与不可比项汇总
+
+### 10.1 对 `fps` 的敏感度（跨 lane 依赖：F0 帧率口径）
+
+所有时间量都取自 `motion["fps"]`。PLAN §2 的 **DP-FPS** 指出：结果 fps 目前直接取
+`model.fps`（`nodes/motion.py`），全链路没有一处读源视频帧率。所以在 F0（task-9）
+修好之前，源帧率不是 30 的素材会这样偏：
+
+| 行 | 偏差量 | 60 fps 素材按 30 上报时 |
+|---|---|---|
+| `slip_p95_cm` | `100*fps/30` 与 `1/fps` 抵消 | **不变**（这也是该归一化的意外好处） |
+| `jitter` | `(fps_used/fps_true)^3` | 低报 8 倍 |
+| `jerk` / `root_accel` | `(fps_used/fps_true)^2` | 低报 4 倍 |
+| `seconds` | `frames/fps` | 低报 2 倍 |
+
+读数异常放大/缩小时先查 `fps`，不要先怀疑后处理。
+
+### 10.2 会**静默读 0** 的情形
+
+| 情形 | 读数 |
+|---|---|
+| 单帧脚位移 > 5 cm（30 fps 下 > 1.5 m/s 的滑移） | `slip_* = 0` |
+| 整段没有任何一对两端着地的帧 | `slip_* = 0` |
+| 帧数 < 4 | `jitter% / `jerk% / `root_accel = 0` |
+| 静止片 | 穿透 / 浮空 / 平滑度全 0（这是对的，不是缺测） |
+
+"读 0"与"真的没问题"必须靠 `contact_ratio`、`frames`、`floor_mode` 一起判断。
+
+### 10.3 不可比项一览
+
+* `slip_p95_cm` ↔ cm/s 口径的脚滑（差 30 倍标定）；含竖直分量的足部位移；
+* `penetration_max_cm` ↔ 全网格穿透、固定 0 平面的脚底高度、按顶点占比的穿透率；
+* `jitter` ↔ 加速度口径、RMS 口径、按骨长归一化、逐帧未平均的抖动；
+* `jerk` / `root_accel` ↔ COM 加速度、滤波后加速度；
+* `body_tilt_*_deg` ↔ 与重力对齐的腰部倾角（本指标带 4.2348° 的静态偏置）；
+* `bone_error_*_mm` ↔ 与参考骨架比对的骨长误差（本指标只看自洽）。
+
+## 11 外部对齐的下一步（尚未执行）
+
+现状停在"解析正确"，因为再往前一步需要外部真值，而外部真值的取得需要人做决定（选素材、选参照工具、
+花时间手工量取）。下面是把 `status` 推到 `externally-validated` 的完整做法，按顺序做即可：
+
+1. **选素材**：3 段脚部全程可见的短片——一段行走、一段转身、一段原地踏步。
+   现成候选在 `/d/works/BlenderProject/projects/rose/refs/source/shots`（24 个 mp4，2–3 s，1080×1920 竖屏）。
+2. **外部真值 A（首选，不依赖他人实现）**：把同一片段导出 GLB/NPZ → 在 Blender 里取
+   "脚部主导顶点"（与本文同一口径：`lbs_weights` 对 7/10/8/11 的和 > 0.5）→ 逐帧读最低点与
+   地面系 (x, z) → 手算出滑移序列与穿地深度。此路只需 Blender，不需要第二套算法。
+3. **外部真值 B（对照实现）**：RGBMocap / 上游后处理 / FootMR 对同素材的输出，取其脚滑与接触量。
+   若对齐 A 已通过，B 只作为旁证。
+4. **统计**：
+   * 对 3 段素材算 Spearman 秩相关（本指标 vs 外部量），门槛 **>= 0.8**；
+   * 对 `slip_p95_cm` 与 `penetration_max_cm` 拟合比例 `k`（最小二乘，过原点），
+     并用 bootstrap（1000 次重采样）给出 `k` 的 95% 置信区间。
+5. **落库**：把素材清单、`k`、置信区间、日期写进本节，再把 `flowhmr_core/metrics.py` 的
+   `CALIBRATION` 改成 `status="externally-validated"`、`dataset="<素材/工具名>"`、
+   `date="<日期>"`、`notes="k=<...> CI=<...>"`。节点报尾与 `summarize()` 的
+   `calibration` 段会自动跟随，不需要改别处。
+6. **纪律**：Spearman < 0.8、或 `k` 的置信区间跨 1 时**不改状态**；把量到的偏差写进 §10，
+   继续标 `analytic-only`。宁可写"不知道"，也不能让一个没量过的比例因子冒充标定。
+
+## 12 如何复核
+
+```bash
+# 解析验证套件（24 个用例，约 0.2 s；无模型文件时蒙皮用例自动 skip）
+python -m unittest discover -s tests -p "test_metrics_analytic.py" -v
+
+# 同一进程里直接跑
+python tests/test_metrics_analytic.py -v
+```
+
+套件断言的都是本文写下的数：`slip = 100*v/30`、`jitter = c/10`、`jerk = a`（只有根时 `a/52`）、
+倾角复原、`penetration = 100*d`、静止姿势骨骼误差 ≈ 0、静止姿势倾角 4.2348°。
+任何一条改动都会让对应断言失败——这正是"数值逻辑不许悄悄变"的执行方式。

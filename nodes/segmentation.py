@@ -88,7 +88,8 @@ class FlowHMRSAM2Segment:
         segments["detection_boxes"] = boxes_by_frame[anchor]
         lines = [f"people {len(prompts)} | anchor {segments['anchor']}/{count} | "
                  f"size {segments['width']}x{segments['height']} | {segments['precision']} | "
-                 f"worst overlap {guard['worst_iou']:.2f}/{guard['worst_cover']:.2f}"]
+                 f"worst overlap {guard['worst_iou']:.2f}/{guard['worst_cover']:.2f} | "
+                 f"{_frame_source(segments)}"]
         for index in range(len(prompts)):
             covered = int(segments["areas"][index].sum())
             lines.append(f"  person {index}: prompt {[round(float(v), 1) for v in prompts[index]]} "
@@ -190,6 +191,15 @@ def _annotate(segments):
         return
     segments["foreign"] = sam2_adapter.foreign_fraction(segments)
     segments["reliable"] = sam2_adapter.reliability(segments, segments["foreign"])
+
+
+def _frame_source(segments):
+    """Which frames the masks came out of: a lossy re-encode moves the mask box."""
+    source = segments["frame_source"]
+    written = segments["frame_bytes"]
+    if not written:
+        return f"mask frames {source}"
+    return f"mask frames {source} {written / 2 ** 20:.1f} MB temp"
 
 
 def _people(boxes_by_frame):

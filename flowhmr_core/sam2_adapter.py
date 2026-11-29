@@ -35,10 +35,26 @@ def load_predictor(checkpoint, device):
     return predictor.eval()
 
 
-def _write_frames(frames, directory):
+def _write_frames(frames, directory, frame_format="png"):
+    """Write the clip where SAM 2.1 looks for it; return the bytes it occupies.
+
+    SAM 2.1 only picks up a folder of `*.jpg` and leaves the decoding to OpenCV,
+    which sniffs the format from the file contents.  Storing the lossless PNG
+    under that suffix is what makes the lossless path reachable at all - the
+    masks then come out of the frames themselves instead of a re-encode of them,
+    which matters because the mask boxes drive the estimator's crops downstream.
+    """
+    jpeg = frame_format == "jpeg95"
+    encoder = ".jpg" if jpeg else ".png"
+    encoding = [cv2.IMWRITE_JPEG_QUALITY, 95] if jpeg else []
+    written = 0
     for index, frame in enumerate(frames):
-        cv2.imwrite(str(directory / f"{index:05d}.jpg"), frame[:, :, ::-1],
-                    [cv2.IMWRITE_JPEG_QUALITY, 95])
+        encoded, data = cv2.imencode(encoder, frame[:, :, ::-1], encoding)
+        if not encoded:
+            raise RuntimeError(f"SAM 2.1 could not take frame {index} as {frame_format}")
+        (directory / f"{index:05d}.jpg").write_bytes(data)   # the suffix SAM 2.1 globs
+        written += data.nbytes
+    return written
 
 
 @contextlib.contextmanager
@@ -64,11 +80,51 @@ def _autocast(predictor, precision):
     return contextlib.nullcontext()
 
 
-def segment(predictor, frames, anchor, boxes, precision="bfloat16", frame_dir=None):
+@contextlib.contextmanager
+def _frame_files(frames, frame_dir, frame_format):
+    """The folder SAM 2.1 reads the clip from, and whether this call owns it.
+
+    A caller that already keeps the frames on disk hands its folder over and
+    nothing is written here.  Otherwise the clip goes out once - as lossless PNG
+    unless asked for otherwise - and the temporary folder is gone when the block
+    ends.  The label travels with the folder so the report can say which frames
+    the masks were computed on.
+    """
+    if frame_dir is not None:
+        yield Path(frame_dir), "frame_dir", 0
+        return
+    root = Path(tempfile.mkdtemp(prefix="flowhmr-sam2-"))
+    try:
+        yield root, frame_format, _write_frames(frames, root, frame_format)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def segment(predictor, frames, anchor, boxes, precision="bfloat16", frame_dir=None,
+            frame_format="png"):
     """Propagate one box per person from the anchor frame in both directions.
 
-    Returns packed masks (people, frames, bits), per-frame mask boxes and areas.
+    Returns packed masks (people, frames, bits), per-frame mask boxes and areas,
+    plus the frame source the masks came out of.
     """
+    with _frame_files(frames, frame_dir, frame_format) as files:
+        return _propagate(predictor, frames, files, anchor, boxes, precision)
+
+
+def segment_with_fallback(predictor, frames, anchor, boxes, precision="bfloat16",
+                          frame_format="png"):
+    """bf16 is an optimisation, not a requirement: retry once in fp32 without re-encoding frames."""
+    with _frame_files(frames, None, frame_format) as files:
+        try:
+            return _propagate(predictor, frames, files, anchor, boxes, precision)
+        except RuntimeError:
+            if precision != "bfloat16":
+                raise
+        return _propagate(predictor, frames, files, anchor, boxes, "float32")
+
+
+def _propagate(predictor, frames, files, anchor, boxes, precision):
+    root, frame_source, frame_bytes = files
     total = len(frames)
     height, width = frames[0].shape[:2]
     count = len(boxes)
@@ -76,12 +132,8 @@ def segment(predictor, frames, anchor, boxes, precision="bfloat16", frame_dir=No
     mask_boxes = np.full((count, total, 4), np.nan, dtype=np.float32)
     areas = np.zeros((count, total), dtype=np.int64)
     seen = np.zeros(total, dtype=bool)
-    own_dir = frame_dir is None
-    root = Path(tempfile.mkdtemp(prefix="flowhmr-sam2-")) if own_dir else Path(frame_dir)
     state = None
     try:
-        if own_dir:
-            _write_frames(frames, root)
         with torch.inference_mode(), _autocast(predictor, precision), _no_progress():
             state = predictor.init_state(video_path=str(root), offload_video_to_cpu=True,
                                          offload_state_to_cpu=True)
@@ -106,27 +158,11 @@ def segment(predictor, frames, anchor, boxes, precision="bfloat16", frame_dir=No
             raise RuntimeError(f"SAM 2.1 left {missing} of {total} frames untracked")
         return {"packed": packed, "mask_boxes": mask_boxes, "areas": areas, "width": int(width),
                 "height": int(height), "anchor": int(anchor), "frames": int(total),
-                "precision": precision}
+                "precision": precision, "frame_source": frame_source,
+                "frame_bytes": int(frame_bytes)}
     finally:
         if state is not None:
             predictor.reset_state(state)
-        if own_dir:
-            shutil.rmtree(root, ignore_errors=True)
-
-
-def segment_with_fallback(predictor, frames, anchor, boxes, precision="bfloat16"):
-    """bf16 is an optimisation, not a requirement: retry once in fp32 without re-encoding frames."""
-    root = Path(tempfile.mkdtemp(prefix="flowhmr-sam2-"))
-    try:
-        _write_frames(frames, root)
-        try:
-            return segment(predictor, frames, anchor, boxes, precision, frame_dir=root)
-        except RuntimeError:
-            if precision != "bfloat16":
-                raise
-        return segment(predictor, frames, anchor, boxes, "float32", frame_dir=root)
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
 
 
 def unpack(packed_row, width, height):

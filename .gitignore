@@ -16,3 +16,6 @@ dist/
 # Local outputs (the nodes write into ComfyUI/output, never into the plugin)
 output/
 tests/test_out/
+
+# Local perf measurements: latest.json is the committed baseline, the history is append-only local
+tests/perf_history.jsonl

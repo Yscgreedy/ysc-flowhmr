@@ -7,6 +7,7 @@ parameters (NPZ), plain joint data (JSON/CSV), and a self-contained animated GLB
 that any glTF viewer can open.
 """
 
+import importlib.util
 import json
 import struct
 from pathlib import Path
@@ -19,6 +20,39 @@ from .geometry import angle_axis_to_rotation_matrix, rotation_matrix_to_rot6d, r
 from .motionops import TRANS_HINT, require_keys
 from .rig_names import PROFILES, bone_names
 from .smpl import JOINT_NAMES, rodrigues_to_axis_angle
+
+
+def _producer_version():
+    """The pack's __version__, read from version.py by path.
+
+    export.py is imported as ysc_flowhmr.flowhmr_core.export by the node layer and
+    as flowhmr_core.export where the plugin root is on sys.path (worker_boot.py
+    does that for the child process), so a parent-package import would resolve in
+    only one of the two.
+    """
+    path = Path(__file__).resolve().parents[1] / "version.py"
+    spec = importlib.util.spec_from_file_location("_flowhmr_version", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.__version__
+
+
+PRODUCER_VERSION = _producer_version()
+
+# The npz layout this build writes.  A file without the key is the layout the
+# desktop app and this pack wrote before the schema was declared; it still
+# reads.  A different number is refused rather than guessed at: a reader that
+# does not know what changed would hand back a motion that measures wrong.
+SCHEMA_VERSION = 1
+
+# Every key save_npz writes, and the channels it writes only when the motion
+# carries them.  The export report prints this list and the gate compares it
+# with the archive it just wrote, so the declaration cannot drift from the file.
+NPZ_FIELDS = ("poses", "betas", "trans", "Rh", "mocap_framerate", "num_frames",
+              "gender", "body_reference", "fps", "joint_names", "rot6d",
+              "schema_version", "producer_version")
+NPZ_OPTIONAL_FIELDS = ("foot_contacts", "local_joints_positions", "smooth_root_pos",
+                       "pelvis_world", "ground", "take_id", "segment_index", "segment_bounds")
 
 # FlowHMR predicts in a left-handed frame (+X left, +Y up, +Z forward).  Every
 # exporter turns the result 180 degrees about Y, which is what the desktop app
@@ -77,13 +111,20 @@ def smplh_params(motion, body, index=0):
     }
 
 
+def npz_fields(motion):
+    """The keys save_npz writes for this motion, in the order it writes them."""
+    return NPZ_FIELDS + tuple(name for name in NPZ_OPTIONAL_FIELDS if name in motion)
+
+
 def save_npz(motion, body, path, fps=30.0, index=0):
     """SMPL-H npz with the same keys the desktop app writes, so either end can read it.
 
     `rot6d` rides along beside `poses`: axis-angle cannot hold the network's
     un-normalised 6D vector, and the re-orthonormalisation a reader would have to
     do costs a per-frame wobble that shows up in slip and jitter.  Keeping the
-    raw rotation is what makes read(write(x)) give back x bit for bit.
+    raw rotation is what makes read(write(x)) give back x bit for bit, and it is
+    why the schema names `rot6d` the truth and `poses` the compatibility view.
+    `schema_version` and `producer_version` date the layout and the build.
     """
     params = smplh_params(motion, body, index)
     path = Path(path)
@@ -104,21 +145,50 @@ def save_npz(motion, body, path, fps=30.0, index=0):
         "fps": np.float32(fps),
         "joint_names": np.array(JOINT_NAMES),
         "rot6d": motion["rot6d"][index].detach().cpu().numpy().astype(np.float32),
+        "schema_version": np.int64(SCHEMA_VERSION),
+        "producer_version": np.array(PRODUCER_VERSION),
     }
     for name in ("foot_contacts", "local_joints_positions", "smooth_root_pos", "pelvis_world", "ground"):
         if name in motion:
             payload[name] = motion[name][index].detach().cpu().numpy().astype(np.float32)
+    # Which take the clip is and where its cuts are, so a file can still be
+    # named and re-cut after it left the graph.
+    for name in ("take_id", "segment_index"):
+        if name in motion:
+            payload[name] = np.int64(int(motion[name]))
+    if motion.get("segment_bounds"):
+        payload["segment_bounds"] = np.asarray(motion["segment_bounds"], dtype=np.int64).reshape(-1, 2)
     np.savez(path, **payload)
     return str(path)
+
+
+def _schema_version(payload, path):
+    """The layout version save_npz stamped, or None for a file written before E3.
+
+    An unknown number is refused: the same keys may mean something else in a
+    layout this build does not know, and guessing would hand back a motion that
+    measures wrong instead of an error.
+    """
+    if "schema_version" not in payload:
+        return None
+    try:
+        version = int(np.asarray(payload["schema_version"]).reshape(-1)[0])
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{path.name}: schema_version {payload['schema_version']!r} is not an integer") from error
+    if version != SCHEMA_VERSION:
+        raise ValueError(f"{path.name}: schema_version {version} is not the layout this build reads "
+                         f"({SCHEMA_VERSION}); write the file again with this build")
+    return version
 
 
 def read_npz(path, index=0, fps=0.0):
     """Inverse of save_npz: a motion dict from an SMPL-H npz, plus its summary.
 
-    The writer yaws the root 180 degrees about Y and rotates the translation the
-    same way; both are their own inverse, so the file is undone in two steps.
-    Files from other tools only carry `poses`, so that path stays: it costs one
-    re-orthonormalisation per joint, which the raw `rot6d` key avoids.
+    `rot6d` is the truth and is read as stored.  A file without it - one
+    written by another tool - is rebuilt from `poses`, which costs one
+    re-orthonormalisation per joint; the summary says which path was taken.  The
+    writer yaws the root 180 degrees about Y and rotates the translation the same
+    way; both are their own inverse, so the file is undone in two steps.
     """
     path = Path(path)
     with np.load(path, allow_pickle=False) as archive:
@@ -126,6 +196,7 @@ def read_npz(path, index=0, fps=0.0):
     for key in ("poses", "trans"):
         if key not in payload:
             raise ValueError(f"{path.name} has no {key!r}: not an SMPL-H motion npz")
+    version = _schema_version(payload, path)
     poses = torch.as_tensor(np.asarray(payload["poses"], dtype=np.float32))
     if poses.dim() == 3:
         poses = poses.unsqueeze(0)
@@ -174,6 +245,12 @@ def read_npz(path, index=0, fps=0.0):
             value = torch.as_tensor(np.asarray(payload[key], dtype=np.float32))
             value = value.unsqueeze(0) if value.dim() == len(shape) else value
             motion[key] = value[index:index + 1]
+    for key in ("take_id", "segment_index"):
+        if key in payload:
+            motion[key] = int(np.asarray(payload[key]).reshape(-1)[0])
+    if "segment_bounds" in payload:
+        spans = np.asarray(payload["segment_bounds"], dtype=np.int64).reshape(-1, 2)
+        motion["segment_bounds"] = spans.tolist()
     reference = str(payload.get("body_reference", payload.get("gender", "neutral")))
     motion["body_reference"] = reference
     summary = {
@@ -184,6 +261,10 @@ def read_npz(path, index=0, fps=0.0):
         "body_reference": reference,
         "contacts": "foot_contacts" in motion,
         "ground": "ground" in motion,
+        "schema_version": version,
+        "producer_version": (str(payload["producer_version"])
+                             if "producer_version" in payload else None),
+        "truth": "rot6d" if "rot6d" in payload else "poses",
         "keys": sorted(payload.keys()),
     }
     return motion, summary

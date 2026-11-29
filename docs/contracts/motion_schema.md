@@ -1,19 +1,46 @@
 # motion_schema.md - the motion dict, and what is truth
 
-Status: W0 declaration, frozen 2026-11-29.  The NPZ schema version and the
-round-trip gate belong to lane E3; the seam pass belongs to L-D; the key table is
-guarded by `tests/test_motion_keys.py`.
+Status: W0 declaration, E3 adds the truth-source rule and the npz schema (2026-11-29).
+The npz schema version, the round-trip gate and the take keys belong to lane E3; the
+seam pass belongs to L-D; the key table is guarded by `tests/test_motion_keys.py`.
 
 ## Truth source
 
 - The golden data is the SMPL-H parameter set.  `rot6d` - the raw 6D rotation, not
-  re-orthonormalised - is the only truth.  A view that needs a rotation matrix
+  re-orthonormalised - is the only truth (D-09).  A view that needs a rotation matrix
   rebuilds it from `rot6d` and never the other way round.
-- `shapes`, `trans`, `fps` are parameters of that same set; `poses` / `betas` are
-  compatibility fields written for readers of the older layout.  They are derived,
-  they are allowed to be absent, and nothing may depend on them being present.
+- `poses` / `betas` / `Rh` are compatibility fields written for readers of the
+  older layout: `poses` is the re-orthonormalised axis-angle of the same rotations,
+  `betas` the same numbers as `shapes`.  They are derived, they are allowed to be
+  absent, and nothing may depend on them being present.  D-09 keeps them because the
+  desktop app and the external SMPL tools read `poses` and nothing else.
+- `read_npz` reads `rot6d` as stored.  Only a file without it - one another tool
+  wrote - goes through `poses`, which costs one re-orthonormalisation per joint and
+  moves the numbers; the summary says `truth: poses` so a caller can see which path
+  ran, and the Export / Load reports print it.
 - GLB / CSV / JSON are views.  They may be rebuilt from the parameters alone and may
   carry no information the parameters do not have.
+
+## The npz layout
+
+`export.save_npz` writes the layout it writes into `schema_version`, and the build's
+`version.py` string into `producer_version`.  `export.NPZ_FIELDS` and
+`export.NPZ_OPTIONAL_FIELDS` declare the keys; `tests/gate_export.py` compares that
+declaration with the archive the writer just produced, so a key cannot be dropped or
+added without the declaration moving with it.
+
+- A file **without** `schema_version` is the layout the desktop app and this pack wrote
+  before E3.  It still reads: everything up to that point wrote the same parameter keys.
+- A file with a **different** number is refused with a clear error.  The same keys may
+  mean something else in a layout this build does not know, and a reader that guesses
+  would hand back a motion that measures wrong.
+- `schema_version` and `producer_version` are file metadata, not motion keys.  They
+  never appear in the motion dict.
+
+Besides the fixed fields, the writer stores the optional channels the motion carries:
+`foot_contacts`, `local_joints_positions`, `smooth_root_pos`, `pelvis_world`,
+`ground`, and the take map - `take_id`, `segment_index`, `segment_bounds` as an
+`(n, 2)` int array.
 
 ## The keys
 
@@ -25,11 +52,11 @@ absent.  A reader that indexes `optional` or `derived` directly is wrong; it mus
 
 | key | role | shape / dtype | meaning |
 |---|---|---|---|
-| `rot6d` | required | `(B, T, 22, 6)` float | local joint rotations, **the truth source** |
+| `rot6d` | required | `(B, T, 52, 6)` float | local joint rotations, **the truth source** |
 | `root_rot6d` | required | `(B, T, 6)` float | `rot6d[:, :, 0]`, kept so readers need no slice |
-| `body_rot6d` | required | `(B, T, 21, 6)` float | `rot6d[:, :, 1:]` |
+| `body_rot6d` | required | `(B, T, 51, 6)` | `rot6d[:, :, 1:]` |
 | `shapes` | required | `(B, 1, 10)` float | SMPL-H betas, mean over the clip |
-| `local_joints_positions` | derived | `(B, T, 22, 3)` | joints before the world pass; stale after smoothing |
+| `local_joints_positions` | derived | `(B, T, 52, 3)` | joints before the world pass; stale after smoothing |
 | `smooth_root_pos` | derived | `(B, T, 3)` | integrated root path |
 | `pelvis_world` | derived | `(B, T, 3)` | pelvis in world space, before smoothing |
 | `trans` | optional | `(B, T, 3)` float | world translation that puts the rest pelvis on the path |
@@ -37,14 +64,19 @@ absent.  A reader that indexes `optional` or `derived` directly is wrong; it mus
 | `fps` | optional | float | time base of `T` - see below |
 | `ground` | optional | `(B, T)` float | support plane height in metres, the one ground definition every later pass shares |
 | `body_reference` | optional | str | which body variant the betas belong to |
+| `take_id` | optional | int | the take's number, the N of `name__takeN__segI`; 0 for a fresh decode (D-11) |
+| `segment_index` | optional | int | index of the last span in `segment_bounds`; 0 when nobody cut the clip |
+| `segment_bounds` | optional | list of `[start, stop)` int pairs | the spans in the motion's own frame axis; Concat records them, Resample and Trim drop them |
 
-22 is root plus the 21 body joints; fingers start at `motionops.FINGER_START` and are
-reached through the LBS layer, not through this dict.
+52 is root, the 21 body joints and the 30 finger joints: `motionops.FINGER_START` = 22
+is where the fingers start, and the filter / limits passes split the same axis there.
+`smpl.JOINT_NAMES` is the order.  The npz `poses` field is the same `(T, 52, 3)`.
 
-Count check: the plan text says "13 keys", the declared table has 12.  The table above
-is the code's, and `test_motion_keys.py` fails if the code grows a key the table does
-not declare.  Whether the 13th is `betas` (the compatibility alias of `shapes`) is an
-open question for E3; it is not a key the decode writes.
+Count check: the plan text says "13 keys"; the table declared 12 at W0 and declares 15
+since E3 added the take keys.  `betas` is not a motion key - it is the npz alias of
+`shapes` - so the plan's count was never this table's.  The table and
+`test_motion_keys.py` are the ledger: a key the code indexes without a row here fails
+the suite.
 
 ## Time base
 
@@ -66,6 +98,10 @@ join goes through `nodes/postprocess.py: _join(first, second, blend_frames)`:
   neither segment.
 - the `ground` track keeps its own length or is dropped, and the node prints which
   happened - a later `floor_mode="motion"` depends on it.
+- the take map is appended, never recomputed: `segment_bounds` is the input's spans
+  followed by each following take's spans shifted by the frames the seam already shared,
+  and `segment_index` / `take_id` name the result.  Two chained calls and one call
+  with three takes land on the same map.
 
 The seam pass (L-D) replaces the body of `_join`; it may rewrite the overlap frames of
 one channel but it may not add or remove keys, and it may not change the key set the

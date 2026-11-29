@@ -343,13 +343,21 @@ def check_export():
             violations = _glb_violations(path)
             if violations:
                 raise GateFailure(f"{path.name}: " + "; ".join(violations[:4]))
-        return f"{len(recorded)} recorded GLB follow the spec"
-    with tempfile.TemporaryDirectory(prefix="flowhmr-gate-") as folder:
-        path = _probe_glb(folder)
-        violations = _glb_violations(path)
-    if violations:
-        raise GateFailure("16 frame export: " + "; ".join(violations[:4]))
-    return "16 frame export: POSITION min/max arrays, JOINTS_0 unsigned, WEIGHTS_0 rows sum to one, rig matches"
+        summary = f"{len(recorded)} recorded GLB follow the spec"
+    else:
+        with tempfile.TemporaryDirectory(prefix="flowhmr-gate-") as folder:
+            path = _probe_glb(folder)
+            violations = _glb_violations(path)
+        if violations:
+            raise GateFailure("16 frame export: " + "; ".join(violations[:4]))
+        summary = ("16 frame export: POSITION min/max arrays, JOINTS_0 unsigned, "
+                   "WEIGHTS_0 rows sum to one, rig matches")
+    # The round trip is the other half: a spec clean GLB can still carry data the
+    # parameters cannot rebuild, which is what gate_export.py checks.
+    passed, ran, problem = _run_unittest("gate_export.py")
+    if not passed:
+        raise GateFailure(f"{problem} ({ran.strip().lower() or 'no tests ran'})")
+    return f"{summary} | {ran.strip().lower() or 'round trip ok'}"
 
 
 # perf

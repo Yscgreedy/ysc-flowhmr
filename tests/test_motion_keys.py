@@ -35,6 +35,9 @@ MOTION_KEYS = {
     "fps": "optional",
     "ground": "optional",
     "body_reference": "optional",
+    "take_id": "optional",
+    "segment_index": "optional",
+    "segment_bounds": "optional",
 }
 
 # The name the dict carries through nearly every function in the pack.  Restricting

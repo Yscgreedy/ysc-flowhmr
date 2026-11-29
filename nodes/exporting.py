@@ -71,7 +71,13 @@ class FlowHMRExportNPZ:
         export.save_npz(motion, body, path, fps, index)
         frames = int(motion["rot6d"].shape[1])
         report = (f"{os.path.basename(path)} | {frames} frames, {frames / fps:.3f} s | "
-                  f"fps {fps:g} | mocap_framerate {fps:g} | the rate the decode settled on")
+                  f"fps {fps:g} | mocap_framerate {fps:g} | the rate the decode settled on | "
+                  f"schema {export.SCHEMA_VERSION} | producer {export.PRODUCER_VERSION} | "
+                  f"truth rot6d (poses is the compatibility view) | "
+                  f"fields {', '.join(export.npz_fields(motion))}")
+        spans = motion.get("segment_bounds")
+        if spans:
+            report += " | spans " + " ".join(f"[{int(start)},{int(stop)})" for start, stop in spans)
         return (path, report)
 
 
@@ -220,7 +226,8 @@ class FlowHMRLoadMotionNPZ:
     re-orthonormalises every 6D rotation on the way back in.  This node prefers
     the raw `rot6d` the writer stores beside it, so a clip that goes out and
     comes back measures the same way, and post-processing can iterate on a file
-    instead of re-running the graph.
+    instead of re-running the graph.  The report says which side of the schema
+    the file is on - a schema number and the truth it was read through.
     """
 
     @classmethod
@@ -247,8 +254,7 @@ class FlowHMRLoadMotionNPZ:
     def load(self, filename, fps=0.0, index=0, body=None):
         path = _source(filename, "flowhmr")
         motion, info = export.read_npz(path, int(index), float(fps))
-        keys = ("betas, poses, Rh, trans, fps, joint_names, rot6d"
-                if "rot6d" in info["keys"] else "betas, poses, Rh, trans, fps, joint_names")
+        schema = info["schema_version"]
         note = ""
         if body is not None and body.variant != info["body_reference"]:
             note = (f" | MISMATCH: file says body {info['body_reference']}, the loader holds "
@@ -256,7 +262,9 @@ class FlowHMRLoadMotionNPZ:
         elif body is not None:
             note = f" | body {body.variant} matches the loader"
         report = (f"{info['file']} | {info['frames']} frames, {info['seconds']} s @ {info['fps']} fps | "
+                  f"schema {schema if schema is not None else 'none (pre-schema file)'} | "
+                  f"producer {info['producer_version'] or 'unrecorded'} | truth {info['truth']} | "
                   f"betas {int(motion['shapes'].shape[-1])} | body {info['body_reference']}{note} | "
                   f"{'with' if info['contacts'] else 'no'} contacts | "
-                  f"{'with' if info['ground'] else 'no'} ground | keys {keys}")
+                  f"{'with' if info['ground'] else 'no'} ground | keys {', '.join(info['keys'])}")
         return (motion, report)

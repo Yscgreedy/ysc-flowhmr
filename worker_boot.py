@@ -1,19 +1,43 @@
-"""Entry point for one job in its own process.
+"""Entry point for one job - or a resident worker serving many - in its own process.
 
-    python -I -X utf8 worker_boot.py <job.json>
+    python -I -X utf8 worker_boot.py <job.json|->          # one job, then exit
+    python -I -X utf8 worker_boot.py --serve [--idle 300]   # jobs until idle
 
 -I keeps the interpreter isolated and does NOT put this script's directory on
 sys.path, so the pack is added back here: the child imports these files and
 nothing else from the ComfyUI install.  The job is a JSON file, or '-' to read
-stdin.  Events go to stdout as protocol lines (docs/contracts/worker.md) and
-tracebacks go to stderr, where the parent keeps them for the report.
+stdin.
 
-Exit codes: 0 done, 1 failed, 2 cancelled on request.
+In --serve mode stdin carries one JSON line per command:
+
+    {"op": "job", "job": {...}}      run it; progress/result/failed come back
+    {"op": "cancel"}                 set the flag the running stage polls
+    {"op": "stop"}                   exit between jobs
+
+The cancel line is answered by the reader thread while the stage is running,
+which is the only way to reach a flag inside a pass that owns the CPU.  The
+process exits after --idle seconds without a job, and that timeout is what
+bounds how long a resident model outlives the prompt that loaded it.
+
+--stages adds a stage module (a dotted name or a .py path) beside the ones this
+build ships; a lane that keeps its stages outside stages.py names it here.
+
+Events go to stdout as protocol lines (docs/contracts/worker.md) and tracebacks
+go to stderr, where the parent keeps them for the report.
+
+Exit codes: 0 done or idle, 1 failed, 2 cancelled on request.  A serving child
+keeps going after a cancelled or failed job; the code is the last job's only in
+one-shot mode.
 """
 
+import importlib
+import importlib.util
 import json
+import os
+import queue
 import signal
 import sys
+import threading
 import traceback
 from pathlib import Path
 
@@ -22,6 +46,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from flowhmr_core.worker import protocol, runner
+
+IDLE_SECONDS = 300.0
+STAGES_MODULE = "flowhmr_core.worker.stages"
 
 
 def _read_job(argv):
@@ -43,17 +70,42 @@ def _emit(stream):
     return emit
 
 
-def main(argv=None):
-    emit = _emit(sys.stdout.buffer)
-    flag = runner.CancelFlag()
-    for signum in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
-        if signum is not None:
-            signal.signal(signum, lambda *_: flag.set())
-    try:
-        job = _read_job(list(sys.argv[1:] if argv is None else argv))
-    except (OSError, ValueError) as error:
-        emit(protocol.Event(protocol.FAILED, {"reason": "bad job", "error": str(error)}))
-        return runner.EXIT_FAILED
+def _import(name):
+    """One stage module: a dotted name, or a path to a .py file."""
+    if not name.endswith(".py"):
+        return importlib.import_module(name)
+    path = Path(name).resolve()
+    spec = importlib.util.spec_from_file_location(f"_flowhmr_stage_{path.stem}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_stages(extra=()):
+    """Register the stages this build ships, plus any module the parent named.
+
+    Called after the job is known to be one: a bad JSON file or an unknown stage
+    must not pay for torch, and that is the whole reason it is not an import at
+    the top of this file.
+    """
+    for name in (STAGES_MODULE,) + tuple(extra):
+        _import(name)
+
+
+def _trace_after():
+    """Dump every thread's stack every N seconds when FLOWHMR_WORKER_TRACE asks.
+
+    A child that stops answering holds a model and a card; the only way to see
+    what it is doing from outside is to make it say so itself.
+    """
+    seconds = os.environ.get("FLOWHMR_WORKER_TRACE", "").strip()
+    if seconds:
+        import faulthandler
+        faulthandler.dump_traceback_later(float(seconds), repeat=True)
+
+
+def _run_job(job, emit, flag):
+    """One job in this process; returns the exit code it stands for."""
     try:
         result = runner.run(job, emit, flag)
     except runner.Cancelled:
@@ -65,6 +117,124 @@ def main(argv=None):
         return runner.EXIT_FAILED
     emit(protocol.Event(protocol.RESULT, result))
     return runner.EXIT_OK
+
+
+class _Commands:
+    """stdin as commands, read ahead so a cancel is seen while a job runs."""
+
+    def __init__(self, stream, flag):
+        self.queue = queue.Queue()
+        self.flag = flag
+        self.cancelled = set()
+        threading.Thread(target=self._read, args=(stream,), daemon=True).start()
+
+    def get(self, timeout):
+        return self.queue.get(timeout=timeout)
+
+    def answered(self, job_id):
+        """Whether the parent cancelled this job before it started; forgets the id.
+
+        A cancel that crossed its own result on the wire names the job it meant,
+        so the next job is not cancelled by it.
+        """
+        try:
+            self.cancelled.remove(job_id)
+        except KeyError:
+            return False
+        return True
+
+    def _read(self, stream):
+        try:
+            for line in stream:
+                text = line.decode("utf-8", "replace").strip()
+                if not text:
+                    continue
+                try:
+                    message = json.loads(text)
+                except ValueError:
+                    continue        # a stray line from the parent is not a reason to stop
+                if isinstance(message, dict) and message.get("op") == "cancel":
+                    # Answered here rather than by the job loop: the stage that has
+                    # to see this is running, and the loop is not looking.
+                    self.cancelled.add(message.get("id"))
+                    self.flag.set()
+                else:
+                    self.queue.put(message)
+        finally:
+            self.queue.put(None)
+
+
+def _serve(emit, flag, idle, stages=()):
+    """Jobs until the parent stops us or nothing has come for 'idle' seconds."""
+    _load_stages(stages)
+    # stdin.buffer is already buffered; a second BufferedReader around it would
+    # read ahead with read(n) and only hand over a line once the pipe closed.
+    commands = _Commands(sys.stdin.buffer, flag)
+    while True:
+        try:
+            message = commands.get(timeout=idle)
+        except queue.Empty:
+            return runner.EXIT_OK
+        if not isinstance(message, dict):
+            return runner.EXIT_OK          # the parent closed the pipe
+        operation = message.get("op")
+        if operation == "stop":
+            return runner.EXIT_OK
+        if operation != "job":
+            emit(protocol.Event(protocol.FAILED, {"reason": "bad command", "error": str(operation)}))
+            continue
+        job = message.get("job")
+        if not isinstance(job, dict):
+            emit(protocol.Event(protocol.FAILED, {"reason": "bad job",
+                                                 "error": f"{type(job).__name__}, expected an object"}))
+            continue
+        # The flag belongs to the job about to run; a cancel that arrived before
+        # the job did (the parent gave up while this process was starting) is
+        # answered by that job never finishing.
+        flag.clear()
+        if commands.answered(message.get("id")):
+            flag.set()
+        _run_job(job, emit, flag)
+
+
+def _options(argv):
+    """(serve, idle, stages, rest) out of the command line."""
+    serve, idle, stages, rest = False, IDLE_SECONDS, [], []
+    argv = list(argv)
+    while argv:
+        token = argv.pop(0)
+        if token == "--serve":
+            serve = True
+        elif token == "--idle" and argv:
+            idle = float(argv.pop(0))
+        elif token == "--stages" and argv:
+            stages.append(argv.pop(0))
+        else:
+            rest.append(token)
+    return serve, idle, stages, rest
+
+
+def main(argv=None):
+    emit = _emit(sys.stdout.buffer)
+    flag = runner.CancelFlag()
+    for signum in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
+        if signum is not None:
+            signal.signal(signum, lambda *_: flag.set())
+    serve, idle, stages, rest = _options(sys.argv[1:] if argv is None else argv)
+    _trace_after()
+    try:
+        if serve:
+            return _serve(emit, flag, idle, stages)
+        job = _read_job(rest)
+    except (OSError, ValueError, ImportError) as error:
+        emit(protocol.Event(protocol.FAILED, {"reason": "bad job", "error": str(error)}))
+        return runner.EXIT_FAILED
+    try:
+        _load_stages(stages)
+    except (OSError, ValueError, ImportError) as error:
+        emit(protocol.Event(protocol.FAILED, {"reason": "bad stage module", "error": str(error)}))
+        return runner.EXIT_FAILED
+    return _run_job(job, emit, flag)
 
 
 if __name__ == "__main__":

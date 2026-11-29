@@ -1,0 +1,117 @@
+"""The two heavy stages, and the models they keep loaded between jobs.
+
+Both live in one process on purpose: SAM 3D Body is 3.5 GB of weights and VGGT is
+4.3 GB, and a stage that re-created them per job would spend the 19.9 s load on
+every prompt - which is the reason the worker is resident at all.  The cache
+below is the whole of that residency: the first job of a process loads, later
+jobs reuse, and the process exits after its idle timeout (child.py) taking the
+weights with it.
+
+A job carries paths, never arrays (payload.py), so a stage reads its inputs from
+one npz and writes its result to another.  Only the arrays their in-process
+counterparts return cross back.
+
+Contract: docs/contracts/worker.md.
+"""
+
+import time
+
+import numpy as np
+import torch
+
+from .. import sam3d_adapter, vggt_adapter
+from . import camera_wire, payload, protocol, runner
+
+# One model per stage: two copies of either do not fit on an 8 GB card, so a job
+# that names different weights replaces what the process was holding.
+_MODELS = {}
+
+
+def _array(value, dtype=np.float32):
+    array = value.detach().cpu().numpy() if torch.is_tensor(value) else np.asarray(value)
+    return np.ascontiguousarray(array, dtype=dtype)
+
+
+def _keep(key, model):
+    """Put 'model' in the cache, sending whatever else held that stage to the CPU."""
+    for stale in [name for name in _MODELS if name[0] == key[0] and name != key]:
+        _MODELS.pop(stale).cpu()
+    _MODELS[key] = model
+    return model
+
+
+def _sam3d(spec):
+    """The loaded body model for this job, and what loading it cost this time."""
+    key = ("sam3d", spec["source"], spec["checkpoint"], spec["mhr"], spec["device"])
+    model = _MODELS.get(key)
+    if model is not None:
+        model.activate(spec["device"])
+        return model, {"loaded": False, "seconds": 0.0}
+    started = time.perf_counter()
+    model = sam3d_adapter.load_sam3d(spec["source"], spec["checkpoint"], spec["mhr"],
+                                     device=spec["device"])
+    seconds = round(time.perf_counter() - started, 3)
+    return _keep(key, model), {"loaded": True, "seconds": seconds}
+
+
+def _vggt(spec):
+    """The loaded camera model for this job, and what loading it cost this time."""
+    key = ("vggt", spec["source"], spec["checkpoint"], spec["device"], bool(spec["compact"]))
+    model = _MODELS.get(key)
+    if model is not None:
+        model.activate(spec["device"])
+        return model, {"loaded": False, "seconds": 0.0}
+    started = time.perf_counter()
+    model = vggt_adapter.load_vggt(spec["source"], spec["checkpoint"],
+                                  device=spec["device"], compact=bool(spec["compact"]))
+    seconds = round(time.perf_counter() - started, 3)
+    return _keep(key, model), {"loaded": True, "seconds": seconds}
+
+
+@runner.stage(runner.SAM3D_TOKENS)
+def sam3d_tokens(job, emit, cancel):
+    """SAM 3D Body tokens for one clip: the pass the node layer used to run itself."""
+    arrays = payload.read(job["inputs"]["path"], job["inputs"]["arrays"])
+    frames = arrays["frames"]
+    model, load = _sam3d(job["model"])
+    emit(protocol.PROGRESS, step=0, total=len(frames), message="sam3d tokens",
+         loaded=load["loaded"], load_s=load["seconds"])
+
+    def progress(done, total):
+        # Between frames: the pass owns one kernel per frame, not the whole clip.
+        cancel.check()
+        emit(protocol.PROGRESS, step=int(done), total=int(total), message="sam3d tokens")
+
+    result = sam3d_adapter.extract_tokens(model, list(frames), arrays["boxes"], arrays["camera"],
+                                          hands=True, hand_stride=int(job.get("hand_stride", 1)),
+                                          progress_callback=progress)
+    cancel.check()
+    tokens, boxes = _array(result["tokens"]), _array(result["hand_boxes"])
+    path, shapes = payload.write(job["output"]["dir"], "result",
+                                 {"tokens": tokens, "hand_boxes": boxes})
+    if job.get("offload"):
+        model.cpu()
+    return {"path": path, "arrays": shapes, "frames": int(tokens.shape[0]),
+            "ladder": [str(note) for note in result.get("ladder") or ()],
+            "checkpoint": model.checkpoint, "source": job["model"]["source"], "load": load}
+
+
+@runner.stage(runner.VGGT_CAMERA)
+def vggt_camera(job, emit, cancel):
+    """One camera estimate, from the frames to the four tensors the node reads."""
+    arrays = payload.read(job["inputs"]["path"], job["inputs"]["arrays"])
+    cancel.check()
+    model, load = _vggt(job["model"])
+    emit(protocol.PROGRESS, step=0, total=1, message="vggt camera",
+         loaded=load["loaded"], load_s=load["seconds"])
+    # The frames cross as the uint8 pixels VGGT preprocesses to anyway, so this
+    # reconstruction is the same array the in-process call would have built.
+    frames = torch.from_numpy(arrays["frames"]).permute(0, 3, 1, 2).float().div_(255.0)
+    camera = vggt_adapter.estimate_camera(
+        model, frames, interval=int(job.get("interval", 1)),
+        image_resolution=int(job.get("resolution", vggt_adapter.IMAGE_RESOLUTION)))
+    cancel.check()
+    path, shapes = payload.write(job["output"]["dir"], "result", camera_wire.write(camera))
+    if job.get("offload"):
+        model.cpu()
+    return {"path": path, "arrays": shapes, "camera": camera_wire.meta(camera), "load": load}

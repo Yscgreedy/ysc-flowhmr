@@ -14,6 +14,10 @@ from ..flowhmr_core import tokens as token_files
 from ..flowhmr_core import tracker as person_tracker
 from ..flowhmr_core import vggt_adapter, yolo
 from ..flowhmr_core.sam3d_adapter import extract_tokens, load_sam3d
+from ..flowhmr_core.worker import WorkerUnavailable, enabled as worker_enabled
+from ..flowhmr_core.worker import interrupted as worker_interrupted
+from ..flowhmr_core.worker import jobs as worker_jobs
+from ..flowhmr_core.worker import run as worker_run
 from . import _cache, _support
 
 CATEGORY = "YSC/FlowHMR/Perception"
@@ -234,15 +238,39 @@ def _camera_array(image, intrinsics, frames):
     return camera
 
 
-def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress):
-    """S3 seam: the token pass runs in this process today.
+_WORKER_PROBLEMS = set()
 
-    flowhmr_core/worker (docs/contracts/worker.md) takes this call over: the body
-    becomes worker.run(job, on_event), progress arrives as protocol events and
-    only the tokens and hand boxes cross back, with this in-process call as the
-    fallback when a child cannot be started.  Callers above and the model below
-    stay where they are.
+
+def _worker_problem(stage, error):
+    """Say once per stage why the child could not run, and where the work went."""
+    if stage in _WORKER_PROBLEMS:
+        return
+    _WORKER_PROBLEMS.add(stage)
+    print(f"  [worker] {stage}: running in this process instead: {error}")
+
+
+def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offload_after=False):
+    """S3 seam: the token pass runs in the worker child, or here when it cannot.
+
+    flowhmr_core/worker (docs/contracts/worker.md) owns the process: progress
+    arrives as protocol events, the tokens and hand boxes cross back as one npz,
+    and the resident child keeps the 3.5 GB of weights loaded for the next prompt.
+    This process still holds its own copy - the loader ran - so it is evicted
+    first: two of them do not fit on an 8 GB card.  With no child to be had, the
+    same call runs here on the device it was on, and the reason is printed once.
     """
+    device = sam3d.device
+    if worker_enabled():
+        sam3d.cpu()
+        try:
+            with worker_jobs.sam3d(sam3d, frames, boxes, camera, hand_stride,
+                                   offload=offload_after) as job:
+                event = worker_run(job, worker_jobs.progress(on_progress),
+                                   cancel=worker_interrupted)
+            return worker_jobs.sam3d_result(event, sam3d.checkpoint)
+        except WorkerUnavailable as error:
+            _worker_problem("sam3d tokens", error)
+    sam3d.activate(device)
     return extract_tokens(sam3d, frames, boxes, camera, hand_stride=hand_stride,
                           progress_callback=on_progress)
 
@@ -279,7 +307,8 @@ class SAM3DFeatureExtract:
         sam3d.activate(target)
         pbar = _support.Progress(len(frames))
         try:
-            result = _extract_tokens(sam3d, frames, boxes, camera, hand_stride, pbar.update)
+            result = _extract_tokens(sam3d, frames, boxes, camera, hand_stride, pbar.update,
+                                     offload_after)
         finally:
             if offload_after:
                 sam3d.cpu()
@@ -356,7 +385,8 @@ class FlowHMRTokenCache:
         sam3d.activate(target)
         pbar = _support.Progress(len(frames))
         try:
-            result = _extract_tokens(sam3d, frames, box_array, camera, hand_stride, pbar.update)
+            result = _extract_tokens(sam3d, frames, box_array, camera, hand_stride, pbar.update,
+                                     offload_after)
         finally:
             if offload_after:
                 sam3d.cpu()
@@ -501,6 +531,19 @@ class FlowHMRVGGTCamera:
         path = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.VGGT_CKPT)
         path = _support.require(path, "VGGT-Omega checkpoint not found")
         key = ("vggt", source, os.path.abspath(path), str(target), compact)
+        if worker_enabled():
+            held = _cache.get(key)
+            if held is not None:
+                held.cpu()          # the child loads its own copy of 4.3 GB
+            try:
+                with worker_jobs.vggt(_support.frames_view(image), source, path, str(target),
+                                      compact=compact, interval=interval, resolution=resolution,
+                                      offload=offload_after) as job:
+                    event = worker_run(job, cancel=worker_interrupted)
+                camera = worker_jobs.vggt_result(event)
+                return (camera, vggt_adapter.camera_report(camera))
+            except WorkerUnavailable as error:
+                _worker_problem("vggt camera", error)
         model = _cache.get(key) or _cache.put(
             key, vggt_adapter.load_vggt(source, path, device=target, compact=compact))
         model.activate(target)

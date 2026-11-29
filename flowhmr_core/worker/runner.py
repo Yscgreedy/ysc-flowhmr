@@ -18,6 +18,12 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_CANCELLED = 2
 
+# The stages this build runs in a child (stages.py).  The names live here because
+# both sides need them: the child registers them, the parent's job builders name
+# them, and a typo has to be one typo in one place.
+SAM3D_TOKENS = "sam3d_tokens"
+VGGT_CAMERA = "vggt_camera"
+
 STAGES = {}
 
 
@@ -36,6 +42,10 @@ class CancelFlag:
 
     def is_set(self):
         return self._set
+
+    def clear(self):
+        """Forget a cancel, so a resident child can take the job after it."""
+        self._set = False
 
     def check(self):
         """Raise Cancelled when the parent asked to stop; otherwise return None."""

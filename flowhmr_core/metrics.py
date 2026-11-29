@@ -58,6 +58,16 @@ CALIBRATION = {
 }
 
 
+def _median(values):
+    """Middle of the samples, averaged over the two middle values when the count is even.
+
+    That is numpy's default and the reading every external median uses; torch.median
+    returns the lower middle instead, and a report that mixes the two conventions
+    disagrees with itself.
+    """
+    return float(torch.quantile(values.flatten().to(torch.float64), 0.5))
+
+
 def contact_mask(joints, foot_contacts, threshold=0.5, floor_tol=0.05, swing_speed=0.05):
     """(B,T,4) bool: which foot point is planted on the ground.
 
@@ -81,7 +91,10 @@ def contact_mask(joints, foot_contacts, threshold=0.5, floor_tol=0.05, swing_spe
             # no frame pair, so nothing can be shown to be still.
             return torch.zeros(*feet.shape[:3], dtype=torch.bool, device=joints.device)
         step = (feet[:, 1:, :, [0, 2]] - feet[:, :-1, :, [0, 2]]).norm(dim=-1)
-        planted = step <= 0.05 * step.median()
+        # A gate, not a report value, but it takes the same median reading as the
+        # report: one convention per module.  Switching it moved no contact mask
+        # and no reported row on the 28 real exports and the synthetic fixtures.
+        planted = step <= 0.05 * _median(step)
         # entry t answers "did the point move between t-1 and t"; frame 0 borrows frame 1.
         return torch.cat([planted[:, :1], planted], dim=1)
     low = feet[..., 1].unflatten(-1, (2, 2)).amin(dim=-1)
@@ -155,8 +168,8 @@ def penetration(body, motion, floor=None):
         "count": int((depth > 0.0).sum()),
         # Unrounded: the reference clip is measured against this exact plane, and
         # rounding it here would move every delta by up to half a tenth of a mm.
-        "floor": float(floor.median()) if torch.is_tensor(floor) else float(floor),
-        "float_cm": round(float((lowest - floor).median()) * 100.0, 4),
+        "floor": _median(floor) if torch.is_tensor(floor) else float(floor),
+        "float_cm": round(_median(lowest - floor) * 100.0, 4),
     }
 
 
@@ -195,7 +208,7 @@ def body_tilt(joints):
     axis = axis / axis.norm(dim=-1, keepdim=True).clamp_min(1e-8)
     tilt = torch.acos(axis[..., 1].clamp(-1.0, 1.0)).reshape(-1).float() * (180.0 / torch.pi)
     return {
-        "median_deg": round(float(tilt.median()), 4),
+        "median_deg": round(_median(tilt), 4),
         "p95_deg": round(float(torch.quantile(tilt, 0.95)), 4),
     }
 

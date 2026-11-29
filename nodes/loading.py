@@ -2,6 +2,8 @@
 
 import os
 
+from comfy_api.latest import io
+
 from ..flowhmr_core import paths as core_paths, vram
 from ..flowhmr_core.motion_pipeline import load_model
 from ..flowhmr_core.smpl import load_body
@@ -11,28 +13,33 @@ CATEGORY = "YSC/FlowHMR/Loaders"
 PRECISIONS = ("float32", "bfloat16")
 BODY_VARIANTS = ("auto", "neutral", "male", "female")
 
+MODEL = io.Custom("FLOWHMR_MODEL")
+BODY = io.Custom("FLOWHMR_BODY")
 
-class FlowHMRModelLoader:
+
+class FlowHMRModelLoader(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "checkpoint": (_support.model_choices(core_paths.FOLDER_FLOWHMR, core_paths.FLOWHMR_CKPT),),
-                "precision": (list(PRECISIONS), {"default": "bfloat16"}),
-                "device": (list(_support.DEVICES), {"default": "auto"}),
-            },
-            "optional": {
-                "use_sibling_config": ("BOOLEAN", {"default": True,
-                                                   "tooltip": "Read config.yml next to the checkpoint when present."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRModelLoader",
+            display_name="FlowHMR Model Loader",
+            category=CATEGORY,
+            inputs=[
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(core_paths.FOLDER_FLOWHMR, core_paths.FLOWHMR_CKPT)),
+                io.Combo.Input("precision", options=list(PRECISIONS), default="bfloat16"),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
+                io.Boolean.Input("use_sibling_config", default=True, optional=True,
+                                 tooltip="Read config.yml next to the checkpoint when present."),
+            ],
+            outputs=[
+                MODEL.Output("model"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MODEL", "STRING")
-    RETURN_NAMES = ("model", "report")
-    FUNCTION = "load"
-    CATEGORY = CATEGORY
-
-    def load(self, checkpoint, precision, device, use_sibling_config=True):
+    @classmethod
+    def execute(cls, checkpoint, precision, device, use_sibling_config=True) -> io.NodeOutput:
         path = _support.resolve_model_file(core_paths.FOLDER_FLOWHMR, checkpoint, core_paths.FLOWHMR_CKPT)
         path = _support.require(path, f"FlowHMR checkpoint not found under models/{core_paths.FOLDER_FLOWHMR}")
         dtype = _support.torch_dtype(precision)
@@ -45,32 +52,35 @@ class FlowHMRModelLoader:
         key = ("flowhmr", os.path.abspath(path), precision, str(target))
         cached = _cache.get(key)
         if cached is not None:
-            return cached, _report(cached)
+            return io.NodeOutput(cached, _report(cached))
         _admit(path, precision, target)
         model = load_model(path, config_path=config_path, device=target, dtype=dtype)
         _cache.put(key, model)
-        return model, _report(model)
+        return io.NodeOutput(model, _report(model))
 
 
-class FlowHMRBaseModelLoader:
+class FlowHMRBaseModelLoader(io.ComfyNode):
     """The optional torso-optimization checkpoint (flowhmr_base)."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "checkpoint": (_support.model_choices(core_paths.FOLDER_FLOWHMR, core_paths.FLOWHMR_BASE_CKPT),),
-                "precision": (list(PRECISIONS), {"default": "bfloat16"}),
-                "device": (list(_support.DEVICES), {"default": "auto"}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRBaseModelLoader",
+            display_name="FlowHMR Base Model Loader (Torso)",
+            category=CATEGORY,
+            inputs=[
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(core_paths.FOLDER_FLOWHMR, core_paths.FLOWHMR_BASE_CKPT)),
+                io.Combo.Input("precision", options=list(PRECISIONS), default="bfloat16"),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
+            ],
+            outputs=[
+                MODEL.Output("base_model"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MODEL",)
-    RETURN_NAMES = ("base_model",)
-    FUNCTION = "load"
-    CATEGORY = CATEGORY
-
-    def load(self, checkpoint, precision, device):
+    @classmethod
+    def execute(cls, checkpoint, precision, device) -> io.NodeOutput:
         path = _support.resolve_model_file(core_paths.FOLDER_FLOWHMR, checkpoint, core_paths.FLOWHMR_BASE_CKPT)
         path = _support.require(path, f"flowhmr_base checkpoint not found under models/{core_paths.FOLDER_FLOWHMR}")
         dtype = _support.torch_dtype(precision)
@@ -78,81 +88,94 @@ class FlowHMRBaseModelLoader:
         key = ("flowhmr_base", os.path.abspath(path), precision, str(target))
         cached = _cache.get(key)
         if cached is not None:
-            return (cached,)
+            return io.NodeOutput(cached)
         sibling = os.path.join(os.path.dirname(path), core_paths.FLOWHMR_CONFIG)
         _admit(path, precision, target)
         model = load_model(path, config_path=sibling if os.path.isfile(sibling) else None,
                            device=target, dtype=dtype)
         _cache.put(key, model)
-        return (model,)
+        return io.NodeOutput(model)
 
 
-class SMPLHBodyLoader:
+class SMPLHBodyLoader(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "variant": (list(BODY_VARIANTS), {"default": "auto"}),
-                "device": (["auto", "cpu"], {"default": "auto"}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="SMPLHBodyLoader",
+            display_name="SMPL-H Body Loader",
+            category=CATEGORY,
+            inputs=[
+                io.Combo.Input("variant", options=list(BODY_VARIANTS), default="auto"),
+                io.Combo.Input("device", options=["auto", "cpu"], default="auto"),
+            ],
+            outputs=[
+                BODY.Output("body"),
+                io.String.Output("path"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_BODY", "STRING")
-    RETURN_NAMES = ("body", "path")
-    FUNCTION = "load"
-    CATEGORY = CATEGORY
-
-    def load(self, variant, device):
+    @classmethod
+    def execute(cls, variant, device) -> io.NodeOutput:
         path, resolved = core_paths.resolve_body_variant(variant)
         target = "cpu" if device == "cpu" else _support.torch_device("auto")
         key = ("body", str(path), str(target), resolved)
         cached = _cache.get(key)
         if cached is not None:
-            return cached, str(path)
+            return io.NodeOutput(cached, str(path))
         body = load_body(path, device=target, variant=resolved)
         _cache.put(key, body)
-        return body, str(path)
+        return io.NodeOutput(body, str(path))
 
 
-class FlowHMRModelReport:
+class FlowHMRModelReport(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"model": ("FLOWHMR_MODEL",)}}
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRModelReport",
+            display_name="FlowHMR Model Report",
+            category=CATEGORY,
+            inputs=[
+                MODEL.Input("model"),
+            ],
+            outputs=[
+                io.String.Output("report"),
+                io.Int.Output("latent_dim"),
+                io.Int.Output("max_frames"),
+                io.Int.Output("parameter_millions"),
+            ],
+        )
 
-    RETURN_TYPES = ("STRING", "INT", "INT", "INT")
-    RETURN_NAMES = ("report", "latent_dim", "max_frames", "parameter_millions")
-    FUNCTION = "report"
-    CATEGORY = CATEGORY
-
-    def report(self, model):
+    @classmethod
+    def execute(cls, model) -> io.NodeOutput:
         params = sum(p.numel() for p in model.network.parameters())
-        return (_report(model), model.latent_dim, model.max_frame, round(params / 1e6, 2))
+        return io.NodeOutput(_report(model), model.latent_dim, model.max_frame, round(params / 1e6, 2))
 
 
-class FlowHMRModelUnload:
+class FlowHMRModelUnload(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "scope": (["all", "flowhmr", "flowhmr_base", "body", "sam3d", "sam2", "vggt", "yolox", "hamer"],
-                          {"default": "all"}),
-            },
-            "optional": {
-                "trigger": ("*", {"tooltip": "Wire any upstream output here to ensure unload runs after it."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRModelUnload",
+            display_name="FlowHMR Unload Models",
+            category=CATEGORY,
+            inputs=[
+                io.Combo.Input("scope", options=["all", "flowhmr", "flowhmr_base", "body", "sam3d", "sam2",
+                                                 "vggt", "yolox", "hamer"], default="all"),
+                io.AnyType.Input("trigger", optional=True,
+                                 tooltip="Wire any upstream output here to ensure unload runs after it."),
+            ],
+            outputs=[
+                io.String.Output("released"),
+            ],
+            is_output_node=True,
+        )
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("released",)
-    FUNCTION = "unload"
-    CATEGORY = CATEGORY
-    OUTPUT_NODE = True
-
-    def unload(self, scope, trigger=None):
+    @classmethod
+    def execute(cls, scope, trigger=None) -> io.NodeOutput:
         removed = _cache.drop(None if scope == "all" else scope)
         _support.free_memory()
-        return (f"released {len(removed)} entries: " + ", ".join(
-            "|".join(str(part) for part in key) for key in removed),)
+        return io.NodeOutput(f"released {len(removed)} entries: " + ", ".join(
+            "|".join(str(part) for part in key) for key in removed))
 
 
 def _admit(path, precision, device):

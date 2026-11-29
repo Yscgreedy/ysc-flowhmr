@@ -2,6 +2,8 @@
 
 import torch
 
+from comfy_api.latest import io
+
 from ..flowhmr_core import motionops, paths as core_paths, sources, torso, vram
 from ..flowhmr_core.motion_pipeline import FPS_MODES, SOLVERS, frame_budget
 from ..flowhmr_core.hamer_adapter import load_hamer, merge_fingers, refine_hands
@@ -10,40 +12,50 @@ from . import _cache, _support
 
 CATEGORY = "YSC/FlowHMR/Motion"
 
+MODEL = io.Custom("FLOWHMR_MODEL")
+FEATURE = io.Custom("FLOWHMR_FEATURE")
+LATENT = io.Custom("FLOWHMR_LATENT")
+BODY = io.Custom("FLOWHMR_BODY")
+MOTION = io.Custom("FLOWHMR_MOTION")
+TENSOR = io.Custom("TENSOR")
 
-class FlowHMRMotionSampler:
+
+class FlowHMRMotionSampler(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "model": ("FLOWHMR_MODEL",),
-                "feature": ("FLOWHMR_FEATURE",),
-                "steps": ("INT", {"default": 20, "min": 1, "max": 100, "step": 1}),
-                "solver": (list(SOLVERS), {"default": "euler",
-                                           "tooltip": "euler is what the checkpoint was validated with. heun/midpoint cost two model calls per step, rk4 four; cut steps in half to keep the runtime."}),
-                "cfg_scale": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 5.0, "step": 0.05}),
-                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
-            },
-            "optional": {
-                "batch_seeds": ("STRING", {"default": "", "multiline": False,
-                                           "tooltip": "Comma separated seeds to sample together, e.g. 1,2,3. Overrides seed."}),
-                "device": (list(_support.DEVICES), {"default": "auto"}),
-                "offload_after": ("BOOLEAN", {"default": False,
-                                              "tooltip": "Send the weights back to system memory after sampling."}),
-                "source_fps": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 240.0, "step": 0.01,
-                                         "tooltip": "Frame rate the clip was shot at, wired from the video loader. Over 30 the frames are subsampled onto the trained grid; 24-30 they go in as shot and the result carries the real rate. 0 assumes 30 and the report says so."}),
-                "fps_mode": (list(FPS_MODES), {"default": "auto",
-                                               "tooltip": "auto subsamples above 30 and keeps everything below; off stamps the trained rate whatever the source was, which is what every graph did before this input existed; strict would also refit clips below 30, and that half is not implemented yet."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionSampler",
+            display_name="FlowHMR Motion Sampler",
+            category=CATEGORY,
+            inputs=[
+                MODEL.Input("model"),
+                FEATURE.Input("feature"),
+                io.Int.Input("steps", default=20, min=1, max=100, step=1),
+                io.Combo.Input("solver", options=list(SOLVERS), default="euler",
+                               tooltip="euler is what the checkpoint was validated with. heun/midpoint cost two model calls per step, rk4 four; cut steps in half to keep the runtime."),
+                io.Float.Input("cfg_scale", default=1.0, min=1.0, max=5.0, step=0.05),
+                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF),
+                io.String.Input("batch_seeds", default="", multiline=False, optional=True,
+                                tooltip="Comma separated seeds to sample together, e.g. 1,2,3. Overrides seed."),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto", optional=True),
+                io.Boolean.Input("offload_after", default=False, optional=True,
+                                 tooltip="Send the weights back to system memory after sampling."),
+                io.Float.Input("source_fps", default=0.0, min=0.0, max=240.0, step=0.01, optional=True,
+                               tooltip="Frame rate the clip was shot at, wired from the video loader. Over 30 the frames are subsampled onto the trained grid; 24-30 they go in as shot and the result carries the real rate. 0 assumes 30 and the report says so."),
+                io.Combo.Input("fps_mode", options=list(FPS_MODES), default="auto", optional=True,
+                               tooltip="auto subsamples above 30 and keeps everything below; off stamps the trained rate whatever the source was, which is what every graph did before this input existed; strict would also refit clips below 30, and that half is not implemented yet."),
+            ],
+            outputs=[
+                LATENT.Output("latent"),
+                io.Int.Output("frames"),
+                io.Float.Output("effective_fps"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_LATENT", "INT", "FLOAT", "STRING")
-    RETURN_NAMES = ("latent", "frames", "effective_fps", "report")
-    FUNCTION = "sample"
-    CATEGORY = CATEGORY
-
-    def sample(self, model, feature, steps, solver, cfg_scale, seed, batch_seeds="", device="auto",
-               offload_after=False, source_fps=0.0, fps_mode="auto"):
+    @classmethod
+    def execute(cls, model, feature, steps, solver, cfg_scale, seed, batch_seeds="", device="auto",
+                offload_after=False, source_fps=0.0, fps_mode="auto") -> io.NodeOutput:
         seeds = [int(part) for part in batch_seeds.replace(" ", "").split(",") if part] or None
         feature, info = model.timebase(feature, source_fps=source_fps, mode=fps_mode)
         frames = int(feature["feature"].shape[-2])
@@ -81,30 +93,31 @@ class FlowHMRMotionSampler:
         report = _timebase_report(info, budget)
         if notes:
             report += f"  |  seeds {latent.shape[0]} of {len(seeds)}: " + "; ".join(notes)
-        return (latent, latent.shape[1], info["effective_fps"], report)
+        return io.NodeOutput(latent, latent.shape[1], info["effective_fps"], report)
 
 
-class FlowHMRMotionDecode:
+class FlowHMRMotionDecode(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "model": ("FLOWHMR_MODEL",),
-                "latent": ("FLOWHMR_LATENT",),
-                "body": ("FLOWHMR_BODY",),
-            },
-            "optional": {
-                "fps": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 240.0, "step": 0.01,
-                                  "tooltip": "Effective frame rate, wired from Motion Sampler's effective_fps. 0 keeps the checkpoint rate. The root track is integrated at this rate, so a clip the sampler left at 24 fps has to be decoded at 24."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionDecode",
+            display_name="FlowHMR Decode Latent",
+            category=CATEGORY,
+            inputs=[
+                MODEL.Input("model"),
+                LATENT.Input("latent"),
+                BODY.Input("body"),
+                io.Float.Input("fps", default=0.0, min=0.0, max=240.0, step=0.01, optional=True,
+                               tooltip="Effective frame rate, wired from Motion Sampler's effective_fps. 0 keeps the checkpoint rate. The root track is integrated at this rate, so a clip the sampler left at 24 fps has to be decoded at 24."),
+            ],
+            outputs=[
+                MOTION.Output("motion"),
+                io.String.Output("summary"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION", "STRING")
-    RETURN_NAMES = ("motion", "summary")
-    FUNCTION = "decode"
-    CATEGORY = CATEGORY
-
-    def decode(self, model, latent, body, fps=0.0):
+    @classmethod
+    def execute(cls, model, latent, body, fps=0.0) -> io.NodeOutput:
         rate = float(fps)
         # The trained rate keeps the divide-by-fps path: a graph that declares 30
         # has to come out with the bits of the one that declares nothing.
@@ -112,149 +125,168 @@ class FlowHMRMotionDecode:
         motion = model.decode_latent(latent, step)
         motion = model.to_smplh(motion, body)
         motion["fps"] = model.fps if step is None else rate
-        return (motion, _summary(motion))
+        return io.NodeOutput(motion, _summary(motion))
 
 
-class FlowHMRLatentInfo:
+class FlowHMRLatentInfo(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"latent": ("FLOWHMR_LATENT",)}}
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRLatentInfo",
+            display_name="FlowHMR Latent Info",
+            category=CATEGORY,
+            inputs=[
+                LATENT.Input("latent"),
+            ],
+            outputs=[
+                io.Int.Output("batch"),
+                io.Int.Output("frames"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("INT", "INT", "STRING")
-    RETURN_NAMES = ("batch", "frames", "report")
-    FUNCTION = "info"
-    CATEGORY = CATEGORY
-
-    def info(self, latent):
+    @classmethod
+    def execute(cls, latent) -> io.NodeOutput:
         report = (f"latent {tuple(latent.shape)}  dim {latent.shape[-1]}  "
                   f"min {latent.min():.4f}  max {latent.max():.4f}  mean {latent.mean():.4f}")
-        return (latent.shape[0], latent.shape[1], report)
+        return io.NodeOutput(latent.shape[0], latent.shape[1], report)
 
 
-class FlowHMRLatentResample:
+class FlowHMRLatentResample(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "latent": ("FLOWHMR_LATENT",),
-                "frames": ("INT", {"default": 90, "min": 2, "max": 360, "step": 1}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRLatentResample",
+            display_name="FlowHMR Latent Resample",
+            category=CATEGORY,
+            inputs=[
+                LATENT.Input("latent"),
+                io.Int.Input("frames", default=90, min=2, max=360, step=1),
+            ],
+            outputs=[
+                LATENT.Output("latent"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_LATENT",)
-    RETURN_NAMES = ("latent",)
-    FUNCTION = "resample"
-    CATEGORY = CATEGORY
-
-    def resample(self, latent, frames):
+    @classmethod
+    def execute(cls, latent, frames) -> io.NodeOutput:
         source = latent.shape[1]
         index = torch.linspace(0, source - 1, frames, device=latent.device)
         low = index.floor().long().clamp(0, source - 1)
         high = index.ceil().long().clamp(0, source - 1)
         weight = (index - low.to(index.dtype))[None, :, None]
-        return (latent[:, low] * (1 - weight) + latent[:, high] * weight,)
+        return io.NodeOutput(latent[:, low] * (1 - weight) + latent[:, high] * weight)
 
 
-class FlowHMRLatentBlend:
+class FlowHMRLatentBlend(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "latent_a": ("FLOWHMR_LATENT",),
-                "latent_b": ("FLOWHMR_LATENT",),
-                "alpha": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRLatentBlend",
+            display_name="FlowHMR Latent Blend",
+            category=CATEGORY,
+            inputs=[
+                LATENT.Input("latent_a"),
+                LATENT.Input("latent_b"),
+                io.Float.Input("alpha", default=0.5, min=0.0, max=1.0, step=0.01),
+            ],
+            outputs=[
+                LATENT.Output("latent"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_LATENT",)
-    RETURN_NAMES = ("latent",)
-    FUNCTION = "blend"
-    CATEGORY = CATEGORY
-
-    def blend(self, latent_a, latent_b, alpha):
+    @classmethod
+    def execute(cls, latent_a, latent_b, alpha) -> io.NodeOutput:
         frames = min(latent_a.shape[1], latent_b.shape[1])
         a, b = latent_a[:, :frames], latent_b[:, :frames]
         if a.shape[0] != b.shape[0]:
             count = min(a.shape[0], b.shape[0])
             a, b = a[:count], b[:count]
-        return (a * (1 - alpha) + b * alpha,)
+        return io.NodeOutput(a * (1 - alpha) + b * alpha)
 
 
-class FlowHMRLatentPick:
+class FlowHMRLatentPick(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "latent": ("FLOWHMR_LATENT",),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRLatentPick",
+            display_name="FlowHMR Latent Pick",
+            category=CATEGORY,
+            inputs=[
+                LATENT.Input("latent"),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+            ],
+            outputs=[
+                LATENT.Output("latent"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_LATENT",)
-    RETURN_NAMES = ("latent",)
-    FUNCTION = "pick"
-    CATEGORY = CATEGORY
-
-    def pick(self, latent, index):
+    @classmethod
+    def execute(cls, latent, index) -> io.NodeOutput:
         if index >= latent.shape[0]:
             raise IndexError(f"latent batch is {latent.shape[0]}, cannot pick {index}")
-        return (latent[index:index + 1],)
+        return io.NodeOutput(latent[index:index + 1])
 
 
-class FlowHMRTorsoOptimize:
+class FlowHMRTorsoOptimize(io.ComfyNode):
     """Keep the base checkpoint torso, restore the standard feet with leg IK."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "base_motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRTorsoOptimize",
+            display_name="FlowHMR Torso Optimize",
+            category=CATEGORY,
+            inputs=[
+                MOTION.Input("motion"),
+                MOTION.Input("base_motion"),
+                BODY.Input("body"),
+            ],
+            outputs=[
+                MOTION.Output("motion"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION", "STRING")
-    RETURN_NAMES = ("motion", "report")
-    FUNCTION = "optimize"
-    CATEGORY = CATEGORY
-
-    def optimize(self, motion, base_motion, body):
+    @classmethod
+    def execute(cls, motion, base_motion, body) -> io.NodeOutput:
         body = body.to(torch.device("cpu"))
         composed, metrics = torso.compose_torso(base_motion, motion, body)
-        return (composed, torso.report(metrics))
+        return io.NodeOutput(composed, torso.report(metrics))
 
-class FlowHMRHandRefine:
+class FlowHMRHandRefine(io.ComfyNode):
     """Overlay HaMeR finger poses on a decoded motion."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "image": ("IMAGE",),
-                "hand_boxes": ("TENSOR",),
-                "hamer_source": ("STRING", {"default": "", "multiline": False,
-                                            "tooltip": "Directory containing the hamer package. Empty uses the bundled third_party/hamer_inference, then the old FlowHMR checkout."}),
-                "checkpoint": (_support.model_choices(core_paths.FOLDER_HAMER, core_paths.HAMER_CKPT),),
-                "stride": ([1, 2, 3, 4], {"default": 1,
-                                          "tooltip": "Run HaMeR every N frames and slerp the rest."}),
-                "batch_size": ("INT", {"default": 8, "min": 1, "max": 32, "step": 1}),
-                "device": (list(_support.DEVICES), {"default": "auto"}),
-            },
-            "optional": {
-                "offload_after": ("BOOLEAN", {"default": False,
-                                              "tooltip": "Move HaMeR weights back to CPU after refinement."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRHandRefine",
+            display_name="FlowHMR Hand Refine (HaMeR)",
+            category=CATEGORY,
+            inputs=[
+                MOTION.Input("motion"),
+                io.Image.Input("image"),
+                TENSOR.Input("hand_boxes"),
+                io.String.Input("hamer_source", default="", multiline=False,
+                                tooltip="Directory containing the hamer package. Empty uses the bundled third_party/hamer_inference, then the old FlowHMR checkout."),
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(core_paths.FOLDER_HAMER, core_paths.HAMER_CKPT)),
+                io.Combo.Input("stride", options=[1, 2, 3, 4], default=1,
+                               tooltip="Run HaMeR every N frames and slerp the rest."),
+                io.Int.Input("batch_size", default=8, min=1, max=32, step=1),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
+                io.Boolean.Input("offload_after", default=False, optional=True,
+                                 tooltip="Move HaMeR weights back to CPU after refinement."),
+            ],
+            outputs=[
+                MOTION.Output("motion"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION", "STRING")
-    RETURN_NAMES = ("motion", "report")
-    FUNCTION = "refine"
-    CATEGORY = CATEGORY
-
-    def refine(self, motion, image, hand_boxes, hamer_source, checkpoint, stride, batch_size, device,
-               offload_after=False):
+    @classmethod
+    def execute(cls, motion, image, hand_boxes, hamer_source, checkpoint, stride, batch_size, device,
+                offload_after=False) -> io.NodeOutput:
         source, _ = sources.require("hamer", hamer_source)
         target = _support.torch_device(device)
         layout = core_paths.resolve_hamer()
@@ -284,36 +316,50 @@ class FlowHMRHandRefine:
                   f"valid L {int(valid[:,0].sum())} R {int(valid[:,1].sum())} | joints written {written}")
         if notes:
             report += f" | hands batch {batch} of {requested}: " + "; ".join(notes)
-        return (refined, report)
+        return io.NodeOutput(refined, report)
 
 
-class FlowHMRMotionInfo:
+class FlowHMRMotionInfo(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"motion": ("FLOWHMR_MOTION",)}}
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionInfo",
+            display_name="FlowHMR Motion Info",
+            category=CATEGORY,
+            inputs=[
+                MOTION.Input("motion"),
+            ],
+            outputs=[
+                io.Int.Output("frames"),
+                io.Float.Output("seconds"),
+                io.String.Output("summary"),
+            ],
+        )
 
-    RETURN_TYPES = ("INT", "FLOAT", "STRING")
-    RETURN_NAMES = ("frames", "seconds", "summary")
-    FUNCTION = "info"
-    CATEGORY = CATEGORY
-
-    def info(self, motion):
+    @classmethod
+    def execute(cls, motion) -> io.NodeOutput:
         stats = motionops.summarize(motion, float(motion.get("fps", 30.0)))
-        return (stats["frames"], stats["seconds"], _summary(motion))
+        return io.NodeOutput(stats["frames"], stats["seconds"], _summary(motion))
 
 
-class FlowHMRJointNames:
+class FlowHMRJointNames(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"index": ("INT", {"default": 0, "min": 0, "max": 51, "step": 1})}}
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRJointNames",
+            display_name="FlowHMR Joint Name",
+            category=CATEGORY,
+            inputs=[
+                io.Int.Input("index", default=0, min=0, max=51, step=1),
+            ],
+            outputs=[
+                io.String.Output("name"),
+            ],
+        )
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("name",)
-    FUNCTION = "name"
-    CATEGORY = CATEGORY
-
-    def name(self, index):
-        return (JOINT_NAMES[index],)
+    @classmethod
+    def execute(cls, index) -> io.NodeOutput:
+        return io.NodeOutput(JOINT_NAMES[index])
 
 
 def _halving(level):

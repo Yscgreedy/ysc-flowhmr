@@ -144,14 +144,14 @@ class TrainedRateTest(unittest.TestCase):
             self.assertEqual(value.numpy().tobytes(), declared[key].numpy().tobytes(), key)
 
     def test_the_stamp_is_the_trained_rate_when_nothing_is_wired(self):
-        motion, summary = motion_node.FlowHMRMotionDecode().decode(_model(), _latent(), None)
+        motion, summary = motion_node.FlowHMRMotionDecode.execute(_model(), _latent(), None).args
         self.assertEqual(motion["fps"], 30.0)
         self.assertIn("fps 30.0", summary)
 
     def test_wiring_thirty_explicitly_matches_wiring_nothing(self):
-        node, model = motion_node.FlowHMRMotionDecode(), _model()
-        quiet, _ = node.decode(model, _latent(), None)
-        declared, _ = node.decode(model, _latent(), None, fps=30.0)
+        model = _model()
+        quiet, _ = motion_node.FlowHMRMotionDecode.execute(model, _latent(), None).args
+        declared, _ = motion_node.FlowHMRMotionDecode.execute(model, _latent(), None, fps=30.0).args
         self.assertEqual(quiet["fps"], declared["fps"])
         self.assertEqual(quiet["smooth_root_pos"].numpy().tobytes(),
                          declared["smooth_root_pos"].numpy().tobytes())
@@ -283,9 +283,8 @@ class FrameBudgetTest(unittest.TestCase):
 
 class SamplerNodeTest(unittest.TestCase):
     def test_the_report_carries_all_three_rate_fields(self):
-        sampler = motion_node.FlowHMRMotionSampler()
-        latent, frames, effective, report = sampler.sample(
-            _model(), _feature(178), 1, "euler", 1.0, 0, device="cpu", source_fps=60.0)
+        latent, frames, effective, report = motion_node.FlowHMRMotionSampler.execute(
+            _model(), _feature(178), 1, "euler", 1.0, 0, device="cpu", source_fps=60.0).args
         self.assertEqual((frames, effective), (89, 30.0))
         for field in ("source_fps 60", "effective_fps 30", "fps_basis subsampled"):
             self.assertIn(field, report)
@@ -293,25 +292,25 @@ class SamplerNodeTest(unittest.TestCase):
         self.assertIn("seconds 2.967 of 12", report)
 
     def test_twenty_four_fps_keeps_its_frame_count_and_says_domain_shift(self):
-        latent, frames, effective, report = motion_node.FlowHMRMotionSampler().sample(
-            _model(), _feature(71), 1, "euler", 1.0, 0, device="cpu", source_fps=24.0)
+        latent, frames, effective, report = motion_node.FlowHMRMotionSampler.execute(
+            _model(), _feature(71), 1, "euler", 1.0, 0, device="cpu", source_fps=24.0).args
         self.assertEqual((frames, effective), (71, 24.0))
         self.assertIn("fps_basis domain-shift", report)
 
     def test_an_undeclared_rate_still_runs_and_says_it_was_assumed(self):
-        latent, frames, effective, report = motion_node.FlowHMRMotionSampler().sample(
-            _model(), _feature(89), 1, "euler", 1.0, 0, device="cpu")
+        latent, frames, effective, report = motion_node.FlowHMRMotionSampler.execute(
+            _model(), _feature(89), 1, "euler", 1.0, 0, device="cpu").args
         self.assertEqual((frames, effective), (89, 30.0))
         self.assertIn("fps_basis assumed", report)
 
     def test_the_cap_error_says_whether_frames_or_seconds_broke_it(self):
-        sampler = motion_node.FlowHMRMotionSampler()
         with self.assertRaises(ValueError) as frames_error:
-            sampler.sample(_model(max_frame=64), _feature(100), 1, "euler", 1.0, 0, device="cpu")
+            motion_node.FlowHMRMotionSampler.execute(
+                _model(max_frame=64), _feature(100), 1, "euler", 1.0, 0, device="cpu")
         self.assertIn("frame count is over the cap", str(frames_error.exception))
         with self.assertRaises(ValueError) as seconds_error:
-            sampler.sample(_model(max_frame=64), _feature(60), 1, "euler", 1.0, 0,
-                           device="cpu", source_fps=24.0)
+            motion_node.FlowHMRMotionSampler.execute(
+                _model(max_frame=64), _feature(60), 1, "euler", 1.0, 0, device="cpu", source_fps=24.0)
         message = str(seconds_error.exception)
         self.assertIn("frame count fits", message)
         self.assertIn("2.500 s", message)
@@ -360,8 +359,8 @@ class ExportRateTest(unittest.TestCase):
 
     def test_the_export_report_names_the_rate_it_wrote(self):
         path = Path(self.folder.name) / "reported.npz"
-        written, report = exporting_node.FlowHMRExportNPZ().save(_motion(8, fps=24.0), BODY,
-                                                                str(path), 0)
+        written, report = exporting_node.FlowHMRExportNPZ.execute(_motion(8, fps=24.0), BODY,
+                                                                  str(path), 0).args
         self.assertEqual(written, str(path))
         self.assertIn("8 frames", report)
         self.assertIn("0.333 s", report)

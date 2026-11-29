@@ -5,44 +5,63 @@ import math
 import numpy as np
 import torch
 
+from comfy_api.latest import io
+
 from ..flowhmr_core import metrics, motionops, sam2_adapter
 from . import _support
 
 CATEGORY = "YSC/FlowHMR/Metrics"
 
+Motion = io.Custom("FLOWHMR_MOTION")
+Body = io.Custom("FLOWHMR_BODY")
+Camera = io.Custom("FLOWHMR_CAMERA")
+Intrinsics = io.Custom("FLOWHMR_INTRINSICS")
+Segments = io.Custom("FLOWHMR_SEGMENTS")
+Boxes = io.Custom("FLOWHMR_BOXES")
+Tensor = io.Custom("TENSOR")
 
-class FlowHMRMotionMetrics:
+
+class FlowHMRMotionMetrics(io.ComfyNode):
     """Report every metric without touching the motion that is measured."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION", {"tooltip": "Decoded motion to measure; floor_mode 'motion' also reads the ground track Motion Foot Contact IK writes."}),
-                "body": ("FLOWHMR_BODY", {"tooltip": "SMPL-H body the motion was decoded with: skinning, bone lengths and the reprojection all read it."}),
-            },
-            "optional": {
-                "reference": ("FLOWHMR_MOTION",),
-                "floor_mode": (["auto", "fixed", "motion"], {"default": "auto",
-                                                             "tooltip": "auto measures against the clip's own support plane, so an un-aligned clip does not read as underground; fixed uses floor; motion uses the per-frame ground track Foot Contact IK writes, which is the only plane that stays right when the ground moves."}),
-                "floor": ("FLOAT", {"default": 0.0, "min": -10.0, "max": 10.0, "step": 0.01,
-                                    "tooltip": "Ground height in metres, read only when floor_mode is fixed."}),
-                "camera": ("FLOWHMR_CAMERA", {"tooltip": "Camera the motion was conditioned on; its rotation is used for the reprojection."}),
-                "intrinsics": ("FLOWHMR_INTRINSICS", {"tooltip": "Pinhole K in pixels; without it the diagonal focal of the frame is assumed."}),
-                "segments": ("FLOWHMR_SEGMENTS", {"tooltip": "SAM 2.1 person masks; drives the reprojection IoU."}),
-                "person": ("INT", {"default": 0, "min": 0, "max": 5, "step": 1}),
-                "boxes": ("FLOWHMR_BOXES", {"tooltip": "Tracked person boxes, the fallback when there are no masks: overlap of the projected silhouette box instead of a mask IoU."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionMetrics",
+            display_name="FlowHMR Motion Metrics",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion", tooltip="Decoded motion to measure; floor_mode 'motion' also reads the ground track Motion Foot Contact IK writes."),
+                Body.Input("body", tooltip="SMPL-H body the motion was decoded with: skinning, bone lengths and the reprojection all read it."),
+                Motion.Input("reference", optional=True),
+                io.Combo.Input("floor_mode", options=["auto", "fixed", "motion"], default="auto", optional=True,
+                               tooltip="auto measures against the clip's own support plane, so an un-aligned clip does not read as underground; fixed uses floor; motion uses the per-frame ground track Foot Contact IK writes, which is the only plane that stays right when the ground moves."),
+                io.Float.Input("floor", default=0.0, min=-10.0, max=10.0, step=0.01, optional=True,
+                               tooltip="Ground height in metres, read only when floor_mode is fixed."),
+                Camera.Input("camera", optional=True,
+                             tooltip="Camera the motion was conditioned on; its rotation is used for the reprojection."),
+                Intrinsics.Input("intrinsics", optional=True,
+                                 tooltip="Pinhole K in pixels; without it the diagonal focal of the frame is assumed."),
+                Segments.Input("segments", optional=True,
+                               tooltip="SAM 2.1 person masks; drives the reprojection IoU."),
+                io.Int.Input("person", default=0, min=0, max=5, step=1, optional=True),
+                Boxes.Input("boxes", optional=True,
+                            tooltip="Tracked person boxes, the fallback when there are no masks: overlap of the projected silhouette box instead of a mask IoU."),
+            ],
+            outputs=[
+                io.String.Output("report"),
+                io.Float.Output("slip_p95_cm"),
+                io.Float.Output("penetration_cm"),
+                io.Float.Output("jitter"),
+                io.Float.Output("body_tilt_deg"),
+                io.Float.Output("reprojection_iou"),
+                Tensor.Output("reprojection_series"),
+            ],
+        )
 
-    RETURN_TYPES = ("STRING", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "TENSOR")
-    RETURN_NAMES = ("report", "slip_p95_cm", "penetration_cm", "jitter", "body_tilt_deg",
-                    "reprojection_iou", "reprojection_series")
-    FUNCTION = "measure"
-    CATEGORY = CATEGORY
-
-    def measure(self, motion, body, reference=None, floor_mode="auto", floor=0.0,
-                camera=None, intrinsics=None, segments=None, person=0, boxes=None):
+    @classmethod
+    def execute(cls, motion, body, reference=None, floor_mode="auto", floor=0.0,
+                camera=None, intrinsics=None, segments=None, person=0, boxes=None) -> io.NodeOutput:
         motion = motionops.require_keys(
             motion, ("rot6d", "shapes"),
             hint="FlowHMR Decode Latent (or FlowHMR Load Motion NPZ) writes the motion this node measures")
@@ -76,10 +95,13 @@ class FlowHMRMotionMetrics:
         # far those rows have been checked.
         report += (f"\n  calibration: {values['calibration']['status']} "
                    f"(source: {values['calibration']['source']})")
-        return (report, values["slip_p95_cm"], values["penetration_max_cm"], values["jitter"],
-                values["body_tilt_median_deg"], float(iou), series)
+        return io.NodeOutput(report, values["slip_p95_cm"], values["penetration_max_cm"], values["jitter"],
+                             values["body_tilt_median_deg"], float(iou), series)
 
-class FlowHMRScaleToIoU:
+    # tests/test_metrics_analytic.py and tests/test_motion_contract.py still name the
+    # V1 entry point; it is this call under the schema's name.
+
+class FlowHMRScaleToIoU(io.ComfyNode):
     """Pick the body scale whose silhouette matches the person mask best.
 
     A single view cannot tell a small person close to the camera from a tall one
@@ -92,33 +114,36 @@ class FlowHMRScaleToIoU:
     """
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
-                "segments": ("FLOWHMR_SEGMENTS",),
-            },
-            "optional": {
-                "person": ("INT", {"default": 0, "min": 0, "max": 5, "step": 1}),
-                "camera": ("FLOWHMR_CAMERA",),
-                "intrinsics": ("FLOWHMR_INTRINSICS",),
-                "min_scale": ("FLOAT", {"default": 0.9, "min": 0.5, "max": 1.5, "step": 0.01}),
-                "max_scale": ("FLOAT", {"default": 1.1, "min": 0.5, "max": 1.5, "step": 0.01}),
-                "steps": ("INT", {"default": 7, "min": 3, "max": 21, "step": 2,
-                                  "tooltip": "Coarse grid over the range; the best cell is then bisected by refine."}),
-                "refine": ("INT", {"default": 4, "min": 0, "max": 10, "step": 1,
-                                   "tooltip": "Ternary search steps around the best coarse cell; 0 keeps the grid answer."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRScaleToIoU",
+            display_name="FlowHMR Scale To IoU",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                Body.Input("body"),
+                Segments.Input("segments"),
+                io.Int.Input("person", default=0, min=0, max=5, step=1, optional=True),
+                Camera.Input("camera", optional=True),
+                Intrinsics.Input("intrinsics", optional=True),
+                io.Float.Input("min_scale", default=0.9, min=0.5, max=1.5, step=0.01, optional=True),
+                io.Float.Input("max_scale", default=1.1, min=0.5, max=1.5, step=0.01, optional=True),
+                io.Int.Input("steps", default=7, min=3, max=21, step=2, optional=True,
+                             tooltip="Coarse grid over the range; the best cell is then bisected by refine."),
+                io.Int.Input("refine", default=4, min=0, max=10, step=1, optional=True,
+                             tooltip="Ternary search steps around the best coarse cell; 0 keeps the grid answer."),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+                io.Float.Output("scale"),
+                io.Float.Output("iou"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION", "FLOAT", "FLOAT", "STRING")
-    RETURN_NAMES = ("motion", "scale", "iou", "report")
-    FUNCTION = "fit"
-    CATEGORY = CATEGORY
-
-    def fit(self, motion, body, segments, person=0, camera=None, intrinsics=None,
-            min_scale=0.9, max_scale=1.1, steps=7, refine=4):
+    @classmethod
+    def execute(cls, motion, body, segments, person=0, camera=None, intrinsics=None,
+                min_scale=0.9, max_scale=1.1, steps=7, refine=4) -> io.NodeOutput:
         body = body.to(motion["rot6d"].device)
         index = int(person)
         frames = int(segments["frames"])
@@ -176,4 +201,4 @@ class FlowHMRScaleToIoU:
                   f"{frames} frames, {len(curve)} coarse + {int(refine)} refined probes")
         report += "\n  curve: " + "  ".join(f"{factor:.2f}:{value:.3f}" for factor, value in curve)
         report += "\n  ground kept: the floor does not move with the body, so Floor Align(series) is next."
-        return (scaled, round(float(best_scale), 4), round(float(best_iou), 4), report)
+        return io.NodeOutput(scaled, round(float(best_scale), 4), round(float(best_iou), 4), report)

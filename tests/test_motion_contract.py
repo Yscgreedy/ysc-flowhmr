@@ -112,14 +112,14 @@ class NodeContractTest(unittest.TestCase):
         motion = _motion()
         del motion["shapes"]
         with self.assertRaises(ValueError) as raised:
-            metrics_node.FlowHMRMotionMetrics().measure(motion, None)
+            metrics_node.FlowHMRMotionMetrics().execute(motion, None)
         message = str(raised.exception)
         self.assertIn("motion is missing shapes: ", message)
         self.assertIn("FlowHMR Decode Latent", message)
 
     def test_metrics_floor_mode_motion_asks_for_the_ik(self):
         with self.assertRaises(ValueError) as raised:
-            metrics_node.FlowHMRMotionMetrics().measure(_motion(), None, floor_mode="motion")
+            metrics_node.FlowHMRMotionMetrics().execute(_motion(), None, floor_mode="motion")
         message = str(raised.exception)
         self.assertIn("motion is missing ground: ", message)
         self.assertIn("Foot Contact IK", message)
@@ -212,7 +212,7 @@ EXPECTED_IO = {
             'report', 'slip_p95_cm', 'penetration_cm', 'jitter',
             'body_tilt_deg', 'reprojection_iou', 'reprojection_series',
         ),
-        "function": 'measure',
+        "function": 'execute',
         "category": 'YSC/FlowHMR/Metrics',
     },
     "FlowHMRFootContactIK": {

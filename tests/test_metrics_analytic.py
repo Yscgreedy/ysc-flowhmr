@@ -413,7 +413,7 @@ class Report(Case):
 
     def test_the_calibration_line_is_added_and_no_other_line_moves(self):
         clip = motion(9)
-        report = node_metrics.FlowHMRMotionMetrics().measure(clip, BODY)[0]
+        report = node_metrics.FlowHMRMotionMetrics().execute(clip, BODY).args[0]
         _, base = metrics.summarize(clip, BODY, 30.0)
         self.assertTrue(report.startswith(base), "the measured rows must be untouched")
         self.assertEqual(report[len(base):], "\n  calibration: analytic-only (source: docs/metrics.md)")

@@ -55,6 +55,12 @@ if not hasattr(_folder_paths, "get_folder_paths"):
     _folder_paths.get_folder_paths = lambda name: []
 if "ysc_flowhmr" not in sys.modules:
     _register("ysc_flowhmr", ROOT)
+if "ysc_flowhmr.nodes" not in sys.modules:
+    # nodes/__init__.py is the ComfyUI registration table and imports comfy_api,
+    # which is not installed outside a running ComfyUI; nodes/metrics.py itself only
+    # needs torch, numpy and its siblings.  Registering the package without running
+    # its __init__ keeps the report assertion running instead of skipped.
+    _register("ysc_flowhmr.nodes", ROOT / "nodes")
 
 metrics = importlib.import_module("ysc_flowhmr.flowhmr_core.metrics")
 smpl = importlib.import_module("ysc_flowhmr.flowhmr_core.smpl")
@@ -83,6 +89,7 @@ def _body_file():
 BODY_FILE = _body_file()
 BODY = None if BODY_FILE is None else smpl.load_body(BODY_FILE)
 NO_BODY = "neutral SMPL-H model not found: set FLOWHMR_MODELS_ROOT to the models folder"
+NO_NODE = "the node layer needs ComfyUI at import time: this is a core-only checkout"
 
 JOINTS = 52
 FRAMES = 31
@@ -399,7 +406,8 @@ class Summary(Case):
         self.assertEqual(again["calibration"]["status"], "analytic-only")
 
 
-@unittest.skipUnless(BODY is not None and node_metrics is not None, NO_BODY)
+@unittest.skipUnless(BODY is not None and node_metrics is not None,
+                     NO_BODY if node_metrics is not None else NO_NODE)
 class Report(Case):
     """The node's report is the metrics report plus one line, and nothing else."""
 

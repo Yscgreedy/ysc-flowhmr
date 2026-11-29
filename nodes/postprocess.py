@@ -6,6 +6,48 @@ from ..flowhmr_core import kinematics, metrics, motionops, seam
 
 CATEGORY = "YSC/FlowHMR/Postprocess"
 
+# Motion Concat's sockets: a take chain is motion_a..motion_h, and the `segments`
+# widget says how many of them one call joins.
+TAKE_INPUTS = ("motion_a", "motion_b", "motion_c", "motion_d", "motion_e", "motion_f",
+               "motion_g", "motion_h")
+
+# What a cut clip carries about its own cuts.  A pass that keeps the frame axis
+# (filter, floor align, transform, blend) lets them ride along; the ones that
+# rewrite it - Resample and Trim - drop them, because a span map of the old axis
+# describes frames that no longer exist.
+SEGMENT_KEYS = ("take_id", "segment_index", "segment_bounds")
+
+
+def _segment_bounds(motion):
+    """The [start, stop) spans of a motion's segments, in its own frame axis.
+
+    A motion nobody has cut is one segment.  A motion that came out of Motion
+    Concat carries the spans it recorded, and those are the same (start, stop)
+    integers flowhmr_core/segment.py plans slices with: plan hands out
+    (0, 240), (228, 468), ... and, once the shared frames are counted once, they
+    are still those numbers in the joined clip.
+    """
+    frames = int(motion["rot6d"].shape[1])
+    recorded = motion.get("segment_bounds")
+    if not recorded:
+        return [[0, frames]]
+    spans = [[int(start), int(stop)] for start, stop in recorded]
+    for start, stop in spans:
+        if not 0 <= start < stop <= frames:
+            raise ValueError(f"segment_bounds {start}..{stop} does not fit {frames} frames: "
+                             "the clip was retimed or trimmed after it was cut")
+    return spans
+
+
+def _slice(motion, start, stop):
+    """One span of a motion, with every channel that runs on the frame axis sliced with it."""
+    frames = int(motion["rot6d"].shape[1])
+    out = dict(motion)
+    for key, value in motion.items():
+        if torch.is_tensor(value) and value.dim() >= 2 and value.shape[1] == frames:
+            out[key] = value[:, start:stop]
+    return out
+
 
 def _contact_keep(motion, body, protect_contact, threshold):
     """Per joint, per frame: 1 smooths normally, 0 holds the pose exactly.
@@ -237,6 +279,10 @@ class FlowHMRMotionResample:
                 "motion": ("FLOWHMR_MOTION",),
                 "frames": ("INT", {"default": 90, "min": 2, "max": 720, "step": 1}),
             },
+            "optional": {
+                "fps": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 240.0, "step": 0.01,
+                                  "tooltip": "Rate the new frames sit at. 0 keeps the clip's duration: 90 frames at 30 fps resampled to 180 comes out at 60 fps and still lasts 3 s. Above 0 retimes it instead, which is what a deliberately slow or fast take wants."}),
+            },
         }
 
     RETURN_TYPES = ("FLOWHMR_MOTION",)
@@ -244,8 +290,20 @@ class FlowHMRMotionResample:
     FUNCTION = "resample"
     CATEGORY = CATEGORY
 
-    def resample(self, motion, frames):
-        return (motionops.resample_motion(motion, frames),)
+    def resample(self, motion, frames, fps=0.0):
+        source = int(motion["rot6d"].shape[1])
+        target = max(int(frames), 1)
+        rate = float(fps)
+        if rate <= 0.0:
+            # The count moved, so the rate that keeps the duration has to move
+            # with it; keeping the old rate on a longer clip silently stretches
+            # it, which is the one thing a resample must not do quietly.
+            rate = float(motion.get("fps", 30.0)) * target / source
+        result = motionops.resample_motion(motion, target, rate)
+        if target != source:
+            for key in SEGMENT_KEYS:
+                result.pop(key, None)
+        return (result,)
 
 
 class FlowHMRMotionBlend:
@@ -298,35 +356,53 @@ class FlowHMRMotionTrim:
         for key, value in motion.items():
             if torch.is_tensor(value) and value.dim() >= 2 and value.shape[1] == total:
                 result[key] = value[:, start:end]
+        if start or end != total:
+            # A window that cuts the clip moves every span of it; the map is of
+            # the old axis, so saying nothing is the only honest answer left.
+            for key in SEGMENT_KEYS:
+                result.pop(key, None)
         return (result,)
 
 
 class FlowHMRMotionConcat:
-    """Join two decoded segments where they share frames.
+    """Join two or more takes where they share frames.
 
     off is the straight join: blend_frames of crossfade, or nothing at all.
-    auto reads the two inputs as adjacent segments of one shot - what
+    auto reads the inputs as adjacent segments of one shot - what
     flowhmr_core/segment.py plans - and hands the frames they share to
     flowhmr_core/seam.py, which pins the root paths onto each other and keeps
     the rotations on the shortest arc instead of butting the two together.
+
+    A take chain is one dimension here, not a two-at-a-time special case:
+    `segments` joins motion_a..motion_h in one call, and the result records the
+    span of every take it joined in segment_bounds.  An input that already
+    carries spans - the output of an earlier Concat - is appended after them, so
+    two chained calls and one three input call land on the same timeline.
     """
 
     @classmethod
     def INPUT_TYPES(cls):
+        optional = {
+            "blend_frames": ("INT", {"default": 0, "min": 0, "max": 60, "step": 1}),
+            "align_root": ("BOOLEAN", {"default": False,
+                                       "tooltip": "Align motion_b starting XZ translation to motion_a end so segments do not jump back to the origin."}),
+            "segment_policy": (list(seam.POLICIES), {"default": "off",
+                                                     "tooltip": "auto: the two inputs are adjacent segments of one shot and their last/first seam_blend frames are the same moment, so the seam pass crossfades them and pins the two root paths together. off: blend_frames of crossfade, or a straight join."}),
+            "seam_blend": ("INT", {"default": 12, "min": 0, "max": 60, "step": 1,
+                                   "tooltip": "Frames the two segments share, read only by segment_policy auto. 12 is the overlap Long Shot Segment plans; below 8 the velocity correction has little room to work."}),
+            "segments": ("INT", {"default": 2, "min": 2, "max": len(TAKE_INPUTS), "step": 1,
+                                 "tooltip": "How many takes this call joins: motion_c..motion_h are read only up to this count. Three takes in one call and two chained calls record the same spans."}),
+            "take_id": ("INT", {"default": -1, "min": -1, "max": 63, "step": 1,
+                                "tooltip": "Take number stamped on the result, the N of an export named __takeN__. -1 keeps the number the first input carries, which is 0 for a freshly decoded take."}),
+        }
+        for index, name in enumerate(TAKE_INPUTS[2:], start=3):
+            optional[name] = ("FLOWHMR_MOTION", {"tooltip": f"Take {index}, joined only when segments reaches it."})
         return {
             "required": {
                 "motion_a": ("FLOWHMR_MOTION",),
                 "motion_b": ("FLOWHMR_MOTION",),
             },
-            "optional": {
-                "blend_frames": ("INT", {"default": 0, "min": 0, "max": 60, "step": 1}),
-                "align_root": ("BOOLEAN", {"default": False,
-                                           "tooltip": "Align motion_b starting XZ translation to motion_a end so segments do not jump back to the origin."}),
-                "segment_policy": (list(seam.POLICIES), {"default": "off",
-                                                         "tooltip": "auto: the two inputs are adjacent segments of one shot and their last/first seam_blend frames are the same moment, so the seam pass crossfades them and pins the two root paths together. off: blend_frames of crossfade, or a straight join."}),
-                "seam_blend": ("INT", {"default": 12, "min": 0, "max": 60, "step": 1,
-                                       "tooltip": "Frames the two segments share, read only by segment_policy auto. 12 is the overlap Long Shot Segment plans; below 8 the velocity correction has little room to work."}),
-            },
+            "optional": optional,
         }
 
     RETURN_TYPES = ("FLOWHMR_MOTION",)
@@ -335,74 +411,173 @@ class FlowHMRMotionConcat:
     CATEGORY = CATEGORY
 
     def concat(self, motion_a, motion_b, blend_frames=0, align_root=False,
-               segment_policy="off", seam_blend=12):
-        if motion_a["rot6d"].shape[0] != motion_b["rot6d"].shape[0]:
-            raise ValueError("Both motions must have the same batch size")
-        frames_a = motion_a["rot6d"].shape[1]
-        frames_b = motion_b["rot6d"].shape[1]
-        mode = "smooth" if segment_policy == "auto" else "crossfade"
-        overlap = int(seam_blend) if mode == "smooth" else int(blend_frames)
-        do_blend = overlap > 0 and frames_a > overlap and frames_b > overlap
-        if mode == "smooth" and overlap > 0 and not do_blend:
-            print(f"Motion Concat: a {overlap} frame seam needs both segments longer than it, "
-                  f"got {frames_a} and {frames_b}: joined end to end")
-
-        if align_root and "trans" in motion_a and "trans" in motion_b:
-            motion_b = dict(motion_b)
-            trans_a = motion_a["trans"]
-            trans_b = motion_b["trans"].clone()
-            ref_idx = frames_a - overlap if do_blend else frames_a - 1
-            offset_xz = trans_a[:, ref_idx:ref_idx + 1, [0, 2]] - trans_b[:, 0:1, [0, 2]]
-            trans_b[..., [0, 2]] = trans_b[..., [0, 2]] + offset_xz.to(trans_b.dtype)
-            motion_b["trans"] = trans_b
-
-        result = {}
-        for key, value in motion_a.items():
-            other = motion_b.get(key)
-            if not torch.is_tensor(value) or other is None or value.dim() < 2:
-                result[key] = value
-                continue
-            if value.shape[1] == 1:
-                result[key] = value
-                continue
-            if key in ("rot6d", "root_rot6d", "body_rot6d"):
-                continue
-            result[key] = _join(value, other, overlap if do_blend else 0, mode,
-                                "root" if key == "trans" else "value")
-
-        rot_a, rot_b = motion_a["rot6d"], motion_b["rot6d"]
-        if do_blend and mode == "smooth":
-            rot6d = seam.blend_channel(rot_a, rot_b, overlap, "rotation")
-        elif do_blend:
-            weight = torch.linspace(0, 1, overlap + 2, device=rot_a.device, dtype=torch.float32)[1:-1]
-            weight = weight.view(1, overlap, 1, 1)
-            ramp = motionops.blend_rot6d(rot_a[:, -overlap:], rot_b[:, :overlap], weight)
-            rot6d = torch.cat([rot_a[:, :-overlap], ramp, rot_b[:, overlap:]], dim=1)
-        else:
-            rot6d = torch.cat([rot_a, rot_b], dim=1)
-        result["rot6d"] = rot6d
-        result["root_rot6d"] = rot6d[:, :, 0]
-        result["body_rot6d"] = rot6d[:, :, 1:]
-        for key in motionops.DERIVED_KEYS:
-            result.pop(key, None)
-        result["fps"] = motion_a.get("fps", 30.0)
-        # The (B, T) ground track is walked only through motion_a's keys, so it
-        # arrives at motion_a's length or not at all.  The dict looks the same
-        # either way, and a later floor_mode 'motion' reads it, so say it out loud.
-        track = result.get(motionops.GROUND_KEY)
-        lost = None
-        if track is None and motionops.GROUND_KEY in motion_b:
-            lost = "motion_b's ground track was dropped"
-        elif track is not None and track.shape[1] != rot6d.shape[1]:
-            lost = "motion_a's ground track kept its own frame count"
-        if lost:
-            print(f"Motion Concat: {lost}: a later floor_mode 'motion' needs Motion Foot Contact IK "
-                  "on the concatenated clip")
-        if do_blend and mode == "smooth" and "trans" in motion_a and "trans" in motion_b:
-            apart = (motion_a["trans"][:, -overlap:] - motion_b["trans"][:, :overlap]).norm(dim=-1)
-            print(f"Motion Concat: seamed {overlap} frames, {frames_a} + {frames_b} -> {rot6d.shape[1]}, "
-                  f"root paths {float(apart.max()) * 100.0:.1f} cm apart before the correction")
+               segment_policy="off", seam_blend=12, segments=2, take_id=-1,
+               motion_c=None, motion_d=None, motion_e=None, motion_f=None,
+               motion_g=None, motion_h=None):
+        chain = [motion_a, motion_b, motion_c, motion_d, motion_e, motion_f, motion_g, motion_h]
+        count = min(max(int(segments), 2), len(TAKE_INPUTS))
+        missing = [name for name, motion in zip(TAKE_INPUTS[:count], chain) if motion is None]
+        if missing:
+            raise ValueError(f"segments={count} joins {', '.join(TAKE_INPUTS[:count])}, "
+                             f"but {', '.join(missing)} is not wired")
+        # The first take is the timeline everything else is placed against, so
+        # its own spans are already absolute.
+        result = chain[0]
+        spans = _segment_bounds(result)
+        for index in range(1, count):
+            following = chain[index]
+            before = int(result["rot6d"].shape[1])
+            result, shared = _join_pair(result, following, blend_frames, align_root,
+                                        segment_policy, seam_blend, TAKE_INPUTS[index])
+            # The seam holds the frames both takes already share, so the next
+            # take starts that many frames before the one it follows ended.  A
+            # span map built this way is segment.plan's own intervals.
+            shift = before - shared
+            spans += [[shift + start, shift + stop] for start, stop in _segment_bounds(following)]
+        result["segment_bounds"] = spans
+        result["segment_index"] = len(spans) - 1
+        result["take_id"] = int(take_id) if int(take_id) >= 0 else int(motion_a.get("take_id", 0))
         return (result,)
+
+
+class FlowHMRMotionSegments:
+    """One metrics row per segment, and one for the clip they came from.
+
+    Motion Concat records where each take sits in the joined timeline; this node
+    measures every span, then the whole clip, through
+    flowhmr_core.metrics.summarize - the same numbers Motion Metrics prints, so
+    "the seam costs 40% more slip than the segments around it" stops being an
+    impression.  Report only: it adds no field to the motion and moves no number
+    in it.
+
+    slip and jitter read the same on every row because neither depends on where
+    the ground is.  penetration does: summarize derives a row's plane from that
+    row's own frames, so the all row sits on the clip's plane and a segment row
+    on the segment's.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "motion": ("FLOWHMR_MOTION",),
+                "body": ("FLOWHMR_BODY", {"tooltip": "Body model the rows are measured with: summarize skins every frame of every row."}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("report",)
+    FUNCTION = "table"
+    CATEGORY = CATEGORY
+
+    def table(self, motion, body):
+        fps = float(motion.get("fps", 30.0))
+        frames = int(motion["rot6d"].shape[1])
+        recorded = motion.get("segment_bounds")
+        spans = _segment_bounds(motion)
+        lines = [
+            f"seam table | take {int(motion.get('take_id', 0))} | {len(spans)} segment(s), "
+            f"{frames} frames, {frames / fps:.3f} s @ {fps:g} fps | spans "
+            + " ".join(f"[{start},{stop})" for start, stop in spans),
+            "  segment   frames   slip p95      jitter   span",
+        ]
+        marker = "in-segment" if recorded else "whole clip, nothing recorded"
+        for index, (start, stop) in enumerate(spans):
+            values, _ = metrics.summarize(_slice(motion, start, stop), body, fps)
+            lines.append(_segment_row(str(index), values, marker))
+        if recorded:
+            values, _ = metrics.summarize(motion, body, fps)
+            across = "whole clip" if len(spans) < 2 else f"across {len(spans) - 1} seam(s)"
+            lines.append(_segment_row("all", values, across))
+        else:
+            lines.append("  no segment_bounds on this motion: Motion Concat records them, "
+                         "nothing has been cut up yet")
+        return ("\n".join(lines),)
+
+
+def _segment_row(label, values, span):
+    return (f"  {label:<9} {values['frames']:>6}   {values['slip_p95_cm']:>8.3f} cm "
+            f"{values['jitter']:>10.5f}   {span}")
+
+
+def _join_pair(motion_a, motion_b, blend_frames, align_root, segment_policy, seam_blend, second_name):
+    """One seam of Motion Concat: the W0 statements, plus how many frames it shared.
+
+    Split out of concat() so a three take chain runs the same join twice instead
+    of a second, parallel implementation; `second_name` only labels the console
+    lines, which still say motion_b when motion_b is what was joined.
+    """
+    if motion_a["rot6d"].shape[0] != motion_b["rot6d"].shape[0]:
+        raise ValueError("Both motions must have the same batch size")
+    frames_a = motion_a["rot6d"].shape[1]
+    frames_b = motion_b["rot6d"].shape[1]
+    mode = "smooth" if segment_policy == "auto" else "crossfade"
+    overlap = int(seam_blend) if mode == "smooth" else int(blend_frames)
+    do_blend = overlap > 0 and frames_a > overlap and frames_b > overlap
+    if mode == "smooth" and overlap > 0 and not do_blend:
+        print(f"Motion Concat: a {overlap} frame seam needs both segments longer than it, "
+              f"got {frames_a} and {frames_b}: joined end to end")
+
+    if align_root and "trans" in motion_a and "trans" in motion_b:
+        motion_b = dict(motion_b)
+        trans_a = motion_a["trans"]
+        trans_b = motion_b["trans"].clone()
+        ref_idx = frames_a - overlap if do_blend else frames_a - 1
+        offset_xz = trans_a[:, ref_idx:ref_idx + 1, [0, 2]] - trans_b[:, 0:1, [0, 2]]
+        trans_b[..., [0, 2]] = trans_b[..., [0, 2]] + offset_xz.to(trans_b.dtype)
+        motion_b["trans"] = trans_b
+
+    result = {}
+    for key, value in motion_a.items():
+        other = motion_b.get(key)
+        if not torch.is_tensor(value) or other is None or value.dim() < 2:
+            result[key] = value
+            continue
+        if value.shape[1] == 1:
+            result[key] = value
+            continue
+        if key in ("rot6d", "root_rot6d", "body_rot6d"):
+            continue
+        result[key] = _join(value, other, overlap if do_blend else 0, mode,
+                            "root" if key == "trans" else "value")
+
+    rot_a, rot_b = motion_a["rot6d"], motion_b["rot6d"]
+    if do_blend and mode == "smooth":
+        rot6d = seam.blend_channel(rot_a, rot_b, overlap, "rotation")
+    elif do_blend:
+        weight = torch.linspace(0, 1, overlap + 2, device=rot_a.device, dtype=torch.float32)[1:-1]
+        weight = weight.view(1, overlap, 1, 1)
+        ramp = motionops.blend_rot6d(rot_a[:, -overlap:], rot_b[:, :overlap], weight)
+        rot6d = torch.cat([rot_a[:, :-overlap], ramp, rot_b[:, overlap:]], dim=1)
+    else:
+        rot6d = torch.cat([rot_a, rot_b], dim=1)
+    result["rot6d"] = rot6d
+    result["root_rot6d"] = rot6d[:, :, 0]
+    result["body_rot6d"] = rot6d[:, :, 1:]
+    for key in motionops.DERIVED_KEYS:
+        result.pop(key, None)
+    # The spans were written by whichever Concat ran last; concat() stamps the
+    # ones that describe this join, so a stale copy must not survive the fold.
+    for key in SEGMENT_KEYS:
+        result.pop(key, None)
+    result["fps"] = motion_a.get("fps", 30.0)
+    # The (B, T) ground track is walked only through motion_a's keys, so it
+    # arrives at motion_a's length or not at all.  The dict looks the same
+    # either way, and a later floor_mode 'motion' reads it, so say it out loud.
+    track = result.get(motionops.GROUND_KEY)
+    lost = None
+    if track is None and motionops.GROUND_KEY in motion_b:
+        lost = f"{second_name}'s ground track was dropped"
+    elif track is not None and track.shape[1] != rot6d.shape[1]:
+        lost = "motion_a's ground track kept its own frame count"
+    if lost:
+        print(f"Motion Concat: {lost}: a later floor_mode 'motion' needs Motion Foot Contact IK "
+              "on the concatenated clip")
+    if do_blend and mode == "smooth" and "trans" in motion_a and "trans" in motion_b:
+        apart = (motion_a["trans"][:, -overlap:] - motion_b["trans"][:, :overlap]).norm(dim=-1)
+        print(f"Motion Concat: seamed {overlap} frames, {frames_a} + {frames_b} -> {rot6d.shape[1]}, "
+              f"root paths {float(apart.max()) * 100.0:.1f} cm apart before the correction")
+    return result, overlap if do_blend else 0
 
 
 def _join(first, second, blend_frames, mode="crossfade", kind="value"):

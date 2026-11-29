@@ -60,6 +60,7 @@ DISPLAY_NAMES = {
     "FlowHMRMotionBlend": "Motion Blend",
     "FlowHMRMotionTrim": "Motion Trim",
     "FlowHMRMotionConcat": "Motion Concat",
+    "FlowHMRMotionSegments": "Motion Segment Table",
     "FlowHMRExportNPZ": "Export SMPL-H NPZ",
     "FlowHMRExportTokens": "FlowHMR Export Tokens",
     "FlowHMRLoadTokens": "FlowHMR Load Tokens",

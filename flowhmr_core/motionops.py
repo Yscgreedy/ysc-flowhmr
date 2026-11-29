@@ -307,13 +307,23 @@ def transform_motion(motion, scale=1.0, yaw_degrees=0.0, offset=(0.0, 0.0, 0.0))
     return result
 
 
-def resample_motion(motion, frames):
-    """Linear resample of the latent timeline (rotation uses shortest-path slerp)."""
+def resample_motion(motion, frames, fps=None):
+    """Linear resample of the latent timeline (rotation uses shortest-path slerp).
+
+    fps is the rate the new frames sit at and is written into the result: the
+    frame count changed, so a clip that is retimed has to carry the rate those
+    frames were retimed to, or its duration moves with nothing recording it.
+    None keeps the rate the motion already carries, which is what every caller
+    that only changes the count has always got.
+    """
     rot6d = motion["rot6d"]
     source = rot6d.shape[1]
     frames = max(int(frames), 1)
     if frames == source:
-        return dict(motion)
+        result = dict(motion)
+        if fps is not None:
+            result["fps"] = float(fps)
+        return result
 
     index = torch.linspace(0, source - 1, frames, device=rot6d.device)
     low = index.floor().long().clamp(0, source - 1)
@@ -348,6 +358,8 @@ def resample_motion(motion, frames):
         while w.dim() < value.dim() - 1:
             w = w.unsqueeze(-1)
         result[key] = value[:, lo] * (1 - w) + value[:, hi] * w
+    if fps is not None:
+        result["fps"] = float(fps)
     return result
 
 

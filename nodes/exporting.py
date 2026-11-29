@@ -59,15 +59,20 @@ class FlowHMRExportNPZ:
             },
         }
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("path",)
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("path", "report")
     FUNCTION = "save"
     CATEGORY = CATEGORY
     OUTPUT_NODE = True
 
     def save(self, motion, body, filename, index):
         path = _target(filename, "flowhmr", ".npz")
-        return (export.save_npz(motion, body, path, float(motion.get("fps", 30.0)), index),)
+        fps = float(motion.get("fps", 30.0)) or 30.0
+        export.save_npz(motion, body, path, fps, index)
+        frames = int(motion["rot6d"].shape[1])
+        report = (f"{os.path.basename(path)} | {frames} frames, {frames / fps:.3f} s | "
+                  f"fps {fps:g} | mocap_framerate {fps:g} | the rate the decode settled on")
+        return (path, report)
 
 
 class FlowHMRExportTokens:

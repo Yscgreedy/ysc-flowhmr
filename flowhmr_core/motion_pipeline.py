@@ -17,6 +17,81 @@ from .config import LATENT_DIM, MOTION_COMPONENTS, NUM_JOINTS, load_config, vali
 # euler is upstream's configured default; the rest trade model calls for accuracy.
 SOLVERS = ("euler", "midpoint", "heun", "rk4")
 
+# Time base.  One latent step is 1/fps seconds of clip: fps comes from the
+# checkpoint, so a clip shot at another rate either walks onto that grid or goes
+# in as it is with its own rate stamped on the result.
+FPS_MODES = ("auto", "strict", "off")
+# 29.97 and 30.00 are the same clip; 2% is below the one frame a retime reads.
+FPS_TOLERANCE = 0.02
+
+
+def resolve_rate(explicit, model_fps):
+    """The rate the incoming frames really sit at, and where that number came from."""
+    rate = float(explicit)
+    if rate > 0.0:
+        return rate, "declared"
+    return float(model_fps), "assumed"
+
+
+def subsample_index(frames, ratio):
+    """The frames that land on a grid `ratio` times coarser than the clip's own.
+
+    An integer ratio (60, 120) is a plain stride, so the kept frames are exactly
+    the ones a camera running at the model rate would have taken.  Anything else
+    is the even spread FlowHMRLatentResample already uses.
+    """
+    stride = round(ratio)
+    if abs(ratio - stride) < 1e-6:
+        return torch.arange(0, int(frames), int(stride))
+    count = max(1, int(round(frames / ratio)))
+    return torch.linspace(0, frames - 1, count).round().long()
+
+
+def frames_normalize(frames, rate, model_fps, mode="auto"):
+    """Walk a clip shot at `rate` onto the model's time base.
+
+    Over the model rate the frames are subsampled, so the network sees the
+    sampling it was trained on.  Under it they go in untouched and the real rate
+    goes into the result: "auto" never invents the frames that are missing, and
+    "strict" only does the half of that job which drops frames today.
+
+    -> (index or None, effective_fps, fps_basis, note)
+    """
+    frames = int(frames)
+    model_fps = float(model_fps)
+    if mode not in FPS_MODES:
+        raise ValueError(f"Unknown fps_mode {mode!r}; expected one of {FPS_MODES}")
+    rate = float(rate) if float(rate) > 0.0 else model_fps
+    if mode == "off":
+        return None, model_fps, "off", "fps_mode=off: frames and time base left at the model rate"
+    if abs(rate - model_fps) <= FPS_TOLERANCE * model_fps:
+        return None, model_fps, "model", ""
+    if rate > model_fps:
+        index = subsample_index(frames, rate / model_fps)
+        if index.numel() >= frames:
+            return None, model_fps, "model", ""
+        return index, model_fps, "subsampled", (f"kept {int(index.numel())} of {frames} frames: "
+                                                f"{rate:g} fps put on the {model_fps:g} fps grid")
+    return None, rate, "domain-shift", (f"{rate:g} fps kept as shot: no frames are resynthesised "
+                                        f"to reach the trained {model_fps:g} fps")
+
+
+def frame_budget(frames, fps, max_frame, model_fps):
+    """The frame cap read as what it means: seconds of clip.
+
+    max_frame counts frames, but the number exists to bound a duration (360
+    frames at the trained 30 fps is 12 s).  A slower clip runs out of time while
+    still fitting the count, so the report has to say which one gave.
+    """
+    frames = int(frames)
+    fps = float(fps) if float(fps) > 0.0 else float(model_fps)
+    seconds = frames / fps
+    limit = float(max_frame) / float(model_fps)
+    return {"frames": frames, "max_frames": int(max_frame), "seconds": seconds,
+            "limit_seconds": limit, "over": seconds > limit,
+            "by_frames": frames > int(max_frame)}
+
+
 MEAN_STD_COMPONENTS = (
     ("smooth_root_vel", "smooth_root_vel", ()),
     ("smooth_root_pos", "smooth_root_pos", ()),
@@ -216,6 +291,35 @@ class FlowHMRModel:
 
         return x.detach()
 
+    # ---------------------------------------------------------------- time base
+
+    def timebase(self, feature, source_fps=0.0, mode="auto"):
+        """Put a feature sequence on the model's time base.
+
+        The conditioning carries one row per frame and nothing in the tensor says
+        what rate they were shot at, so the rate arrives beside it and the frames
+        that land on the trained grid are picked here.
+        """
+        frames = int(feature["feature"].shape[-2])
+        rate, declared = resolve_rate(source_fps, self.fps)
+        index, effective, basis, note = frames_normalize(frames, rate, self.fps, mode)
+        if declared == "assumed":
+            # Nothing said what rate these frames were shot at, so the trained one
+            # stands in for it and the report says the number was assumed.
+            basis = "assumed" if basis == "model" else basis
+            assume = (f"source_fps not wired: {self.fps:g} fps assumed, so a clip shot at another "
+                      f"rate is taken at this one")
+            note = "; ".join(part for part in (note, assume) if part)
+        if index is not None:
+            context = feature["feature"]
+            camera = feature["camera_R"]
+            feature = {**feature,
+                       "feature": context.index_select(context.dim() - 2, index.to(context.device)),
+                       "camera_R": camera.index_select(0, index.to(camera.device))}
+        return feature, {"source_fps": rate, "effective_fps": effective, "fps_basis": basis,
+                         "frames": frames, "kept": int(index.numel()) if index is not None else frames,
+                         "note": note}
+
     # ---------------------------------------------------------------- decoding
 
     def _denorm(self, key, value, slice_index=None):
@@ -224,8 +328,16 @@ class FlowHMRModel:
             mean, std = mean[..., slice_index], std[..., slice_index]
         return value * std + mean
 
-    def decode_latent(self, latent):
-        """491 dim latent (B,T,491) -> motion fields."""
+    def decode_latent(self, latent, step_seconds=None):
+        """491 dim latent (B,T,491) -> motion fields.
+
+        step_seconds is how much clip time one latent step spans; None is the
+        checkpoint's own rate.  A caller that passes that rate explicitly gets the
+        same bits as one that passes nothing, so a declared 30 fps clip and an
+        undeclared one stay interchangeable.
+        """
+        if step_seconds is not None and abs(1.0 / float(step_seconds) - self.fps) <= 1e-9 * self.fps:
+            step_seconds = None
         if latent.dim() == 2:
             latent = latent.unsqueeze(0)
         # The motion statistics live with the weights, so decoding follows them.
@@ -252,8 +364,7 @@ class FlowHMRModel:
 
         smooth_root_pos = torch.zeros(batch, frames, 3, device=latent.device, dtype=latent.dtype)
         if frames > 1:
-            smooth_root_pos[:, 1:, 0] = torch.cumsum(srv_xz[:, 1:, 0] / self.fps, dim=1)
-            smooth_root_pos[:, 1:, 2] = torch.cumsum(srv_xz[:, 1:, 1] / self.fps, dim=1)
+            _integrate_root(smooth_root_pos, srv_xz, self.fps, step_seconds)
         smooth_root_pos[..., 1] = srp_y.squeeze(-1)
 
         pelvis_world = ljp[:, :, 0, :].clone()
@@ -284,6 +395,22 @@ class FlowHMRModel:
         pelvis = motion["pelvis_world"]
         trans = pelvis - rest[:, 0:1, :].to(pelvis.device)
         return {**motion, "shapes": shapes, "trans": trans}
+
+
+def _integrate_root(positions, velocity, fps, step_seconds):
+    """x/z displacement: root velocity per frame times the clip time of one step.
+
+    The trained branch divides by fps, exactly as it always has, so a 30 fps clip
+    keeps the bits it had before the time base became a parameter.  A retimed clip
+    multiplies by its own step instead of being read at the checkpoint's rate.
+    """
+    if step_seconds is None:
+        positions[:, 1:, 0] = torch.cumsum(velocity[:, 1:, 0] / fps, dim=1)
+        positions[:, 1:, 2] = torch.cumsum(velocity[:, 1:, 1] / fps, dim=1)
+    else:
+        step = float(step_seconds)
+        positions[:, 1:, 0] = torch.cumsum(velocity[:, 1:, 0] * step, dim=1)
+        positions[:, 1:, 2] = torch.cumsum(velocity[:, 1:, 1] * step, dim=1)
 
 
 def _blend_shapes(shapes, shapedirs):

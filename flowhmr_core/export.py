@@ -94,7 +94,10 @@ def save_npz(motion, body, path, fps=30.0, index=0):
         "betas": params["betas"],
         "trans": params["trans"],
         "Rh": params["poses"][:, 0, :],
-        "mocap_framerate": np.int64(round(float(fps))),
+        # A float rate: 29.97 rounded to the int 30 is the one field a mocap
+        # importer reads for timing.  Readers of the older files still work, the
+        # field is only a label and nothing here parses it back.
+        "mocap_framerate": np.float64(float(fps)),
         "num_frames": np.int64(params["poses"].shape[0]),
         "gender": np.array(reference),
         "body_reference": np.array(reference),

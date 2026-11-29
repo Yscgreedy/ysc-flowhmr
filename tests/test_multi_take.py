@@ -100,12 +100,12 @@ NO_FIXTURE = f"no decoded npz fixture at {FIXTURE}"
 def _takes(motion, cuts, offsets=None):
     """The slices a plan names, each moved along X so a misplaced take is visible."""
     offsets = [0.5 * index for index in range(len(cuts))] if offsets is None else offsets
-    trim = postprocess.FlowHMRMotionTrim()
-    move = postprocess.FlowHMRMotionTransform()
+    trim = postprocess.FlowHMRMotionTrim
+    move = postprocess.FlowHMRMotionTransform
     takes = []
     for (start, stop), offset in zip(cuts, offsets):
-        piece, = trim.trim(motion, start, stop - start)
-        piece, _ = move.transform(piece, 1.0, 0.0, offset, 0.0, 0.0)
+        piece, = trim.execute(motion, start, stop - start).args
+        piece, _ = move.execute(piece, 1.0, 0.0, offset, 0.0, 0.0).args
         takes.append(piece)
     return takes
 
@@ -121,7 +121,7 @@ def _concat(*motions, **kwargs):
     kwargs.update(zip(names, motions[2:]))
     stream = io.StringIO()
     with contextlib.redirect_stdout(stream):
-        joined, = postprocess.FlowHMRMotionConcat().concat(motions[0], motions[1], **kwargs)
+        joined, = postprocess.FlowHMRMotionConcat.execute(motions[0], motions[1], **kwargs).args
     return joined, stream.getvalue()
 
 
@@ -245,7 +245,7 @@ class MultiTakeTest(unittest.TestCase):
     def test_a_motion_too_short_for_the_spans_it_records_is_refused(self):
         first, second = _takes(MOTION, [(0, 24), (24, 48)])
         joined, _ = _concat(first, second)
-        trimmed, = postprocess.FlowHMRMotionTrim().trim(joined, 0, 12)
+        trimmed, = postprocess.FlowHMRMotionTrim.execute(joined, 0, 12).args
         self.assertNotIn("segment_bounds", trimmed,
                          "a window that cuts the clip cannot keep a map of the old axis")
         with self.assertRaisesRegex(ValueError, "does not fit"):
@@ -280,18 +280,18 @@ class PlanSpanTest(unittest.TestCase):
 @unittest.skipIf(MOTION is None, NO_FIXTURE)
 class ResampleTimeBaseTest(unittest.TestCase):
     def test_doubling_the_frames_doubles_the_rate_and_keeps_the_duration(self):
-        out, = postprocess.FlowHMRMotionResample().resample(MOTION, 96)
+        out, = postprocess.FlowHMRMotionResample.execute(MOTION, 96).args
         self.assertEqual(out["rot6d"].shape[1], 96)
         self.assertEqual(out["fps"], 60.0, "the frames were retimed, the rate has to say so")
         self.assertAlmostEqual(48 / 30.0, 96 / out["fps"], places=12)
 
     def test_an_explicit_rate_retimes_instead(self):
-        out, = postprocess.FlowHMRMotionResample().resample(MOTION, 96, 24.0)
+        out, = postprocess.FlowHMRMotionResample.execute(MOTION, 96, 24.0).args
         self.assertEqual(out["fps"], 24.0)
         self.assertAlmostEqual(96 / 24.0, 4.0, places=9)
 
     def test_the_same_count_leaves_the_rate_alone(self):
-        out, = postprocess.FlowHMRMotionResample().resample(MOTION, 48)
+        out, = postprocess.FlowHMRMotionResample.execute(MOTION, 48).args
         self.assertEqual(out["fps"], 30.0)
 
 
@@ -310,7 +310,7 @@ class SegmentTableTest(unittest.TestCase):
 
     def test_one_row_per_segment_and_one_for_the_clip(self):
         joined, _ = self._joined()
-        report, = postprocess.FlowHMRMotionSegments().table(joined, BODY)
+        report, = postprocess.FlowHMRMotionSegments.execute(joined, BODY).args
         lines, rows = self._rows(report)
         self.assertIn("3 segment(s)", lines[0])
         self.assertEqual([row[0] for row in rows], ["0", "1", "2", "all"])
@@ -320,7 +320,7 @@ class SegmentTableTest(unittest.TestCase):
 
     def test_the_numbers_are_the_ones_summarize_prints(self):
         joined, _ = self._joined()
-        report, = postprocess.FlowHMRMotionSegments().table(joined, BODY)
+        report, = postprocess.FlowHMRMotionSegments.execute(joined, BODY).args
         _, rows = self._rows(report)
         values, _ = metrics.summarize(_cut(joined, 16, 32), BODY, 30.0)
         middle = rows[1]
@@ -328,8 +328,8 @@ class SegmentTableTest(unittest.TestCase):
         self.assertAlmostEqual(float(middle[4]), values["jitter"], places=4)
 
     def test_a_motion_nobody_cut_says_so_and_measures_the_whole_clip(self):
-        take, = postprocess.FlowHMRMotionTrim().trim(MOTION, 0, 16)
-        report, = postprocess.FlowHMRMotionSegments().table(take, BODY)
+        take, = postprocess.FlowHMRMotionTrim.execute(MOTION, 0, 16).args
+        report, = postprocess.FlowHMRMotionSegments.execute(take, BODY).args
         lines, rows = self._rows(report)
         self.assertEqual([row[0] for row in rows], ["0"])
         self.assertIn("no segment_bounds", lines[-1])
@@ -339,7 +339,7 @@ class SegmentTableTest(unittest.TestCase):
         self.assertEqual(len(joined["segment_bounds"]), 3)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "takes.npz"
-            written, report = exporting.FlowHMRExportNPZ().save(joined, BODY, str(path), 0)
+            written, report = exporting.FlowHMRExportNPZ.execute(joined, BODY, str(path), 0).args
             self.assertTrue(Path(written).is_file(), report)
             self.assertIn("48 frames", report)
             back, info = export.read_npz(path, 0, 0.0)

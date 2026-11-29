@@ -4,11 +4,17 @@ import os
 
 import folder_paths
 
+from comfy_api.latest import io
+
 from ..flowhmr_core import export
 from ..flowhmr_core import tokens as token_files
 from . import _support
 
 CATEGORY = "YSC/FlowHMR/Export"
+
+Motion = io.Custom("FLOWHMR_MOTION")
+Body = io.Custom("FLOWHMR_BODY")
+Tensor = io.Custom("TENSOR")
 
 
 def _source(path, primary):
@@ -47,25 +53,28 @@ def _target(path, prefix, extension):
     return base
 
 
-class FlowHMRExportNPZ:
+class FlowHMRExportNPZ(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
-                "filename": ("STRING", {"default": "motion"}),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRExportNPZ",
+            display_name="Export SMPL-H NPZ",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                Body.Input("body"),
+                io.String.Input("filename", default="motion"),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+            ],
+            outputs=[
+                io.String.Output("path"),
+                io.String.Output("report"),
+            ],
+            is_output_node=True,
+        )
 
-    RETURN_TYPES = ("STRING", "STRING")
-    RETURN_NAMES = ("path", "report")
-    FUNCTION = "save"
-    CATEGORY = CATEGORY
-    OUTPUT_NODE = True
-
-    def save(self, motion, body, filename, index):
+    @classmethod
+    def execute(cls, motion, body, filename, index) -> io.NodeOutput:
         path = _target(filename, "flowhmr", ".npz")
         fps = float(motion.get("fps", 30.0)) or 30.0
         export.save_npz(motion, body, path, fps, index)
@@ -78,10 +87,10 @@ class FlowHMRExportNPZ:
         spans = motion.get("segment_bounds")
         if spans:
             report += " | spans " + " ".join(f"[{int(start)},{int(stop)})" for start, stop in spans)
-        return (path, report)
+        return io.NodeOutput(path, report)
 
 
-class FlowHMRExportTokens:
+class FlowHMRExportTokens(io.ComfyNode):
     """Write the SAM 3D tokens so a later graph can skip the perception pass.
 
     The tokens are the whole of what the MMDiT conditions on: 3072 floats per
@@ -90,32 +99,32 @@ class FlowHMRExportTokens:
     """
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "tokens": ("TENSOR",),
-                "hand_boxes": ("TENSOR",),
-                "filename": ("STRING", {"default": "tokens"}),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-            },
-            "optional": {
-                "fps": ("FLOAT", {"default": 30.0, "min": 0.0, "max": 240.0, "step": 0.01,
-                                  "tooltip": "Only recorded in the file: the tokens do not depend on the frame rate."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRExportTokens",
+            display_name="FlowHMR Export Tokens",
+            category=CATEGORY,
+            inputs=[
+                Tensor.Input("tokens"),
+                Tensor.Input("hand_boxes"),
+                io.String.Input("filename", default="tokens"),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+                io.Float.Input("fps", default=30.0, min=0.0, max=240.0, step=0.01, optional=True,
+                               tooltip="Only recorded in the file: the tokens do not depend on the frame rate."),
+            ],
+            outputs=[
+                io.String.Output("path"),
+            ],
+            is_output_node=True,
+        )
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("path",)
-    FUNCTION = "save"
-    CATEGORY = CATEGORY
-    OUTPUT_NODE = True
-
-    def save(self, tokens, hand_boxes, filename, index, fps=30.0):
+    @classmethod
+    def execute(cls, tokens, hand_boxes, filename, index, fps=30.0) -> io.NodeOutput:
         path = _target(filename, token_files.CACHE_DIR, ".npz")
-        return (token_files.save(path, tokens, hand_boxes, fps=fps, index=int(index)),)
+        return io.NodeOutput(token_files.save(path, tokens, hand_boxes, fps=fps, index=int(index)))
 
 
-class FlowHMRLoadTokens:
+class FlowHMRLoadTokens(io.ComfyNode):
     """The other half: tokens off disk, straight into Assemble FlowHMR Feature.
 
     Both of SAM 3D Body Tokens' outputs come back, so the load node replaces
@@ -123,103 +132,113 @@ class FlowHMRLoadTokens:
     """
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "filename": ("STRING", {"default": "tokens.npz",
-                                        "tooltip": "Absolute path, or a name looked up under input/, output/, or their flowhmr_tokens/ folder."}),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRLoadTokens",
+            display_name="FlowHMR Load Tokens",
+            category=CATEGORY,
+            inputs=[
+                io.String.Input("filename", default="tokens.npz",
+                                tooltip="Absolute path, or a name looked up under input/, output/, or their flowhmr_tokens/ folder."),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+            ],
+            outputs=[
+                Tensor.Output("tokens"),
+                Tensor.Output("hand_boxes"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("TENSOR", "TENSOR", "STRING")
-    RETURN_NAMES = ("tokens", "hand_boxes", "report")
-    FUNCTION = "load"
-    CATEGORY = CATEGORY
-
-    def load(self, filename, index):
+    @classmethod
+    def execute(cls, filename, index) -> io.NodeOutput:
         payload, info = token_files.read(_source(filename, token_files.CACHE_DIR), int(index))
         report = (f"{info['file']} | {info['frames']} frames x {payload['tokens'].shape[-1]} | "
                   f"hand_boxes {tuple(payload['hand_boxes'].shape)} | {info['fps']:g} fps | "
                   f"source {info['source'] or 'unrecorded'} | created {info['created'] or 'unrecorded'} | "
                   f"{info['size_kb']} KB | keys {', '.join(info['keys'])}")
-        return (payload["tokens"], payload["hand_boxes"], report)
+        return io.NodeOutput(payload["tokens"], payload["hand_boxes"], report)
 
 
-class FlowHMRExportJSON:
+class FlowHMRExportJSON(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
-                "filename": ("STRING", {"default": "motion"}),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-                "include_joints": ("BOOLEAN", {"default": True}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRExportJSON",
+            display_name="Export Motion JSON",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                Body.Input("body"),
+                io.String.Input("filename", default="motion"),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+                io.Boolean.Input("include_joints", default=True),
+            ],
+            outputs=[
+                io.String.Output("path"),
+            ],
+            is_output_node=True,
+        )
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("path",)
-    FUNCTION = "save"
-    CATEGORY = CATEGORY
-    OUTPUT_NODE = True
-
-    def save(self, motion, body, filename, index, include_joints):
+    @classmethod
+    def execute(cls, motion, body, filename, index, include_joints) -> io.NodeOutput:
         path = _target(filename, "flowhmr", ".json")
-        return (export.save_json(motion, body, path, float(motion.get("fps", 30.0)), index, include_joints),)
+        return io.NodeOutput(export.save_json(motion, body, path, float(motion.get("fps", 30.0)), index, include_joints))
 
 
-class FlowHMRExportCSV:
+class FlowHMRExportCSV(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
-                "filename": ("STRING", {"default": "joints"}),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRExportCSV",
+            display_name="Export Joints CSV",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                Body.Input("body"),
+                io.String.Input("filename", default="joints"),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+            ],
+            outputs=[
+                io.String.Output("path"),
+            ],
+            is_output_node=True,
+        )
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("path",)
-    FUNCTION = "save"
-    CATEGORY = CATEGORY
-    OUTPUT_NODE = True
-
-    def save(self, motion, body, filename, index):
+    @classmethod
+    def execute(cls, motion, body, filename, index) -> io.NodeOutput:
         path = _target(filename, "flowhmr", ".csv")
-        return (export.save_joints_csv(motion, body, path, index),)
+        return io.NodeOutput(export.save_joints_csv(motion, body, path, index))
 
 
-class FlowHMRExportGLB:
+class FlowHMRExportGLB(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
-                "filename": ("STRING", {"default": "skeleton"}),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-                "scale": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 10.0, "step": 0.01}),
-            },
-            "optional": {
-                "rig": (list(export.PROFILES), {"default": "smplh",
-                        "tooltip": "Bone names written into the GLB: mixamo / rigify / vrm make a retarget constraint set line up without hand mapping."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRExportGLB",
+            display_name="Export Skinned GLB",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                Body.Input("body"),
+                io.String.Input("filename", default="skeleton"),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+                io.Float.Input("scale", default=1.0, min=0.01, max=10.0, step=0.01),
+                io.Combo.Input("rig", options=list(export.PROFILES), default="smplh", optional=True,
+                               tooltip="Bone names written into the GLB: mixamo / rigify / vrm make a retarget constraint set line up without hand mapping."),
+            ],
+            outputs=[
+                io.String.Output("path"),
+            ],
+            is_output_node=True,
+        )
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("path",)
-    FUNCTION = "save"
-    CATEGORY = CATEGORY
-    OUTPUT_NODE = True
-
-    def save(self, motion, body, filename, index, scale, rig="smplh"):
+    @classmethod
+    def execute(cls, motion, body, filename, index, scale, rig="smplh") -> io.NodeOutput:
         path = _target(filename, "flowhmr", ".glb")
-        return (export.save_glb(motion, body, path, float(motion.get("fps", 30.0)), index, scale, rig),)
-class FlowHMRLoadMotionNPZ:
+        return io.NodeOutput(export.save_glb(motion, body, path, float(motion.get("fps", 30.0)), index, scale, rig))
+
+
+class FlowHMRLoadMotionNPZ(io.ComfyNode):
     """Read a motion back from an SMPL-H npz.
 
     Export is lossy for anything that reads only `poses`: an axis-angle file
@@ -231,27 +250,29 @@ class FlowHMRLoadMotionNPZ:
     """
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "filename": ("STRING", {"default": "rose_vnext.npz",
-                                        "tooltip": "Absolute path, or a name looked up under input/, output/, or their flowhmr/ subfolder."}),
-            },
-            "optional": {
-                "fps": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 240.0, "step": 0.01,
-                                  "tooltip": "0 keeps the rate stored in the file."}),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1,
-                                  "tooltip": "Which motion to take when the file holds a batch."}),
-                "body": ("FLOWHMR_BODY", {"tooltip": "Body model this motion will be deformed with. Wire it and the report says whether the file's body_reference matches the loader's variant instead of leaving you to guess."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRLoadMotionNPZ",
+            display_name="FlowHMR Load Motion NPZ",
+            category=CATEGORY,
+            inputs=[
+                io.String.Input("filename", default="rose_vnext.npz",
+                                tooltip="Absolute path, or a name looked up under input/, output/, or their flowhmr/ subfolder."),
+                io.Float.Input("fps", default=0.0, min=0.0, max=240.0, step=0.01, optional=True,
+                               tooltip="0 keeps the rate stored in the file."),
+                io.Int.Input("index", default=0, min=0, max=63, step=1, optional=True,
+                             tooltip="Which motion to take when the file holds a batch."),
+                Body.Input("body", optional=True,
+                           tooltip="Body model this motion will be deformed with. Wire it and the report says whether the file's body_reference matches the loader's variant instead of leaving you to guess."),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION", "STRING")
-    RETURN_NAMES = ("motion", "report")
-    FUNCTION = "load"
-    CATEGORY = CATEGORY
-
-    def load(self, filename, fps=0.0, index=0, body=None):
+    @classmethod
+    def execute(cls, filename, fps=0.0, index=0, body=None) -> io.NodeOutput:
         path = _source(filename, "flowhmr")
         motion, info = export.read_npz(path, int(index), float(fps))
         schema = info["schema_version"]
@@ -267,4 +288,4 @@ class FlowHMRLoadMotionNPZ:
                   f"betas {int(motion['shapes'].shape[-1])} | body {info['body_reference']}{note} | "
                   f"{'with' if info['contacts'] else 'no'} contacts | "
                   f"{'with' if info['ground'] else 'no'} ground | keys {', '.join(info['keys'])}")
-        return (motion, report)
+        return io.NodeOutput(motion, report)

@@ -118,7 +118,7 @@ def _join(first, second, **kwargs):
     """Run Motion Concat and hand back the motion plus the console line it printed."""
     stream = io.StringIO()
     with contextlib.redirect_stdout(stream):
-        joined, = postprocess.FlowHMRMotionConcat().concat(first, second, **kwargs)
+        joined, = postprocess.FlowHMRMotionConcat.execute(first, second, **kwargs).args
     return joined, stream.getvalue()
 
 

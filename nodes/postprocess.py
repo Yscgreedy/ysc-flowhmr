@@ -2,9 +2,14 @@
 
 import torch
 
+from comfy_api.latest import io
+
 from ..flowhmr_core import kinematics, metrics, motionops, seam
 
 CATEGORY = "YSC/FlowHMR/Postprocess"
+
+Motion = io.Custom("FLOWHMR_MOTION")
+Body = io.Custom("FLOWHMR_BODY")
 
 # Motion Concat's sockets: a take chain is motion_a..motion_h, and the `segments`
 # widget says how many of them one call joins.
@@ -91,33 +96,35 @@ def _contact_keep(motion, body, protect_contact, threshold):
                   f"{touched}/{shape[1]} frames touched ({source})")
 
 
-class FlowHMRMotionFilter:
+class FlowHMRMotionFilter(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "sigma_seconds": ("FLOAT", {"default": 0.012, "min": 0.0, "max": 2.0, "step": 0.001,
-                                             "tooltip": "Gaussian sigma in seconds. Upstream's own default is 0.12 frames (about 0.004 s at 30 fps), i.e. almost none; 0.012 s keeps a light touch. With protect_contact on, a longer sigma only smooths the swing phase."}),
-            },
-            "optional": {
-                "finger_sigma_seconds": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 2.0, "step": 0.01,
-                                                   "tooltip": "Smooth the 30 finger joints separately. -1 follows the body value, 0 disables finger smoothing."}),
-                "protect_contact": ("BOOLEAN", {"default": True,
-                                                "tooltip": "Hold the lower body of a planted foot - its leg chain and the root that carries it - exactly as it was, and smooth the rest. A frame level mask would hold every frame of a walk, since one foot is almost always down. Without this a sigma long enough to clean the shake blurs the plants into a slide."}),
-                "contact_threshold": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01,
-                                                "tooltip": "Contact probability above which a frame is held, taken from the strongest of the four foot channels."}),
-                "body": ("FLOWHMR_BODY", {"tooltip": "Body model: with it the held frames come from the geometric contact mask (height, swing speed, sole spread) instead of the saturated raw channels."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionFilter",
+            display_name="Motion Filter",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                io.Float.Input("sigma_seconds", default=0.012, min=0.0, max=2.0, step=0.001,
+                               tooltip="Gaussian sigma in seconds. Upstream's own default is 0.12 frames (about 0.004 s at 30 fps), i.e. almost none; 0.012 s keeps a light touch. With protect_contact on, a longer sigma only smooths the swing phase."),
+                io.Float.Input("finger_sigma_seconds", default=-1.0, min=-1.0, max=2.0, step=0.01, optional=True,
+                               tooltip="Smooth the 30 finger joints separately. -1 follows the body value, 0 disables finger smoothing."),
+                io.Boolean.Input("protect_contact", default=True, optional=True,
+                                 tooltip="Hold the lower body of a planted foot - its leg chain and the root that carries it - exactly as it was, and smooth the rest. A frame level mask would hold every frame of a walk, since one foot is almost always down. Without this a sigma long enough to clean the shake blurs the plants into a slide."),
+                io.Float.Input("contact_threshold", default=0.5, min=0.0, max=1.0, step=0.01, optional=True,
+                               tooltip="Contact probability above which a frame is held, taken from the strongest of the four foot channels."),
+                Body.Input("body", optional=True,
+                           tooltip="Body model: with it the held frames come from the geometric contact mask (height, swing speed, sole spread) instead of the saturated raw channels."),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION", "STRING")
-    RETURN_NAMES = ("motion", "report")
-    FUNCTION = "filter"
-    CATEGORY = CATEGORY
-
-    def filter(self, motion, sigma_seconds, finger_sigma_seconds=-1.0, protect_contact=True,
-               contact_threshold=0.5, body=None):
+    @classmethod
+    def execute(cls, motion, sigma_seconds, finger_sigma_seconds=-1.0, protect_contact=True,
+                contact_threshold=0.5, body=None) -> io.NodeOutput:
         fps = float(motion.get("fps", 30.0))
         keep, note = _contact_keep(motion, body, protect_contact, contact_threshold)
         result = motionops.smooth_motion(motion, sigma_seconds * fps, finger_sigma_seconds * fps, keep)
@@ -125,32 +132,34 @@ class FlowHMRMotionFilter:
         fingers = sigma_frames if finger_sigma_seconds < 0 else finger_sigma_seconds * fps
         report = (f"filter | sigma {sigma_seconds:g} s ({sigma_frames:.2f} frames), "
                   f"fingers {fingers:.2f} frames | {note}")
-        return (result, report)
+        return io.NodeOutput(result, report)
 
 
-class FlowHMRFloorAlign:
+class FlowHMRFloorAlign(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
-                "target_height": ("FLOAT", {"default": 0.0, "min": -10.0, "max": 10.0, "step": 0.01}),
-                "samples": ("INT", {"default": 24, "min": 0, "max": 720, "step": 1,
-                                    "tooltip": "Frames used to find the lowest point. 0 measures every frame, which costs one skinned pass per frame but leaves no unsampled frame below the floor. min and series always measure every frame."}),
-            },
-            "optional": {
-                "mode": (list(motionops.FLOOR_MODES), {"default": "median",
-                        "tooltip": "median: one constant from the lowest 5 cm of samples (upstream). min: one constant from the clip minimum, so nothing sinks. series: one shift per frame from the ground track Foot Contact IK wrote, so every frame lands on its own ground. Use series (or min) instead of hand-tuning target_height."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRFloorAlign",
+            display_name="Motion Floor Align",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                Body.Input("body"),
+                io.Float.Input("target_height", default=0.0, min=-10.0, max=10.0, step=0.01),
+                io.Int.Input("samples", default=24, min=0, max=720, step=1,
+                             tooltip="Frames used to find the lowest point. 0 measures every frame, which costs one skinned pass per frame but leaves no unsampled frame below the floor. min and series always measure every frame."),
+                io.Combo.Input("mode", options=list(motionops.FLOOR_MODES), default="median", optional=True,
+                               tooltip="median: one constant from the lowest 5 cm of samples (upstream). min: one constant from the clip minimum, so nothing sinks. series: one shift per frame from the ground track Foot Contact IK wrote, so every frame lands on its own ground. Use series (or min) instead of hand-tuning target_height."),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+                io.Float.Output("shift"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION", "FLOAT", "STRING")
-    RETURN_NAMES = ("motion", "shift", "report")
-    FUNCTION = "align"
-    CATEGORY = CATEGORY
-
-    def align(self, motion, body, target_height, samples=24, mode="median"):
+    @classmethod
+    def execute(cls, motion, body, target_height, samples=24, mode="median") -> io.NodeOutput:
         body = body.to(motion["rot6d"].device)
         frames = motion["rot6d"].shape[1]
         ground = motion.get(motionops.GROUND_KEY)
@@ -179,83 +188,89 @@ class FlowHMRFloorAlign:
                   f"shift {applied} | target {float(target_height):+.4f} m")
         if ground is not None:
             report += f" | ground median {float(ground.median()):+.4f} m, span {float(ground.max() - ground.min()) * 1000.0:.2f} mm"
-        return (result, float(info["shift"]), report + note)
+        return io.NodeOutput(result, float(info["shift"]), report + note)
 
 
-class FlowHMRFootLock:
+class FlowHMRFootLock(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY",),
-                "threshold": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 2.0, "step": 0.01,
-                                        "tooltip": "Contact probability above which a frame counts as planted; FlowHMR contacts average about 0.76."}),
-                "strength": ("FLOAT", {"default": 0.6, "min": 0.0, "max": 1.0, "step": 0.05,
-                                       "tooltip": "How hard planted frames hold the root height. 1.0 freezes it completely."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRFootLock",
+            display_name="Motion Foot Lock",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                Body.Input("body"),
+                io.Float.Input("threshold", default=0.5, min=0.0, max=2.0, step=0.01,
+                               tooltip="Contact probability above which a frame counts as planted; FlowHMR contacts average about 0.76."),
+                io.Float.Input("strength", default=0.6, min=0.0, max=1.0, step=0.05,
+                               tooltip="How hard planted frames hold the root height. 1.0 freezes it completely."),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION",)
-    RETURN_NAMES = ("motion",)
-    FUNCTION = "lock"
-    CATEGORY = CATEGORY
-
-    def lock(self, motion, body, threshold, strength):
+    @classmethod
+    def execute(cls, motion, body, threshold, strength) -> io.NodeOutput:
         body = body.to(motion["rot6d"].device)
         with torch.inference_mode():
             joints = body.joints(motion["rot6d"], motion["shapes"], motion.get("trans"))
-        return (motionops.foot_lock(motion, joints, threshold, strength),)
+        return io.NodeOutput(motionops.foot_lock(motion, joints, threshold, strength))
 
 
-class FlowHMRFingerLimits:
+class FlowHMRFingerLimits(io.ComfyNode):
     """Cap finger joint rotations at anatomical maxima."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRFingerLimits",
+            display_name="Motion Finger Limits",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                io.Float.Input("strength", default=1.0, min=0.0, max=1.0, step=0.05),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION",)
-    RETURN_NAMES = ("motion",)
-    FUNCTION = "limit"
-    CATEGORY = CATEGORY
-
-    def limit(self, motion, strength):
-        return (motionops.clamp_finger_limits(motion, strength),)
-
-
-class FlowHMRMotionTransform:
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "scale": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 10.0, "step": 0.01,
-                                    "tooltip": "Root path only: the translation, the ground track and the world joints scale, the body keeps its size. Use scale_body for the body."}),
-                "yaw_degrees": ("FLOAT", {"default": 0.0, "min": -360.0, "max": 360.0, "step": 1.0}),
-                "offset_x": ("FLOAT", {"default": 0.0, "min": -100.0, "max": 100.0, "step": 0.01}),
-                "offset_y": ("FLOAT", {"default": 0.0, "min": -100.0, "max": 100.0, "step": 0.01}),
-                "offset_z": ("FLOAT", {"default": 0.0, "min": -100.0, "max": 100.0, "step": 0.01}),
-            },
-            "optional": {
-                "scale_body": ("FLOAT", {"default": 1.0, "min": 0.5, "max": 1.5, "step": 0.01,
-                                         "tooltip": "Resize the body itself by solving a shape vector for the wanted height, so 0.91 is a 9% shorter person, not a 9% shorter path. Needs body; run Floor Align again afterwards, the feet moved."}),
-                "body": ("FLOWHMR_BODY", {"tooltip": "Body model, needed by scale_body: its shape directions say how much height one beta buys."}),
-            },
-        }
+    def execute(cls, motion, strength) -> io.NodeOutput:
+        return io.NodeOutput(motionops.clamp_finger_limits(motion, strength))
 
-    RETURN_TYPES = ("FLOWHMR_MOTION", "STRING")
-    RETURN_NAMES = ("motion", "report")
-    FUNCTION = "transform"
-    CATEGORY = CATEGORY
 
-    def transform(self, motion, scale, yaw_degrees, offset_x, offset_y, offset_z,
-                  scale_body=1.0, body=None):
+class FlowHMRMotionTransform(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionTransform",
+            display_name="Motion Transform",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                io.Float.Input("scale", default=1.0, min=0.01, max=10.0, step=0.01,
+                               tooltip="Root path only: the translation, the ground track and the world joints scale, the body keeps its size. Use scale_body for the body."),
+                io.Float.Input("yaw_degrees", default=0.0, min=-360.0, max=360.0, step=1.0),
+                io.Float.Input("offset_x", default=0.0, min=-100.0, max=100.0, step=0.01),
+                io.Float.Input("offset_y", default=0.0, min=-100.0, max=100.0, step=0.01),
+                io.Float.Input("offset_z", default=0.0, min=-100.0, max=100.0, step=0.01),
+                io.Float.Input("scale_body", default=1.0, min=0.5, max=1.5, step=0.01, optional=True,
+                               tooltip="Resize the body itself by solving a shape vector for the wanted height, so 0.91 is a 9% shorter person, not a 9% shorter path. Needs body; run Floor Align again afterwards, the feet moved."),
+                Body.Input("body", optional=True,
+                           tooltip="Body model, needed by scale_body: its shape directions say how much height one beta buys."),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+                io.String.Output("report"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, motion, scale, yaw_degrees, offset_x, offset_y, offset_z,
+                scale_body=1.0, body=None) -> io.NodeOutput:
         resized = abs(float(scale_body) - 1.0) > 1e-6
         if resized and body is None:
             raise ValueError("scale_body resizes the body and needs the body model: "
@@ -268,29 +283,29 @@ class FlowHMRMotionTransform:
             after = motionops.body_height(result, body)
             report += (f" | body {before:.3f} -> {after:.3f} m at scale_body {float(scale_body):g} "
                        f"(feet moved: re-run Floor Align)")
-        return (result, report)
+        return io.NodeOutput(result, report)
 
 
-class FlowHMRMotionResample:
+class FlowHMRMotionResample(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "frames": ("INT", {"default": 90, "min": 2, "max": 720, "step": 1}),
-            },
-            "optional": {
-                "fps": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 240.0, "step": 0.01,
-                                  "tooltip": "Rate the new frames sit at. 0 keeps the clip's duration: 90 frames at 30 fps resampled to 180 comes out at 60 fps and still lasts 3 s. Above 0 retimes it instead, which is what a deliberately slow or fast take wants."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionResample",
+            display_name="Motion Resample",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                io.Int.Input("frames", default=90, min=2, max=720, step=1),
+                io.Float.Input("fps", default=0.0, min=0.0, max=240.0, step=0.01, optional=True,
+                               tooltip="Rate the new frames sit at. 0 keeps the clip's duration: 90 frames at 30 fps resampled to 180 comes out at 60 fps and still lasts 3 s. Above 0 retimes it instead, which is what a deliberately slow or fast take wants."),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION",)
-    RETURN_NAMES = ("motion",)
-    FUNCTION = "resample"
-    CATEGORY = CATEGORY
-
-    def resample(self, motion, frames, fps=0.0):
+    @classmethod
+    def execute(cls, motion, frames, fps=0.0) -> io.NodeOutput:
         source = int(motion["rot6d"].shape[1])
         target = max(int(frames), 1)
         rate = float(fps)
@@ -303,51 +318,55 @@ class FlowHMRMotionResample:
         if target != source:
             for key in SEGMENT_KEYS:
                 result.pop(key, None)
-        return (result,)
+        return io.NodeOutput(result)
 
 
-class FlowHMRMotionBlend:
+class FlowHMRMotionBlend(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion_a": ("FLOWHMR_MOTION",),
-                "motion_b": ("FLOWHMR_MOTION",),
-                "alpha": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionBlend",
+            display_name="Motion Blend",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion_a"),
+                Motion.Input("motion_b"),
+                io.Float.Input("alpha", default=0.5, min=0.0, max=1.0, step=0.01),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION",)
-    RETURN_NAMES = ("motion",)
-    FUNCTION = "blend"
-    CATEGORY = CATEGORY
-
-    def blend(self, motion_a, motion_b, alpha):
+    @classmethod
+    def execute(cls, motion_a, motion_b, alpha) -> io.NodeOutput:
         frames = min(motion_a["rot6d"].shape[1], motion_b["rot6d"].shape[1])
         if frames != motion_a["rot6d"].shape[1]:
             motion_a = motionops.resample_motion(motion_a, frames)
         if frames != motion_b["rot6d"].shape[1]:
             motion_b = motionops.resample_motion(motion_b, frames)
-        return (motionops.blend_motion(motion_a, motion_b, alpha),)
+        return io.NodeOutput(motionops.blend_motion(motion_a, motion_b, alpha))
 
 
-class FlowHMRMotionTrim:
+class FlowHMRMotionTrim(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "start": ("INT", {"default": 0, "min": 0, "max": 720, "step": 1}),
-                "length": ("INT", {"default": 0, "min": 0, "max": 720, "step": 1}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionTrim",
+            display_name="Motion Trim",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                io.Int.Input("start", default=0, min=0, max=720, step=1),
+                io.Int.Input("length", default=0, min=0, max=720, step=1),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION",)
-    RETURN_NAMES = ("motion",)
-    FUNCTION = "trim"
-    CATEGORY = CATEGORY
-
-    def trim(self, motion, start, length):
+    @classmethod
+    def execute(cls, motion, start, length) -> io.NodeOutput:
         total = motion["rot6d"].shape[1]
         end = total if length <= 0 else min(total, start + length)
         if start >= end:
@@ -361,10 +380,10 @@ class FlowHMRMotionTrim:
             # the old axis, so saying nothing is the only honest answer left.
             for key in SEGMENT_KEYS:
                 result.pop(key, None)
-        return (result,)
+        return io.NodeOutput(result)
 
 
-class FlowHMRMotionConcat:
+class FlowHMRMotionConcat(io.ComfyNode):
     """Join two or more takes where they share frames.
 
     off is the straight join: blend_frames of crossfade, or nothing at all.
@@ -381,39 +400,41 @@ class FlowHMRMotionConcat:
     """
 
     @classmethod
-    def INPUT_TYPES(cls):
-        optional = {
-            "blend_frames": ("INT", {"default": 0, "min": 0, "max": 60, "step": 1}),
-            "align_root": ("BOOLEAN", {"default": False,
-                                       "tooltip": "Align motion_b starting XZ translation to motion_a end so segments do not jump back to the origin."}),
-            "segment_policy": (list(seam.POLICIES), {"default": "off",
-                                                     "tooltip": "auto: the two inputs are adjacent segments of one shot and their last/first seam_blend frames are the same moment, so the seam pass crossfades them and pins the two root paths together. off: blend_frames of crossfade, or a straight join."}),
-            "seam_blend": ("INT", {"default": 12, "min": 0, "max": 60, "step": 1,
-                                   "tooltip": "Frames the two segments share, read only by segment_policy auto. 12 is the overlap Long Shot Segment plans; below 8 the velocity correction has little room to work."}),
-            "segments": ("INT", {"default": 2, "min": 2, "max": len(TAKE_INPUTS), "step": 1,
-                                 "tooltip": "How many takes this call joins: motion_c..motion_h are read only up to this count. Three takes in one call and two chained calls record the same spans."}),
-            "take_id": ("INT", {"default": -1, "min": -1, "max": 63, "step": 1,
-                                "tooltip": "Take number stamped on the result, the N of an export named __takeN__. -1 keeps the number the first input carries, which is 0 for a freshly decoded take."}),
-        }
-        for index, name in enumerate(TAKE_INPUTS[2:], start=3):
-            optional[name] = ("FLOWHMR_MOTION", {"tooltip": f"Take {index}, joined only when segments reaches it."})
-        return {
-            "required": {
-                "motion_a": ("FLOWHMR_MOTION",),
-                "motion_b": ("FLOWHMR_MOTION",),
-            },
-            "optional": optional,
-        }
+    def define_schema(cls) -> io.Schema:
+        # Takes 3..8, joined only when `segments` reaches them; derived from
+        # TAKE_INPUTS so the socket list and the chain stay one statement.
+        takes = [Motion.Input(name, optional=True,
+                              tooltip=f"Take {index}, joined only when segments reaches it.")
+                 for index, name in enumerate(TAKE_INPUTS[2:], start=3)]
+        return io.Schema(
+            node_id="FlowHMRMotionConcat",
+            display_name="Motion Concat",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion_a"),
+                Motion.Input("motion_b"),
+                io.Int.Input("blend_frames", default=0, min=0, max=60, step=1, optional=True),
+                io.Boolean.Input("align_root", default=False, optional=True,
+                                 tooltip="Align motion_b starting XZ translation to motion_a end so segments do not jump back to the origin."),
+                io.Combo.Input("segment_policy", options=list(seam.POLICIES), default="off", optional=True,
+                               tooltip="auto: the two inputs are adjacent segments of one shot and their last/first seam_blend frames are the same moment, so the seam pass crossfades them and pins the two root paths together. off: blend_frames of crossfade, or a straight join."),
+                io.Int.Input("seam_blend", default=12, min=0, max=60, step=1, optional=True,
+                             tooltip="Frames the two segments share, read only by segment_policy auto. 12 is the overlap Long Shot Segment plans; below 8 the velocity correction has little room to work."),
+                io.Int.Input("segments", default=2, min=2, max=len(TAKE_INPUTS), step=1, optional=True,
+                             tooltip="How many takes this call joins: motion_c..motion_h are read only up to this count. Three takes in one call and two chained calls record the same spans."),
+                io.Int.Input("take_id", default=-1, min=-1, max=63, step=1, optional=True,
+                             tooltip="Take number stamped on the result, the N of an export named __takeN__. -1 keeps the number the first input carries, which is 0 for a freshly decoded take."),
+            ] + takes,
+            outputs=[
+                Motion.Output("motion"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_MOTION",)
-    RETURN_NAMES = ("motion",)
-    FUNCTION = "concat"
-    CATEGORY = CATEGORY
-
-    def concat(self, motion_a, motion_b, blend_frames=0, align_root=False,
-               segment_policy="off", seam_blend=12, segments=2, take_id=-1,
-               motion_c=None, motion_d=None, motion_e=None, motion_f=None,
-               motion_g=None, motion_h=None):
+    @classmethod
+    def execute(cls, motion_a, motion_b, blend_frames=0, align_root=False,
+                segment_policy="off", seam_blend=12, segments=2, take_id=-1,
+                motion_c=None, motion_d=None, motion_e=None, motion_f=None,
+                motion_g=None, motion_h=None) -> io.NodeOutput:
         chain = [motion_a, motion_b, motion_c, motion_d, motion_e, motion_f, motion_g, motion_h]
         count = min(max(int(segments), 2), len(TAKE_INPUTS))
         missing = [name for name, motion in zip(TAKE_INPUTS[:count], chain) if motion is None]
@@ -437,10 +458,10 @@ class FlowHMRMotionConcat:
         result["segment_bounds"] = spans
         result["segment_index"] = len(spans) - 1
         result["take_id"] = int(take_id) if int(take_id) >= 0 else int(motion_a.get("take_id", 0))
-        return (result,)
+        return io.NodeOutput(result)
 
 
-class FlowHMRMotionSegments:
+class FlowHMRMotionSegments(io.ComfyNode):
     """One metrics row per segment, and one for the clip they came from.
 
     Motion Concat records where each take sits in the joined timeline; this node
@@ -457,20 +478,22 @@ class FlowHMRMotionSegments:
     """
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("FLOWHMR_MOTION",),
-                "body": ("FLOWHMR_BODY", {"tooltip": "Body model the rows are measured with: summarize skins every frame of every row."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRMotionSegments",
+            display_name="Motion Segment Table",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                Body.Input("body", tooltip="Body model the rows are measured with: summarize skins every frame of every row."),
+            ],
+            outputs=[
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("report",)
-    FUNCTION = "table"
-    CATEGORY = CATEGORY
-
-    def table(self, motion, body):
+    @classmethod
+    def execute(cls, motion, body) -> io.NodeOutput:
         fps = float(motion.get("fps", 30.0))
         frames = int(motion["rot6d"].shape[1])
         recorded = motion.get("segment_bounds")
@@ -492,7 +515,7 @@ class FlowHMRMotionSegments:
         else:
             lines.append("  no segment_bounds on this motion: Motion Concat records them, "
                          "nothing has been cut up yet")
-        return ("\n".join(lines),)
+        return io.NodeOutput("\n".join(lines))
 
 
 def _segment_row(label, values, span):

@@ -6,6 +6,13 @@ The plugin is imported by path because the checkout directory name
 (`ysc-flowhmr`) is not a valid module name.
 """
 
+# Migration window (V3 hardening, 2026-11): the nodes move from INPUT_TYPES to
+# define_schema one module at a time, so this file reads both shapes.  _view()
+# answers for a V3 class and for one still written against INPUT_TYPES; _entry()
+# names the method the node's logic sits in.  The V1 branches are scaffolding and
+# must go once the last module is migrated: then only legacy_view(cls) and
+# "execute" are left, and nobody has to guess whether they still matter.
+
 import contextlib
 import importlib
 import importlib.util
@@ -35,7 +42,10 @@ if "ysc_flowhmr" not in sys.modules:
     _register("ysc_flowhmr", ROOT)
     _register("ysc_flowhmr.nodes", ROOT / "nodes")
 
+from comfy_api.latest import io as comfy_io  # noqa: E402 - comfy_stub.install() puts comfy_api on the path
+
 motionops = importlib.import_module("ysc_flowhmr.flowhmr_core.motionops")
+v3 = importlib.import_module("ysc_flowhmr.nodes.v3")
 metrics_node = importlib.import_module("ysc_flowhmr.nodes.metrics")
 contact_node = importlib.import_module("ysc_flowhmr.nodes.contact")
 sole_node = importlib.import_module("ysc_flowhmr.nodes.sole")
@@ -119,7 +129,7 @@ class NodeContractTest(unittest.TestCase):
         motion = _motion()
         del motion["trans"]
         with self.assertRaises(ValueError) as raised:
-            contact_node.FlowHMRFootContactIK().apply(motion, None)
+            contact_node.FlowHMRFootContactIK.execute(motion, None)
         message = str(raised.exception)
         self.assertIn("motion is missing trans: ", message)
         self.assertIn("FlowHMR Decode Latent", message)
@@ -128,7 +138,7 @@ class NodeContractTest(unittest.TestCase):
         motion = _motion()
         del motion["shapes"]
         with self.assertRaises(ValueError) as raised:
-            sole_node.FlowHMRSoleLevel().apply(motion, None)
+            sole_node.FlowHMRSoleLevel.execute(motion, None)
         message = str(raised.exception)
         self.assertIn("motion is missing shapes: ", message)
         self.assertIn("FlowHMR Decode Latent", message)
@@ -153,7 +163,7 @@ def _concat(first, second):
     """Run the node and return the joined motion plus whatever it printed."""
     stream = io.StringIO()
     with contextlib.redirect_stdout(stream):
-        joined, = motion_node.FlowHMRMotionConcat().concat(first, second)
+        joined, = motion_node.FlowHMRMotionConcat.execute(first, second).args
     return joined, stream.getvalue()
 
 
@@ -222,7 +232,7 @@ EXPECTED_IO = {
         "return_names": (
             'motion', 'report', 'ground',
         ),
-        "function": 'apply',
+        "function": 'execute',
         "category": 'YSC/FlowHMR/Postprocess',
     },
     "FlowHMRSoleLevel": {
@@ -237,7 +247,7 @@ EXPECTED_IO = {
         "return_names": (
             'motion', 'report',
         ),
-        "function": 'apply',
+        "function": 'execute',
         "category": 'YSC/FlowHMR/Postprocess',
     },
 }
@@ -248,15 +258,39 @@ def _kind(value):
     return tuple(value) if isinstance(value, list) else value
 
 
+def _view(cls):
+    """The node's inputs in the V1 shape, however the node is written.
+
+    A V3 class only answers through its schema, so it goes through the pack's
+    reader; one still written against INPUT_TYPES answers directly."""
+    if not issubclass(cls, comfy_io.ComfyNode):
+        raw = cls.INPUT_TYPES()
+        order = [list(raw.get(group, {})) for group in ("required", "optional")]
+        inputs = {}
+        for group in ("required", "optional"):
+            for name, entry in raw.get(group, {}).items():
+                options = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else {}
+                inputs[name] = [entry[0], options] if options else [entry[0]]
+        return {"input_order": order, "inputs": inputs}
+    return v3.legacy_view(cls)
+
+
 def _io_table(cls):
-    """INPUT_TYPES flattened to (group, name, type, options) with the tooltips dropped."""
+    """The inputs as (group, name, type, options) with the tooltips dropped."""
+    view = _view(cls)
     rows = []
-    for group in ("required", "optional"):
-        for name, entry in cls.INPUT_TYPES().get(group, {}).items():
-            options = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else {}
-            rows.append((group, name, _kind(entry[0]),
+    for group, names in zip(("required", "optional"), view["input_order"]):
+        for name in names:
+            kind, *rest = view["inputs"][name]
+            options = rest[0] if rest else {}
+            rows.append((group, name, _kind(kind),
                          {key: value for key, value in options.items() if key != "tooltip"}))
     return rows
+
+
+def _entry(cls):
+    """The method the node's own logic sits in: V3 runs execute, a V1 class names it."""
+    return "execute" if issubclass(cls, comfy_io.ComfyNode) else cls.FUNCTION
 
 
 class NodeIoTest(unittest.TestCase):
@@ -273,7 +307,7 @@ class NodeIoTest(unittest.TestCase):
                 node = NODES[name]
                 self.assertEqual(tuple(node.RETURN_TYPES), expected["returns"])
                 self.assertEqual(tuple(node.RETURN_NAMES), expected["return_names"])
-                self.assertEqual(node.FUNCTION, expected["function"])
+                self.assertEqual(_entry(node), expected["function"])
                 self.assertEqual(node.CATEGORY, expected["category"])
 
     def test_prerequisite_inputs_say_which_node_produces_them(self):
@@ -284,11 +318,12 @@ class NodeIoTest(unittest.TestCase):
                     "FlowHMRSoleLevel": "Foot Contact IK"}
         for name, word in upstream.items():
             with self.subTest(node=name):
-                required = NODES[name].INPUT_TYPES()["required"]
+                inputs = _view(NODES[name])["inputs"]
+                tooltips = {name_: entry[1].get("tooltip") if len(entry) > 1 else None
+                            for name_, entry in inputs.items()}
                 for input_name in ("motion", "body"):
-                    self.assertTrue(required[input_name][1].get("tooltip"),
-                                    f"{name}.{input_name} carries no tooltip")
-                self.assertIn(word, required["motion"][1]["tooltip"])
+                    self.assertTrue(tooltips[input_name], f"{name}.{input_name} carries no tooltip")
+                self.assertIn(word, tooltips["motion"])
 
 
 if __name__ == "__main__":

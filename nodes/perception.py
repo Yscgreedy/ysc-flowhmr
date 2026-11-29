@@ -234,6 +234,19 @@ def _camera_array(image, intrinsics, frames):
     return camera
 
 
+def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress):
+    """S3 seam: the token pass runs in this process today.
+
+    flowhmr_core/worker (docs/contracts/worker.md) takes this call over: the body
+    becomes worker.run(job, on_event), progress arrives as protocol events and
+    only the tokens and hand boxes cross back, with this in-process call as the
+    fallback when a child cannot be started.  Callers above and the model below
+    stay where they are.
+    """
+    return extract_tokens(sam3d, frames, boxes, camera, hand_stride=hand_stride,
+                          progress_callback=on_progress)
+
+
 class SAM3DFeatureExtract:
     @classmethod
     def INPUT_TYPES(cls):
@@ -266,8 +279,7 @@ class SAM3DFeatureExtract:
         sam3d.activate(target)
         pbar = _support.Progress(len(frames))
         try:
-            result = extract_tokens(sam3d, frames, boxes, camera, hand_stride=hand_stride,
-                                    progress_callback=pbar.update)
+            result = _extract_tokens(sam3d, frames, boxes, camera, hand_stride, pbar.update)
         finally:
             if offload_after:
                 sam3d.cpu()
@@ -337,8 +349,7 @@ class FlowHMRTokenCache:
         sam3d.activate(target)
         pbar = _support.Progress(len(frames))
         try:
-            result = extract_tokens(sam3d, frames, box_array, camera, hand_stride=hand_stride,
-                                    progress_callback=pbar.update)
+            result = _extract_tokens(sam3d, frames, box_array, camera, hand_stride, pbar.update)
         finally:
             if offload_after:
                 sam3d.cpu()

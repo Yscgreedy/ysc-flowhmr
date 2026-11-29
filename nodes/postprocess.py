@@ -348,10 +348,7 @@ class FlowHMRMotionConcat:
                 continue
             if key in ("rot6d", "root_rot6d", "body_rot6d"):
                 continue
-            if do_blend:
-                result[key] = _crossfade(value, other, blend_frames)
-            else:
-                result[key] = torch.cat([value, other], dim=1)
+            result[key] = _join(value, other, blend_frames if do_blend else 0)
 
         rot_a, rot_b = motion_a["rot6d"], motion_b["rot6d"]
         if do_blend:
@@ -380,6 +377,19 @@ class FlowHMRMotionConcat:
             print(f"Motion Concat: {lost}: a later floor_mode 'motion' needs Motion Foot Contact IK "
                   "on the concatenated clip")
         return (result,)
+
+
+def _join(first, second, blend_frames):
+    """S1 seam: one channel where two segments meet.
+
+    Concatenation and crossfade today.  The seam pass of flowhmr_core/seam.py
+    lands here: it sees the overlap frames of one channel and may rewrite them,
+    while Motion Concat keeps owning which keys are joined and which are rebuilt
+    from rot6d.
+    """
+    if blend_frames > 0:
+        return _crossfade(first, second, blend_frames)
+    return torch.cat([first, second], dim=1)
 
 
 def _crossfade(first, second, frames):

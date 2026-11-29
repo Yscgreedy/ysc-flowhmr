@@ -2,7 +2,7 @@
 
 import torch
 
-from ..flowhmr_core import kinematics, metrics, motionops
+from ..flowhmr_core import kinematics, metrics, motionops, seam
 
 CATEGORY = "YSC/FlowHMR/Postprocess"
 
@@ -302,6 +302,15 @@ class FlowHMRMotionTrim:
 
 
 class FlowHMRMotionConcat:
+    """Join two decoded segments where they share frames.
+
+    off is the straight join: blend_frames of crossfade, or nothing at all.
+    auto reads the two inputs as adjacent segments of one shot - what
+    flowhmr_core/segment.py plans - and hands the frames they share to
+    flowhmr_core/seam.py, which pins the root paths onto each other and keeps
+    the rotations on the shortest arc instead of butting the two together.
+    """
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -313,6 +322,10 @@ class FlowHMRMotionConcat:
                 "blend_frames": ("INT", {"default": 0, "min": 0, "max": 60, "step": 1}),
                 "align_root": ("BOOLEAN", {"default": False,
                                            "tooltip": "Align motion_b starting XZ translation to motion_a end so segments do not jump back to the origin."}),
+                "segment_policy": (list(seam.POLICIES), {"default": "off",
+                                                         "tooltip": "auto: the two inputs are adjacent segments of one shot and their last/first seam_blend frames are the same moment, so the seam pass crossfades them and pins the two root paths together. off: blend_frames of crossfade, or a straight join."}),
+                "seam_blend": ("INT", {"default": 12, "min": 0, "max": 60, "step": 1,
+                                       "tooltip": "Frames the two segments share, read only by segment_policy auto. 12 is the overlap Long Shot Segment plans; below 8 the velocity correction has little room to work."}),
             },
         }
 
@@ -321,18 +334,24 @@ class FlowHMRMotionConcat:
     FUNCTION = "concat"
     CATEGORY = CATEGORY
 
-    def concat(self, motion_a, motion_b, blend_frames=0, align_root=False):
+    def concat(self, motion_a, motion_b, blend_frames=0, align_root=False,
+               segment_policy="off", seam_blend=12):
         if motion_a["rot6d"].shape[0] != motion_b["rot6d"].shape[0]:
             raise ValueError("Both motions must have the same batch size")
         frames_a = motion_a["rot6d"].shape[1]
         frames_b = motion_b["rot6d"].shape[1]
-        do_blend = blend_frames > 0 and frames_a > blend_frames and frames_b > blend_frames
+        mode = "smooth" if segment_policy == "auto" else "crossfade"
+        overlap = int(seam_blend) if mode == "smooth" else int(blend_frames)
+        do_blend = overlap > 0 and frames_a > overlap and frames_b > overlap
+        if mode == "smooth" and overlap > 0 and not do_blend:
+            print(f"Motion Concat: a {overlap} frame seam needs both segments longer than it, "
+                  f"got {frames_a} and {frames_b}: joined end to end")
 
         if align_root and "trans" in motion_a and "trans" in motion_b:
             motion_b = dict(motion_b)
             trans_a = motion_a["trans"]
             trans_b = motion_b["trans"].clone()
-            ref_idx = frames_a - blend_frames if do_blend else frames_a - 1
+            ref_idx = frames_a - overlap if do_blend else frames_a - 1
             offset_xz = trans_a[:, ref_idx:ref_idx + 1, [0, 2]] - trans_b[:, 0:1, [0, 2]]
             trans_b[..., [0, 2]] = trans_b[..., [0, 2]] + offset_xz.to(trans_b.dtype)
             motion_b["trans"] = trans_b
@@ -348,14 +367,17 @@ class FlowHMRMotionConcat:
                 continue
             if key in ("rot6d", "root_rot6d", "body_rot6d"):
                 continue
-            result[key] = _join(value, other, blend_frames if do_blend else 0)
+            result[key] = _join(value, other, overlap if do_blend else 0, mode,
+                                "root" if key == "trans" else "value")
 
         rot_a, rot_b = motion_a["rot6d"], motion_b["rot6d"]
-        if do_blend:
-            weight = torch.linspace(0, 1, blend_frames + 2, device=rot_a.device, dtype=torch.float32)[1:-1]
-            weight = weight.view(1, blend_frames, 1, 1)
-            ramp = motionops.blend_rot6d(rot_a[:, -blend_frames:], rot_b[:, :blend_frames], weight)
-            rot6d = torch.cat([rot_a[:, :-blend_frames], ramp, rot_b[:, blend_frames:]], dim=1)
+        if do_blend and mode == "smooth":
+            rot6d = seam.blend_channel(rot_a, rot_b, overlap, "rotation")
+        elif do_blend:
+            weight = torch.linspace(0, 1, overlap + 2, device=rot_a.device, dtype=torch.float32)[1:-1]
+            weight = weight.view(1, overlap, 1, 1)
+            ramp = motionops.blend_rot6d(rot_a[:, -overlap:], rot_b[:, :overlap], weight)
+            rot6d = torch.cat([rot_a[:, :-overlap], ramp, rot_b[:, overlap:]], dim=1)
         else:
             rot6d = torch.cat([rot_a, rot_b], dim=1)
         result["rot6d"] = rot6d
@@ -376,20 +398,28 @@ class FlowHMRMotionConcat:
         if lost:
             print(f"Motion Concat: {lost}: a later floor_mode 'motion' needs Motion Foot Contact IK "
                   "on the concatenated clip")
+        if do_blend and mode == "smooth" and "trans" in motion_a and "trans" in motion_b:
+            apart = (motion_a["trans"][:, -overlap:] - motion_b["trans"][:, :overlap]).norm(dim=-1)
+            print(f"Motion Concat: seamed {overlap} frames, {frames_a} + {frames_b} -> {rot6d.shape[1]}, "
+                  f"root paths {float(apart.max()) * 100.0:.1f} cm apart before the correction")
         return (result,)
 
 
-def _join(first, second, blend_frames):
+def _join(first, second, blend_frames, mode="crossfade", kind="value"):
     """S1 seam: one channel where two segments meet.
 
-    Concatenation and crossfade today.  The seam pass of flowhmr_core/seam.py
-    lands here: it sees the overlap frames of one channel and may rewrite them,
-    while Motion Concat keeps owning which keys are joined and which are rebuilt
-    from rot6d.
+    Concatenation and crossfade are what W0 froze and what segment_policy off
+    still runs, statement for statement.  With segment_policy auto the overlap
+    frames go to flowhmr_core/seam.py, which may rewrite them but may not add or
+    remove a key: Motion Concat keeps owning which keys are joined and which are
+    rebuilt from rot6d.  kind is only read by the seam ("root" for the
+    translation, whose velocity has to survive the join).
     """
-    if blend_frames > 0:
-        return _crossfade(first, second, blend_frames)
-    return torch.cat([first, second], dim=1)
+    if blend_frames <= 0:
+        return torch.cat([first, second], dim=1)
+    if mode == "smooth":
+        return seam.blend_channel(first, second, blend_frames, kind)
+    return _crossfade(first, second, blend_frames)
 
 
 def _crossfade(first, second, frames):

@@ -30,8 +30,10 @@ UNKNOWN_VERSION = "0.0.0+unknown"
 
 # Declared, not globbed.  A new module has to be added here on purpose, so the
 # identity does not move because a lane added a file that writes no numbers.
-# The node layer, the cache itself, paths/export/metrics, docs and third_party
-# are left out: see docs/contracts/identity.md for the rule.
+# Everything that writes a number, a time or the cache itself is in here; the node
+# layer, paths, export, docs and third_party are left out - see
+# docs/contracts/identity.md for the rule.  tokens.py is inside on purpose: a
+# patched cache is a different cache, even for a clip nobody re-ran.
 CODE_FILES = (
     "flowhmr_core/body_boxes.py",
     "flowhmr_core/config.py",
@@ -41,19 +43,34 @@ CODE_FILES = (
     "flowhmr_core/kinematics.py",
     "flowhmr_core/lbs_function.py",
     "flowhmr_core/matrix.py",
+    "flowhmr_core/metrics.py",
     "flowhmr_core/motion_pipeline.py",
     "flowhmr_core/motionops.py",
     "flowhmr_core/rig_names.py",
     "flowhmr_core/sam2_adapter.py",
     "flowhmr_core/sam3d_adapter.py",
+    "flowhmr_core/segment.py",
     "flowhmr_core/smpl.py",
     "flowhmr_core/sole.py",
     "flowhmr_core/sources.py",
+    "flowhmr_core/tokens.py",
     "flowhmr_core/torso.py",
     "flowhmr_core/tracker.py",
     "flowhmr_core/vggt_adapter.py",
+    "flowhmr_core/vram.py",
     "flowhmr_core/yolo.py",
 )
+
+# A tree a lane has not landed yet.  Whatever of it exists joins the identity, so
+# the commit that lands it is a miss like any other edit; a name that is not there
+# yet is skipped rather than hashed as a placeholder, so a lane that has not landed
+# moves nothing.
+CODE_PENDING = (
+    "flowhmr_core/seam.py",
+    "flowhmr_core/timebase.py",
+)
+# A folder whose module count belongs to the lane that owns it, not to this tuple.
+CODE_DIRS = ("flowhmr_core/worker",)
 
 _CONTRIBUTORS = {}
 _VERSION = None
@@ -116,10 +133,24 @@ def describe(extra=None):
         out["fields"][name] = {"bytes": len(payload),
                                "sha256": hashlib.sha256(payload).hexdigest()[:12],
                                "text": _text(payload)}
-    for name in CODE_FILES:
+    for name in code_files():
         path = ROOT / name
         out["files"][name] = path.stat().st_size if path.is_file() else None
     return out
+
+
+def code_files():
+    """CODE_FILES plus whatever of a landing tree is on disk, in hash order.
+
+    A declared entry that is missing still hashes (see _code_hash); a pending one
+    is skipped until it exists, so what lands is an edit and not just a name.
+    """
+    present = tuple(name for name in CODE_PENDING if (ROOT / name).is_file())
+    landing = []
+    for folder in CODE_DIRS:
+        landing.extend(sorted(path.relative_to(ROOT).as_posix()
+                              for path in (ROOT / folder).glob("*.py")))
+    return CODE_FILES + present + tuple(landing)
 
 
 def _join(encoded):
@@ -192,9 +223,9 @@ def _import_quietly(name, path=None):
 
 
 def _code_hash():
-    """sha256 over CODE_FILES in declared order; a missing file still hashes."""
+    """sha256 over code_files() in that order; a missing declared file still hashes."""
     hasher = hashlib.sha256()
-    for name in CODE_FILES:
+    for name in code_files():
         hasher.update(name.encode("utf-8") + b"\0")
         try:
             hasher.update((ROOT / name).read_bytes())

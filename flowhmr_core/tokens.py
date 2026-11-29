@@ -7,20 +7,36 @@ a 3.68 GB peak - activations are 0.17 GB - so nothing inside the model can be
 made smaller.  What can be smaller is the number of times it runs: the tokens
 the MMDiT consumes are a (frames, 3072) tensor and two hand boxes per frame,
 which cost 590 KB for a 48 frame shot and read back bit for bit.
+
+A file's name is a key, and the key has to answer one question: would this run
+produce these numbers?  The inputs alone cannot - two builds of one release with
+a patched decode take the same inputs to different tokens - so the build itself
+(flowhmr_core.identity) is part of every key, and a miss says which of the three
+things happened: nobody has run this clip, another build did, or its file is
+broken.
 """
 
 import hashlib
 import os
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import torch
 
+from . import identity
 from .sam3d_adapter import FEATURE_DIM
 
 CACHE_DIR = "flowhmr_tokens"
-KEY_VERSION = b"flowhmr-tokens-2"
+# Bumped by hand when the fields or their order change, or when a file this module
+# wrote stops being readable by it.  3 folds the build into the key: a patched
+# decode no longer reads the tokens the previous one wrote.
+KEY_VERSION = b"flowhmr-tokens-3"
+# What the release before this one hashed the inputs under.  'inputs' is hashed
+# with it, so that hex is exactly the name the previous release gave the same clip
+# - which is how a miss tells "another build ran this" from "nobody did".
+PREVIOUS_VERSION = b"flowhmr-tokens-2"
 
 # The key is content-addressed, so a re-run reuses its file but a new clip never
 # overwrites an old one.  Without a budget the output folder grows for as long as
@@ -28,16 +44,23 @@ KEY_VERSION = b"flowhmr-tokens-2"
 MAX_CACHED_FILES = 64
 MAX_CACHED_MB = 256
 
-FIELDS = ("tokens", "hand_boxes", "frames", "fps", "source", "created")
+# What save() writes.  key/identity/inputs are the provenance a later run reads
+# back to explain a miss; a file from the previous release has only the first six.
+FIELDS = ("tokens", "hand_boxes", "frames", "fps", "source", "created",
+          "key", "identity", "inputs")
 
 
-def save(path, tokens, hand_boxes, fps=30.0, source="sam3d", index=0):
+def save(path, tokens, hand_boxes, fps=30.0, source="sam3d", index=0, names=None):
     """Write one clip's tokens plus the hand boxes that justify them.
 
     A batch input (B, T, 3072) is reduced to the clip at 'index': the file holds
     what a reader can use without knowing about batching.  The write goes to a
     temporary name first so a run killed mid-save leaves no half npz for the
     next prompt to trust.
+
+    'names' is what keys() returned for this clip.  Recording it is what lets a
+    later run say why a file it found is not a hit; a caller that has no key - the
+    export node writes a copy the user named - leaves it out.
     """
     tokens = _one(tokens, index, 2, "tokens")
     boxes = _one(hand_boxes, index, 3, "hand_boxes")
@@ -55,6 +78,10 @@ def save(path, tokens, hand_boxes, fps=30.0, source="sam3d", index=0):
         "source": np.array(str(source)),
         "created": np.array(datetime.now().isoformat(timespec="seconds")),
     }
+    if names:
+        payload["key"] = np.array(str(names["key"]))
+        payload["identity"] = np.array(str(names["identity"]))
+        payload["inputs"] = np.array(str(names["inputs"]))
     temporary = path.with_name(f"{path.stem}.part.npz")
     with open(temporary, "wb") as handle:
         np.savez(handle, **payload)
@@ -116,6 +143,8 @@ def read(path, index=0):
         "fps": float(payload["fps"]) if "fps" in payload else 0.0,
         "source": str(payload["source"]) if "source" in payload else "",
         "created": str(payload["created"]) if "created" in payload else "",
+        "identity": str(payload["identity"]) if "identity" in payload else "",
+        "inputs": str(payload["inputs"]) if "inputs" in payload else "",
         "keys": sorted(payload),
         "size_kb": round(path.stat().st_size / 1024.0),
     }
@@ -125,29 +154,71 @@ def read(path, index=0):
     }, info
 
 
-def digest(frames, boxes, camera, checkpoint, hand_stride, salt=""):
-    """128 bit key over everything that changes the token values.
+def keys(frames, boxes, camera, checkpoint, hand_stride, salt=""):
+    """The three hexes a cache decision reads, from one pass over the frames.
 
-    Samples up to 8 evenly spaced frames, the person boxes, the intrinsics,
-    the weights filename+size, and the hand stride.
+    key       the file this build reads or writes: the inputs plus the build
+    identity  the build itself, flowhmr_core.identity.digest()
+    inputs    the clip alone - sampled frames, boxes, intrinsics, weights, hand
+              stride, salt - hashed the way the previous release hashed it
     """
-    hasher = hashlib.blake2b(digest_size=16)
-    hasher.update(KEY_VERSION)
+    clip = hashlib.blake2b(digest_size=16)
+    clip.update(PREVIOUS_VERSION)
+    for chunk in _inputs(frames, boxes, camera, checkpoint, hand_stride, salt):
+        clip.update(chunk)
+    inputs = clip.hexdigest()
+    build = identity.digest()
+    key = hashlib.blake2b(digest_size=16)
+    key.update(KEY_VERSION)
+    key.update(bytes.fromhex(build))
+    key.update(bytes.fromhex(inputs))
+    return {"key": key.hexdigest(), "identity": build, "inputs": inputs}
+
+
+def why_miss(root, names):
+    """Why a key that is not on disk is a miss: 'identity-changed' or 'absent'.
+
+    'identity-changed': this clip has been tokenised before, so a file for it is
+    still in the folder under the name another build gave it, and reading it would
+    hand back numbers this build would not compute.  The previous release's file is
+    found by its own name; a file this build wrote says which clip it holds.
+    'absent': nothing for this clip has run.
+    """
+    root = Path(root)
+    if (root / f"{names['inputs']}.npz").is_file():
+        return "identity-changed"
+    for path in root.glob("*.npz"):
+        if path.name.endswith(".part.npz"):
+            continue
+        try:
+            with np.load(path, allow_pickle=False) as archive:
+                if "inputs" in archive.files and str(archive["inputs"]) == names["inputs"]:
+                    return "identity-changed"
+        except (OSError, ValueError, zipfile.BadZipFile):
+            continue        # a neighbour that cannot be read is not a reason to fail the run
+    return "absent"
+
+
+def _inputs(frames, boxes, camera, checkpoint, hand_stride, salt):
+    """The fields that decide the token values, in the order they are hashed.
+
+    Samples up to 8 evenly spaced frames: a clip that differs only outside them
+    keys the same on purpose, and a 274 frame shot stays cheap to key.
+    """
     total = len(frames)
-    hasher.update(np.int64(total).tobytes())
+    yield np.int64(total).tobytes()
     sample_count = min(total, 8)
     indices = sorted(set(np.linspace(0, total - 1, sample_count).round().astype(int).tolist())) if total else []
     for index in indices:
         frame = np.ascontiguousarray(frames[index], dtype=np.uint8)
-        hasher.update(np.int64(index).tobytes())
-        hasher.update(np.int64(frame.size).tobytes())
-        hasher.update(frame.tobytes())
-    hasher.update(np.ascontiguousarray(boxes, dtype=np.float32).tobytes())
-    hasher.update(np.ascontiguousarray(camera, dtype=np.float32).tobytes())
-    hasher.update(np.int64(int(hand_stride)).tobytes())
-    hasher.update(str(salt).encode("utf-8"))
-    hasher.update(_weights(checkpoint))
-    return hasher.hexdigest()
+        yield np.int64(index).tobytes()
+        yield np.int64(frame.size).tobytes()
+        yield frame.tobytes()
+    yield np.ascontiguousarray(boxes, dtype=np.float32).tobytes()
+    yield np.ascontiguousarray(camera, dtype=np.float32).tobytes()
+    yield np.int64(int(hand_stride)).tobytes()
+    yield str(salt).encode("utf-8")
+    yield _weights(checkpoint)
 
 
 def _weights(checkpoint):

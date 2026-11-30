@@ -189,7 +189,8 @@ class Nodes(unittest.TestCase):
         return before, call()
 
     def test_the_static_check_reads_the_clip_the_same_way(self):
-        before, after = self._both_ways(lambda: perception.FlowHMRStaticCameraCheck().check(self.image))
+        before, after = self._both_ways(
+            lambda: perception.FlowHMRStaticCameraCheck.execute(self.image).args)
         self.assertEqual(before, after)
 
     def test_the_box_drawing_reads_the_clip_the_same_way(self):

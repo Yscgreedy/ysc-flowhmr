@@ -6,12 +6,9 @@ The plugin is imported by path because the checkout directory name
 (`ysc-flowhmr`) is not a valid module name.
 """
 
-# Migration window (V3 hardening, 2026-11): the nodes move from INPUT_TYPES to
-# define_schema one module at a time, so this file reads both shapes.  _view()
-# answers for a V3 class and for one still written against INPUT_TYPES; _entry()
-# names the method the node's logic sits in.  The V1 branches are scaffolding and
-# must go once the last module is migrated: then only legacy_view(cls) and
-# "execute" are left, and nobody has to guess whether they still matter.
+# The nodes declare V3 schemas, so their inputs are read back into the older shape
+# through tests/schema_view.py and the entry point is pinned as execute: there is
+# no branch left for a class written against INPUT_TYPES, because none exists.
 
 import contextlib
 import importlib
@@ -42,10 +39,9 @@ if "ysc_flowhmr" not in sys.modules:
     _register("ysc_flowhmr", ROOT)
     _register("ysc_flowhmr.nodes", ROOT / "nodes")
 
-from comfy_api.latest import io as comfy_io  # noqa: E402 - comfy_stub.install() puts comfy_api on the path
+import schema_view  # noqa: E402 - comfy_stub.install() puts comfy_api on the path
 
 motionops = importlib.import_module("ysc_flowhmr.flowhmr_core.motionops")
-v3 = importlib.import_module("ysc_flowhmr.nodes.v3")
 metrics_node = importlib.import_module("ysc_flowhmr.nodes.metrics")
 contact_node = importlib.import_module("ysc_flowhmr.nodes.contact")
 sole_node = importlib.import_module("ysc_flowhmr.nodes.sole")
@@ -258,26 +254,9 @@ def _kind(value):
     return tuple(value) if isinstance(value, list) else value
 
 
-def _view(cls):
-    """The node's inputs in the V1 shape, however the node is written.
-
-    A V3 class only answers through its schema, so it goes through the pack's
-    reader; one still written against INPUT_TYPES answers directly."""
-    if not issubclass(cls, comfy_io.ComfyNode):
-        raw = cls.INPUT_TYPES()
-        order = [list(raw.get(group, {})) for group in ("required", "optional")]
-        inputs = {}
-        for group in ("required", "optional"):
-            for name, entry in raw.get(group, {}).items():
-                options = entry[1] if isinstance(entry, tuple) and len(entry) > 1 else {}
-                inputs[name] = [entry[0], options] if options else [entry[0]]
-        return {"input_order": order, "inputs": inputs}
-    return v3.legacy_view(cls)
-
-
 def _io_table(cls):
     """The inputs as (group, name, type, options) with the tooltips dropped."""
-    view = _view(cls)
+    view = schema_view.v1_form(cls)
     rows = []
     for group, names in zip(("required", "optional"), view["input_order"]):
         for name in names:
@@ -286,11 +265,6 @@ def _io_table(cls):
             rows.append((group, name, _kind(kind),
                          {key: value for key, value in options.items() if key != "tooltip"}))
     return rows
-
-
-def _entry(cls):
-    """The method the node's own logic sits in: V3 runs execute, a V1 class names it."""
-    return "execute" if issubclass(cls, comfy_io.ComfyNode) else cls.FUNCTION
 
 
 class NodeIoTest(unittest.TestCase):
@@ -307,7 +281,9 @@ class NodeIoTest(unittest.TestCase):
                 node = NODES[name]
                 self.assertEqual(tuple(node.RETURN_TYPES), expected["returns"])
                 self.assertEqual(tuple(node.RETURN_NAMES), expected["return_names"])
-                self.assertEqual(_entry(node), expected["function"])
+                self.assertEqual(expected["function"], "execute",
+                                 name + " pins an entry point V3 nodes do not have")
+                self.assertTrue(callable(getattr(node, "execute", None)), name + " has no execute")
                 self.assertEqual(node.CATEGORY, expected["category"])
 
     def test_prerequisite_inputs_say_which_node_produces_them(self):
@@ -318,7 +294,7 @@ class NodeIoTest(unittest.TestCase):
                     "FlowHMRSoleLevel": "Foot Contact IK"}
         for name, word in upstream.items():
             with self.subTest(node=name):
-                inputs = _view(NODES[name])["inputs"]
+                inputs = schema_view.v1_form(NODES[name])["inputs"]
                 tooltips = {name_: entry[1].get("tooltip") if len(entry) > 1 else None
                             for name_, entry in inputs.items()}
                 for input_name in ("motion", "body"):

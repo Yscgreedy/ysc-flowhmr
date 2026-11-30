@@ -278,11 +278,12 @@ class NodeReport(unittest.TestCase):
         self.image = _image(self.frames)
         self.boxes = torch.from_numpy(_boxes(len(self.frames)))
         self.intrinsic = torch.from_numpy(_intrinsic())
-        self.node = perception.FlowHMRTokenCache()
+        self.node = perception.FlowHMRTokenCache
 
     def _extract(self):
         """Unwired sam3d: a hit returns, a miss asks for the model by raising."""
-        return self.node.extract(self.image, self.boxes, 1, "", sam3d=None, intrinsics=self.intrinsic)
+        return self.node.execute(self.image, self.boxes, 1, "", sam3d=None,
+                                 intrinsics=self.intrinsic).args
 
     def _write(self, names, frames=4):
         tokens.save(self.cache / f"{names['key']}.npz",

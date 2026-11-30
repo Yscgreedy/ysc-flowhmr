@@ -5,10 +5,10 @@ display name, category, output flag, output types and names, input order, and
 the full spec of every input - type, default, min, max, step, options, tooltip,
 multiline - plus the declared hidden inputs.
 
-The check does not care how a node was migrated.  legacy_view() reads the live
-V3 schema back into the V1 shape, so a hand-written ComfyNode and one the bridge
-wraps are compared with the same golden fields: a dropped tooltip, a reordered
-input, or a combo whose options moved all fail here.
+Every node is a ComfyNode now, so the shape they are compared in lives in
+schema_view.v1_form(): it reads the live V3 schema back into the V1 shape the
+snapshot was taken in.  A dropped tooltip, a reordered input, or a combo whose
+options moved all fail here, whoever edits the node.
 
     python tests/test_schema_parity.py
 """
@@ -33,6 +33,7 @@ GOLDEN = Path(__file__).resolve().parent / "schema_golden.json"
 comfy_stub.install(ROOT)
 
 from comfy_api.latest import ComfyExtension  # noqa: E402 - install() puts comfy_api on the path
+import schema_view  # noqa: E402 - reads a V3 schema in the snapshot's shape
 
 spec = importlib.util.spec_from_file_location(
     "ysc_flowhmr", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
@@ -45,11 +46,10 @@ for stale in ("ysc_flowhmr.nodes", "ysc_flowhmr.flowhmr_core"):
     sys.modules.pop(stale, None)
 
 NODES = importlib.import_module("ysc_flowhmr.nodes")
-V3 = importlib.import_module("ysc_flowhmr.nodes.v3")
 
 GOLDEN_NODES = json.loads(GOLDEN.read_text(encoding="utf-8"))
 CLASSES = {cls.GET_SCHEMA().node_id: cls for cls in NODES.node_classes()}
-VIEWS = {name: NODES.legacy_view(cls) for name, cls in CLASSES.items()}
+VIEWS = {name: schema_view.v1_form(cls) for name, cls in CLASSES.items()}
 
 
 def _oracle(view):
@@ -140,169 +140,6 @@ class Entrypoint(unittest.TestCase):
         self.assertTrue(callable(entrypoint), "the package root does not export comfy_entrypoint")
         self.assertFalse(hasattr(root, "NODE_CLASS_MAPPINGS"))
         self.assertIsInstance(asyncio.run(entrypoint()), ComfyExtension)
-
-
-class BridgeBoundary(unittest.TestCase):
-    """What the bridge carries, and what it refuses to carry quietly."""
-
-    @staticmethod
-    def _fake(**attributes):
-        base = {
-            "INPUT_TYPES": classmethod(lambda cls: {"required": {}}),
-            "RETURN_TYPES": ("INT",),
-            "FUNCTION": "run",
-            "CATEGORY": "Test/Bridge",
-            "run": lambda self, **kwargs: (0,),
-        }
-        return type("FakeNode", (), base | attributes)
-
-    def test_every_legacy_feature_survives_the_round_trip(self):
-        class Sample:
-            @classmethod
-            def INPUT_TYPES(cls):
-                return {
-                    "required": {
-                        "count": ("INT", {"default": 3, "min": 0, "max": 9, "step": 1, "tooltip": "how many"}),
-                        "rate": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01}),
-                        "text": ("STRING", {"default": "motion", "multiline": True}),
-                        "flag": ("BOOLEAN", {"default": True}),
-                        "pick": (["a", "b"], {"default": "b"}),
-                        "custom": ("FLOWHMR_MOTION",),
-                        "anything": ("*", {"tooltip": "wire anything"}),
-                    },
-                    "optional": {"tail": ("IMAGE",)},
-                }
-
-            RETURN_TYPES = ("INT", "FLOWHMR_MOTION")
-            RETURN_NAMES = ("count", "motion")
-            FUNCTION = "run"
-            CATEGORY = "Test/Bridge"
-
-            def run(self, **kwargs):
-                return (kwargs["count"], None)
-
-        self.assertEqual(V3.legacy_view(V3.as_comfy_node(Sample, "Bridge Sample")), {
-            "display": "Bridge Sample",
-            "category": "Test/Bridge",
-            "output_node": False,
-            "return_types": ["INT", "FLOWHMR_MOTION"],
-            "return_names": ["count", "motion"],
-            "input_order": [["count", "rate", "text", "flag", "pick", "custom", "anything"], ["tail"]],
-            "inputs": {
-                "count": ["INT", {"default": 3, "min": 0, "max": 9, "step": 1, "tooltip": "how many"}],
-                "rate": ["FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01}],
-                "text": ["STRING", {"default": "motion", "multiline": True}],
-                "flag": ["BOOLEAN", {"default": True}],
-                "pick": [["a", "b"], {"default": "b"}],
-                "custom": ["FLOWHMR_MOTION"],
-                "anything": ["*", {"tooltip": "wire anything"}],
-                "tail": ["IMAGE"],
-            },
-            "hidden": [],
-        })
-
-    def test_execute_returns_a_node_output(self):
-        node = V3.as_comfy_node(self._fake())
-        self.assertEqual(node.execute(count=7).args, (0,))
-
-    def test_a_ui_return_becomes_a_node_output(self):
-        def run(self, **kwargs):
-            return {"ui": {"text": ["done"]}, "result": (1,)}
-
-        node = V3.as_comfy_node(self._fake(run=run))
-        output = node.execute()
-        self.assertEqual(output.args, (1,))
-        self.assertEqual(output.ui, {"text": ["done"]})
-
-    def test_declared_hidden_reaches_the_function(self):
-        node = V3.as_comfy_node(self._fake(
-            INPUT_TYPES=classmethod(lambda cls: {
-                "required": {},
-                "hidden": {"unique_id": "UNIQUE_ID", "dynprompt": "DYNPROMPT"},
-            }),
-            OUTPUT_NODE=True,
-            run=lambda self, **kwargs: (kwargs["unique_id"],),
-        ))
-        view = V3.legacy_view(node)
-        self.assertTrue(view["output_node"])
-        # PROMPT/EXTRA_PNGINFO are added by finalize() for every output node and
-        # are not part of what a legacy class declared.
-        self.assertEqual(view["hidden"], ["UNIQUE_ID", "DYNPROMPT"])
-        node.hidden = types.SimpleNamespace(unique_id="7", dynprompt={})
-        self.assertEqual(node.execute().args, ("7",))
-
-    def test_input_list_and_output_list_flags(self):
-        node = V3.as_comfy_node(self._fake(INPUT_IS_LIST=True, OUTPUT_IS_LIST=(True,)))
-        schema = node.GET_SCHEMA()
-        self.assertTrue(schema.is_input_list)
-        self.assertTrue(schema.outputs[0].is_output_list)
-
-    def test_validate_and_fingerprint_hooks(self):
-        node = V3.as_comfy_node(self._fake(
-            VALIDATE_INPUTS=classmethod(lambda cls, count: "count must be smaller" if count > 9 else True),
-            IS_CHANGED=staticmethod(lambda count: count * 2),
-        ))
-        self.assertEqual(node.validate_inputs(count=10), "count must be smaller")
-        self.assertTrue(node.validate_inputs(count=1))
-        self.assertEqual(node.fingerprint_inputs(count=3), 6)
-
-    def test_unknown_option_is_refused(self):
-        node = V3.as_comfy_node(self._fake(INPUT_TYPES=classmethod(lambda cls: {
-            "required": {"seed": ("INT", {"control_after_generate": True})},
-        })))
-        with self.assertRaisesRegex(ValueError, "no option"):
-            node.define_schema()
-
-    def test_unknown_section_is_refused(self):
-        node = V3.as_comfy_node(self._fake(INPUT_TYPES=classmethod(lambda cls: {
-            "required": {}, "dynamic": {},
-        })))
-        with self.assertRaisesRegex(ValueError, "section"):
-            node.define_schema()
-
-    def test_unknown_type_is_refused(self):
-        node = V3.as_comfy_node(self._fake(INPUT_TYPES=classmethod(lambda cls: {
-            "required": {"thing": (42, {})},
-        })))
-        with self.assertRaisesRegex(ValueError, "neither a name nor a list"):
-            node.define_schema()
-
-    def test_a_pair_with_three_items_is_refused(self):
-        node = V3.as_comfy_node(self._fake(INPUT_TYPES=classmethod(lambda cls: {
-            "required": {"thing": ("INT", {}, "extra")},
-        })))
-        with self.assertRaisesRegex(ValueError, "two items"):
-            node.define_schema()
-
-    def test_a_socket_option_is_refused(self):
-        node = V3.as_comfy_node(self._fake(INPUT_TYPES=classmethod(lambda cls: {
-            "required": {"image": ("IMAGE", {"default": 0})},
-        })))
-        with self.assertRaisesRegex(ValueError, "socket"):
-            node.define_schema()
-
-    def test_unknown_hidden_is_refused(self):
-        node = V3.as_comfy_node(self._fake(INPUT_TYPES=classmethod(lambda cls: {
-            "required": {}, "hidden": {"uid": "NOT_A_HIDDEN"},
-        })))
-        with self.assertRaisesRegex(ValueError, "Hidden member"):
-            node.define_schema()
-
-    def test_return_name_count_must_match(self):
-        node = V3.as_comfy_node(self._fake(RETURN_NAMES=("a", "b")))
-        with self.assertRaisesRegex(ValueError, "RETURN_NAMES"):
-            node.define_schema()
-
-    def test_output_list_count_must_match(self):
-        node = V3.as_comfy_node(self._fake(OUTPUT_IS_LIST=(True, False)))
-        with self.assertRaisesRegex(ValueError, "OUTPUT_IS_LIST"):
-            node.define_schema()
-
-    def test_a_class_without_a_function_is_refused(self):
-        with self.assertRaisesRegex(TypeError, "FUNCTION"):
-            V3.as_comfy_node(self._fake(FUNCTION=None))
-        with self.assertRaisesRegex(TypeError, "FUNCTION"):
-            V3.as_comfy_node(self._fake(FUNCTION="missing"))
 
 
 if __name__ == "__main__":

@@ -38,6 +38,8 @@ PLATFORM_OUTPUTS = {
 
 comfy_stub.install(ROOT)
 
+import schema_view  # noqa: E402 - install() puts comfy_api on the path
+
 spec = importlib.util.spec_from_file_location(
     "ysc_flowhmr", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
 package = importlib.util.module_from_spec(spec)
@@ -51,7 +53,7 @@ for stale in ("ysc_flowhmr.nodes", "ysc_flowhmr.flowhmr_core"):
 
 NODES = importlib.import_module("ysc_flowhmr.nodes")
 MAPPINGS = {cls.GET_SCHEMA().node_id: cls for cls in NODES.node_classes()}
-VIEWS = {name: NODES.legacy_view(cls) for name, cls in MAPPINGS.items()}
+VIEWS = {name: schema_view.v1_form(cls) for name, cls in MAPPINGS.items()}
 
 
 def _input_types(view):
@@ -171,13 +173,9 @@ class WorkflowContract(unittest.TestCase):
 
     def test_every_node_has_a_callable(self):
         for class_type, cls in MAPPINGS.items():
-            function = getattr(cls, "V1_FUNCTION", None)
             with self.subTest(cls=class_type):
                 self.assertTrue(callable(getattr(cls, "execute", None)),
                                 class_type + " has no entry point")
-                if function is not None:
-                    self.assertTrue(callable(getattr(cls.V1_CLASS, function, None)),
-                                    class_type + " bridges " + function + ", which the class does not have")
 
 
 if __name__ == "__main__":

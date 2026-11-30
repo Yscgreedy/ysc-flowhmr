@@ -7,6 +7,8 @@ import folder_paths
 import numpy as np
 import torch
 
+from comfy_api.latest import io
+
 from ..flowhmr_core import paths as core_paths
 from ..flowhmr_core import sources
 from ..flowhmr_core import static_check
@@ -23,33 +25,45 @@ from . import _cache, _support
 CATEGORY = "YSC/FlowHMR/Perception"
 SELECTION = ("largest", "highest_score", "first")
 
+YOLOX = io.Custom("FLOWHMR_YOLOX")
+DETECTIONS = io.Custom("FLOWHMR_DETECTIONS")
+BOXES = io.Custom("FLOWHMR_BOXES")
+SAM3D = io.Custom("FLOWHMR_SAM3D")
+INTRINSICS = io.Custom("FLOWHMR_INTRINSICS")
+CAMERA = io.Custom("FLOWHMR_CAMERA")
+FEATURE = io.Custom("FLOWHMR_FEATURE")
+TENSOR = io.Custom("TENSOR")
 
-class YOLOXLoader:
+
+class YOLOXLoader(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "checkpoint": (_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.YOLOX_CKPT),),
-                "device": (list(_support.DEVICES), {"default": "auto"}),
-                "bn_mode": (["running", "batch"], {"default": "running",
-                                                   "tooltip": "running: the checkpoint's own BatchNorm statistics (correct and faster). batch: normalize per batch, only for mismatched checkpoints."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="YOLOXLoader",
+            display_name="YOLOX-L Loader",
+            category=CATEGORY,
+            inputs=[
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.YOLOX_CKPT)),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
+                io.Combo.Input("bn_mode", options=["running", "batch"], default="running",
+                               tooltip="running: the checkpoint's own BatchNorm statistics (correct and faster). batch: normalize per batch, only for mismatched checkpoints."),
+            ],
+            outputs=[
+                YOLOX.Output("detector"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_YOLOX",)
-    RETURN_NAMES = ("detector",)
-    FUNCTION = "load"
-    CATEGORY = CATEGORY
-
-    def load(self, checkpoint, device, bn_mode):
+    @classmethod
+    def execute(cls, checkpoint, device, bn_mode) -> io.NodeOutput:
         path = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.YOLOX_CKPT)
         path = _support.require(path, f"yolox_l.pth not found under models/{core_paths.FOLDER_PERCEPTION}")
         target = _support.torch_device(device)
         key = ("yolox", os.path.abspath(path), str(target), bn_mode)
         cached = _cache.get(key)
         if cached is not None:
-            return (cached,)
-        return (_cache.put(key, yolo.load_yolox_l(path, device=target, bn_mode=bn_mode)),)
+            return io.NodeOutput(cached)
+        return io.NodeOutput(_cache.put(key, yolo.load_yolox_l(path, device=target, bn_mode=bn_mode)))
 
 
 def _detect_all(detector, image, score_threshold, iou_threshold, input_size):
@@ -66,52 +80,59 @@ def _detect_all(detector, image, score_threshold, iou_threshold, input_size):
     return results
 
 
-class FlowHMRPersonDetections:
+class FlowHMRPersonDetections(io.ComfyNode):
     """Every person box per frame, for the tracker rather than a single pick."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "detector": ("FLOWHMR_YOLOX",),
-                "image": ("IMAGE",),
-                "score_threshold": ("FLOAT", {"default": 0.35, "min": 0.01, "max": 1.0, "step": 0.01}),
-                "iou_threshold": ("FLOAT", {"default": 0.45, "min": 0.01, "max": 1.0, "step": 0.01}),
-                "input_size": ("INT", {"default": 640, "min": 320, "max": 1280, "step": 32}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRPersonDetections",
+            display_name="Person Detections (All)",
+            category=CATEGORY,
+            inputs=[
+                YOLOX.Input("detector"),
+                io.Image.Input("image"),
+                io.Float.Input("score_threshold", default=0.35, min=0.01, max=1.0, step=0.01),
+                io.Float.Input("iou_threshold", default=0.45, min=0.01, max=1.0, step=0.01),
+                io.Int.Input("input_size", default=640, min=320, max=1280, step=32),
+            ],
+            outputs=[
+                DETECTIONS.Output("detections"),
+                io.String.Output("counts"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_DETECTIONS", "STRING")
-    RETURN_NAMES = ("detections", "counts")
-    FUNCTION = "detect"
-    CATEGORY = CATEGORY
-
-    def detect(self, detector, image, score_threshold, iou_threshold, input_size):
+    @classmethod
+    def execute(cls, detector, image, score_threshold, iou_threshold, input_size) -> io.NodeOutput:
         results = _detect_all(detector, image, score_threshold, iou_threshold, input_size)
         counts = [int(result["boxes"].shape[0]) for result in results]
-        return (results, " ".join(str(count) for count in counts))
+        return io.NodeOutput(results, " ".join(str(count) for count in counts))
 
 
-class PersonDetector:
+class PersonDetector(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "detector": ("FLOWHMR_YOLOX",),
-                "image": ("IMAGE",),
-                "score_threshold": ("FLOAT", {"default": 0.35, "min": 0.01, "max": 1.0, "step": 0.01}),
-                "iou_threshold": ("FLOAT", {"default": 0.45, "min": 0.01, "max": 1.0, "step": 0.01}),
-                "select": (list(SELECTION), {"default": "largest"}),
-                "input_size": ("INT", {"default": 640, "min": 320, "max": 1280, "step": 32}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="PersonDetector",
+            display_name="Person Detector (YOLOX-L)",
+            category=CATEGORY,
+            inputs=[
+                YOLOX.Input("detector"),
+                io.Image.Input("image"),
+                io.Float.Input("score_threshold", default=0.35, min=0.01, max=1.0, step=0.01),
+                io.Float.Input("iou_threshold", default=0.45, min=0.01, max=1.0, step=0.01),
+                io.Combo.Input("select", options=list(SELECTION), default="largest"),
+                io.Int.Input("input_size", default=640, min=320, max=1280, step=32),
+            ],
+            outputs=[
+                BOXES.Output("boxes"),
+                io.String.Output("detections_json"),
+                io.Int.Output("frame_count"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_BOXES", "STRING", "INT")
-    RETURN_NAMES = ("boxes", "detections_json", "frame_count")
-    FUNCTION = "detect"
-    CATEGORY = CATEGORY
-
-    def detect(self, detector, image, score_threshold, iou_threshold, select, input_size):
+    @classmethod
+    def execute(cls, detector, image, score_threshold, iou_threshold, select, input_size) -> io.NodeOutput:
         results = _detect_all(detector, image, score_threshold, iou_threshold, input_size)
         height, width = image.shape[1], image.shape[2]
         selected, summary = [], []
@@ -130,85 +151,94 @@ class PersonDetector:
             else:
                 pick = 0
             selected.append(boxes[pick].tolist())
-        return (torch.tensor(selected, dtype=torch.float32), json.dumps(summary), len(selected))
+        return io.NodeOutput(torch.tensor(selected, dtype=torch.float32), json.dumps(summary), len(selected))
 
 
-class FlowHMRManualBoxes:
+class FlowHMRManualBoxes(io.ComfyNode):
     """Hand-specified person box, for clips where the detector is not wanted."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "frame_count": ("INT", {"default": 1, "min": 1, "max": 4096, "step": 1}),
-                "x1": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "y1": ("FLOAT", {"default": 0.05, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "x2": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "y2": ("FLOAT", {"default": 0.98, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "width": ("INT", {"default": 640, "min": 16, "max": 8192, "step": 1}),
-                "height": ("INT", {"default": 640, "min": 16, "max": 8192, "step": 1}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRManualBoxes",
+            display_name="Manual Person Box",
+            category=CATEGORY,
+            inputs=[
+                io.Int.Input("frame_count", default=1, min=1, max=4096, step=1),
+                io.Float.Input("x1", default=0.25, min=0.0, max=1.0, step=0.01),
+                io.Float.Input("y1", default=0.05, min=0.0, max=1.0, step=0.01),
+                io.Float.Input("x2", default=0.75, min=0.0, max=1.0, step=0.01),
+                io.Float.Input("y2", default=0.98, min=0.0, max=1.0, step=0.01),
+                io.Int.Input("width", default=640, min=16, max=8192, step=1),
+                io.Int.Input("height", default=640, min=16, max=8192, step=1),
+            ],
+            outputs=[
+                BOXES.Output("boxes"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_BOXES",)
-    RETURN_NAMES = ("boxes",)
-    FUNCTION = "build"
-    CATEGORY = CATEGORY
-
-    def build(self, frame_count, x1, y1, x2, y2, width, height):
+    @classmethod
+    def execute(cls, frame_count, x1, y1, x2, y2, width, height) -> io.NodeOutput:
         box = [x1 * width, y1 * height, x2 * width, y2 * height]
-        return (torch.tensor([box] * max(int(frame_count), 1), dtype=torch.float32),)
+        return io.NodeOutput(torch.tensor([box] * max(int(frame_count), 1), dtype=torch.float32))
 
 
-class FlowHMRPersonTracker:
+class FlowHMRPersonTracker(io.ComfyNode):
     """ByteTrack-style association so one person keeps the same box across frames."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "detections": ("FLOWHMR_DETECTIONS",),
-                "high_threshold": ("FLOAT", {"default": 0.5, "min": 0.05, "max": 1.0, "step": 0.01}),
-                "low_threshold": ("FLOAT", {"default": 0.1, "min": 0.01, "max": 0.9, "step": 0.01}),
-                "iou_threshold": ("FLOAT", {"default": 0.3, "min": 0.05, "max": 0.95, "step": 0.01}),
-                "max_age": ("INT", {"default": 30, "min": 1, "max": 300, "step": 1}),
-                "select": (["longest", "highest_score", "index"], {"default": "longest"}),
-                "index": ("INT", {"default": 0, "min": 0, "max": 63, "step": 1}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRPersonTracker",
+            display_name="Person Tracker (ByteTrack)",
+            category=CATEGORY,
+            inputs=[
+                DETECTIONS.Input("detections"),
+                io.Float.Input("high_threshold", default=0.5, min=0.05, max=1.0, step=0.01),
+                io.Float.Input("low_threshold", default=0.1, min=0.01, max=0.9, step=0.01),
+                io.Float.Input("iou_threshold", default=0.3, min=0.05, max=0.95, step=0.01),
+                io.Int.Input("max_age", default=30, min=1, max=300, step=1),
+                io.Combo.Input("select", options=["longest", "highest_score", "index"], default="longest"),
+                io.Int.Input("index", default=0, min=0, max=63, step=1),
+            ],
+            outputs=[
+                BOXES.Output("boxes"),
+                io.Int.Output("track_id"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_BOXES", "INT", "STRING")
-    RETURN_NAMES = ("boxes", "track_id", "report")
-    FUNCTION = "track"
-    CATEGORY = CATEGORY
-
-    def track(self, detections, high_threshold, low_threshold, iou_threshold, max_age, select, index):
+    @classmethod
+    def execute(cls, detections, high_threshold, low_threshold, iou_threshold, max_age, select, index) -> io.NodeOutput:
         tracks = person_tracker.associate(
             detections, high_threshold=high_threshold, low_threshold=low_threshold,
             iou_threshold=iou_threshold, max_age=int(max_age))
         boxes, track_id, report = person_tracker.pick(tracks, len(detections), select, int(index))
-        return (boxes, track_id, json.dumps(report))
+        return io.NodeOutput(boxes, track_id, json.dumps(report))
 
 
-class SAM3DLoader:
+class SAM3DLoader(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "sam3d_source": ("STRING", {"default": "", "multiline": False,
-                                            "tooltip": "Directory containing the sam_3d_body package. Empty uses the bundled third_party/sam-3d-body, then the old FlowHMR checkout."}),
-                "checkpoint": (_support.model_choices(
-                    core_paths.FOLDER_PERCEPTION, f"{core_paths.SAM3D_ROOT}/{core_paths.SAM3D_CKPT}"),),
-                "device": (list(_support.DEVICES), {"default": "auto"}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="SAM3DLoader",
+            display_name="SAM 3D Body Loader",
+            category=CATEGORY,
+            inputs=[
+                io.String.Input("sam3d_source", default="", multiline=False,
+                                tooltip="Directory containing the sam_3d_body package. Empty uses the bundled third_party/sam-3d-body, then the old FlowHMR checkout."),
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(
+                                   core_paths.FOLDER_PERCEPTION, f"{core_paths.SAM3D_ROOT}/{core_paths.SAM3D_CKPT}")),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
+            ],
+            outputs=[
+                SAM3D.Output("sam3d"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_SAM3D",)
-    RETURN_NAMES = ("sam3d",)
-    FUNCTION = "load"
-    CATEGORY = CATEGORY
-
-    def load(self, sam3d_source, checkpoint, device):
+    @classmethod
+    def execute(cls, sam3d_source, checkpoint, device) -> io.NodeOutput:
         source, _ = sources.require("sam3d", sam3d_source)
         root = core_paths.find_dir(core_paths.SAM3D_ROOT, (core_paths.FOLDER_PERCEPTION,))
         canonical = f"{core_paths.SAM3D_ROOT}/{core_paths.SAM3D_CKPT}"
@@ -223,8 +253,8 @@ class SAM3DLoader:
         key = ("sam3d", source, os.path.abspath(ckpt), str(target))
         cached = _cache.get(key)
         if cached is not None:
-            return (cached,)
-        return (_cache.put(key, load_sam3d(source, ckpt, mhr, device=target)),)
+            return io.NodeOutput(cached)
+        return io.NodeOutput(_cache.put(key, load_sam3d(source, ckpt, mhr, device=target)))
 
 
 def _camera_array(image, intrinsics, frames):
@@ -275,30 +305,31 @@ def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offl
                           progress_callback=on_progress)
 
 
-class SAM3DFeatureExtract:
+class SAM3DFeatureExtract(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "sam3d": ("FLOWHMR_SAM3D",),
-                "image": ("IMAGE",),
-                "boxes": ("FLOWHMR_BOXES",),
-                "hand_stride": ([1, 2, 4], {"default": 1,
-                                            "tooltip": "Run the two hand decoders every N frames and interpolate the rest. 2-4 roughly halves to quarters the token cost on long clips."}),
-            },
-            "optional": {
-                "intrinsics": ("FLOWHMR_INTRINSICS",),
-                "offload_after": ("BOOLEAN", {"default": False,
-                                              "tooltip": "Move SAM 3D Body weights back to CPU after extracting tokens."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="SAM3DFeatureExtract",
+            display_name="SAM 3D Body Tokens",
+            category=CATEGORY,
+            inputs=[
+                SAM3D.Input("sam3d"),
+                io.Image.Input("image"),
+                BOXES.Input("boxes"),
+                io.Combo.Input("hand_stride", options=[1, 2, 4], default=1,
+                               tooltip="Run the two hand decoders every N frames and interpolate the rest. 2-4 roughly halves to quarters the token cost on long clips."),
+                INTRINSICS.Input("intrinsics", optional=True),
+                io.Boolean.Input("offload_after", default=False, optional=True,
+                                 tooltip="Move SAM 3D Body weights back to CPU after extracting tokens."),
+            ],
+            outputs=[
+                TENSOR.Output("tokens"),
+                TENSOR.Output("hand_boxes"),
+            ],
+        )
 
-    RETURN_TYPES = ("TENSOR", "TENSOR")
-    RETURN_NAMES = ("tokens", "hand_boxes")
-    FUNCTION = "extract"
-    CATEGORY = CATEGORY
-
-    def extract(self, sam3d, image, boxes, hand_stride, intrinsics=None, offload_after=False):
+    @classmethod
+    def execute(cls, sam3d, image, boxes, hand_stride, intrinsics=None, offload_after=False) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         boxes = _support.boxes_to_xyxy(boxes, width, height).numpy()
@@ -313,10 +344,10 @@ class SAM3DFeatureExtract:
             if offload_after:
                 sam3d.cpu()
                 _support.free_memory()
-        return (result["tokens"], torch.from_numpy(result["hand_boxes"]))
+        return io.NodeOutput(result["tokens"], torch.from_numpy(result["hand_boxes"]))
 
 
-class FlowHMRTokenCache:
+class FlowHMRTokenCache(io.ComfyNode):
     """SAM 3D tokens reused from disk when nothing that shapes them changed.
 
     A second run of the same shot should not spend 18 s and 3.5 GB of weights
@@ -332,30 +363,33 @@ class FlowHMRTokenCache:
     """
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "boxes": ("FLOWHMR_BOXES",),
-                "hand_stride": ([1, 2, 4], {"default": 1,
-                                            "tooltip": "Run the two hand decoders every N frames and interpolate the rest. Part of the key: 1 and 2 give different tokens."}),
-                "cache_key": ("STRING", {"default": "", "multiline": False,
-                                         "tooltip": "Extra salt for the cache. Set it when two different graphs would otherwise share a shot."}),
-            },
-            "optional": {
-                "sam3d": ("FLOWHMR_SAM3D", {"tooltip": "Wire it to compute on a miss. Unwired, a miss fails instead of loading the model."}),
-                "intrinsics": ("FLOWHMR_INTRINSICS",),
-                "offload_after": ("BOOLEAN", {"default": False,
-                                              "tooltip": "Move SAM 3D Body weights back to CPU after computing tokens."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRTokenCache",
+            display_name="FlowHMR Token Cache",
+            category=CATEGORY,
+            inputs=[
+                io.Image.Input("image"),
+                BOXES.Input("boxes"),
+                io.Combo.Input("hand_stride", options=[1, 2, 4], default=1,
+                               tooltip="Run the two hand decoders every N frames and interpolate the rest. Part of the key: 1 and 2 give different tokens."),
+                io.String.Input("cache_key", default="", multiline=False,
+                                tooltip="Extra salt for the cache. Set it when two different graphs would otherwise share a shot."),
+                SAM3D.Input("sam3d", optional=True,
+                            tooltip="Wire it to compute on a miss. Unwired, a miss fails instead of loading the model."),
+                INTRINSICS.Input("intrinsics", optional=True),
+                io.Boolean.Input("offload_after", default=False, optional=True,
+                                 tooltip="Move SAM 3D Body weights back to CPU after computing tokens."),
+            ],
+            outputs=[
+                TENSOR.Output("tokens"),
+                TENSOR.Output("hand_boxes"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("TENSOR", "TENSOR", "STRING")
-    RETURN_NAMES = ("tokens", "hand_boxes", "report")
-    FUNCTION = "extract"
-    CATEGORY = CATEGORY
-
-    def extract(self, image, boxes, hand_stride, cache_key, sam3d=None, intrinsics=None, offload_after=False):
+    @classmethod
+    def execute(cls, image, boxes, hand_stride, cache_key, sam3d=None, intrinsics=None, offload_after=False) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         box_array = _support.boxes_to_xyxy(boxes, width, height).numpy()
@@ -371,11 +405,11 @@ class FlowHMRTokenCache:
                 raise ValueError(f"{stamp} | hit:no | reason:shape-mismatch | {path} holds "
                                  f"{info['frames']} frames, this clip has {len(frames)}: delete it, "
                                  "the next run computes it again")
-            return (payload["tokens"], payload["hand_boxes"],
-                    f"cache hit | {info['file']} ({info['size_kb']} KB) | {info['frames']} frames x "
-                    f"{payload['tokens'].shape[-1]} | hand_stride {hand_stride} | created {info['created']} | "
-                    f"{'sam3d wired but not run' if sam3d is not None else 'no model loaded'}\n"
-                    f"{stamp} | hit:yes | reason:-")
+            return io.NodeOutput(payload["tokens"], payload["hand_boxes"],
+                                 f"cache hit | {info['file']} ({info['size_kb']} KB) | {info['frames']} frames x "
+                                 f"{payload['tokens'].shape[-1]} | hand_stride {hand_stride} | created {info['created']} | "
+                                 f"{'sam3d wired but not run' if sam3d is not None else 'no model loaded'}\n"
+                                 f"{stamp} | hit:yes | reason:-")
         reason = token_files.why_miss(os.path.dirname(path), names)
         if sam3d is None:
             raise FileNotFoundError(
@@ -394,11 +428,11 @@ class FlowHMRTokenCache:
         token_files.save(path, result["tokens"], hand_pairs, names=names)
         pruned = token_files.trim(os.path.dirname(path))
         _support.free_memory()
-        return (result["tokens"], hand_pairs,
-                f"cache miss | computed {len(frames)} frames | wrote {path} | "
-                f"hand_stride {hand_stride}"
-                + (f" | pruned {pruned} old file(s)" if pruned else "")
-                + f"\n{stamp} | hit:no | reason:{reason}")
+        return io.NodeOutput(result["tokens"], hand_pairs,
+                             f"cache miss | computed {len(frames)} frames | wrote {path} | "
+                             f"hand_stride {hand_stride}"
+                             + (f" | pruned {pruned} old file(s)" if pruned else "")
+                             + f"\n{stamp} | hit:no | reason:{reason}")
 
 
 def _checkpoint(sam3d):
@@ -410,25 +444,27 @@ def _checkpoint(sam3d):
     return str(found) if found else ""
 
 
-class FlowHMRBoxFromMask:
+class FlowHMRBoxFromMask(io.ComfyNode):
     """Derive a per-frame person box from a mask or coverage channel."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "mask": ("MASK",),
-                "threshold": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "padding": ("FLOAT", {"default": 0.1, "min": 0.0, "max": 1.0, "step": 0.01}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRBoxFromMask",
+            display_name="Person Box From Mask",
+            category=CATEGORY,
+            inputs=[
+                io.Mask.Input("mask"),
+                io.Float.Input("threshold", default=0.5, min=0.0, max=1.0, step=0.01),
+                io.Float.Input("padding", default=0.1, min=0.0, max=1.0, step=0.01),
+            ],
+            outputs=[
+                BOXES.Output("boxes"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_BOXES",)
-    RETURN_NAMES = ("boxes",)
-    FUNCTION = "build"
-    CATEGORY = CATEGORY
-
-    def build(self, mask, threshold, padding):
+    @classmethod
+    def execute(cls, mask, threshold, padding) -> io.NodeOutput:
         binary = (mask > threshold)
         height, width = binary.shape[-2], binary.shape[-1]
         boxes = []
@@ -444,45 +480,54 @@ class FlowHMRBoxFromMask:
             pad_h = (bottom - top) * padding
             boxes.append([max(0.0, left - pad_w), max(0.0, top - pad_h),
                           min(float(width), right + pad_w), min(float(height), bottom + pad_h)])
-        return (torch.tensor(boxes, dtype=torch.float32),)
+        return io.NodeOutput(torch.tensor(boxes, dtype=torch.float32))
 
 
-class FlowHMRStaticCamera:
+class FlowHMRStaticCamera(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"frame_count": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 1})}}
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRStaticCamera",
+            display_name="Static Camera",
+            category=CATEGORY,
+            inputs=[
+                io.Int.Input("frame_count", default=0, min=0, max=4096, step=1),
+            ],
+            outputs=[
+                CAMERA.Output("camera"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_CAMERA",)
-    RETURN_NAMES = ("camera",)
-    FUNCTION = "build"
-    CATEGORY = CATEGORY
-
-    def build(self, frame_count):
-        return (vggt_adapter.static_camera(max(int(frame_count), 0)),)
+    @classmethod
+    def execute(cls, frame_count) -> io.NodeOutput:
+        return io.NodeOutput(vggt_adapter.static_camera(max(int(frame_count), 0)))
 
 
-class FlowHMRStaticCameraCheck:
+class FlowHMRStaticCameraCheck(io.ComfyNode):
     """Warn when a shot declared fixed actually drifts; upstream re-fits instead."""
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-            },
-            "optional": {
-                "threshold_pct": ("FLOAT", {"default": 1.5, "min": 0.1, "max": 20.0, "step": 0.1,
-                                            "tooltip": "Background drift allowed, as a percentage of the shorter frame side."}),
-                "box": ("FLOWHMR_BOXES", {"tooltip": "Person box; corners inside it are ignored. Without it the outer 10% border is sampled."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRStaticCameraCheck",
+            display_name="Static Camera Check (background motion)",
+            category=CATEGORY,
+            inputs=[
+                io.Image.Input("image"),
+                io.Float.Input("threshold_pct", default=1.5, min=0.1, max=20.0, step=0.1, optional=True,
+                               tooltip="Background drift allowed, as a percentage of the shorter frame side."),
+                BOXES.Input("box", optional=True,
+                            tooltip="Person box; corners inside it are ignored. Without it the outer 10% border is sampled."),
+            ],
+            outputs=[
+                io.Boolean.Output("is_static"),
+                io.Float.Output("shift_p95_px"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("BOOLEAN", "FLOAT", "STRING")
-    RETURN_NAMES = ("is_static", "shift_p95_px", "report")
-    FUNCTION = "check"
-    CATEGORY = CATEGORY
-
-    def check(self, image, threshold_pct=1.5, box=None):
+    @classmethod
+    def execute(cls, image, threshold_pct=1.5, box=None) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         if box is not None:
@@ -495,37 +540,39 @@ class FlowHMRStaticCameraCheck:
                       f"(limit {threshold_pct:.1f}% of {min(height, width)}px), "
                       f"{shift['fraction_moving'] * 100:.0f}% of frames moving: "
                       f"{'static' if shift['is_static'] else 'moving'}")
-        return (shift["is_static"], float(shift["p95_px"]), report)
+        return io.NodeOutput(shift["is_static"], float(shift["p95_px"]), report)
 
 
-class FlowHMRVGGTCamera:
+class FlowHMRVGGTCamera(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "vggt_source": ("STRING", {"default": "", "multiline": False,
-                                           "tooltip": "Directory containing the vggt_omega package. Empty uses the bundled third_party/vggt-omega, then the old FlowHMR checkout."}),
-                "checkpoint": (_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.VGGT_CKPT),),
-                "interval": ("INT", {"default": 1, "min": 1, "max": 32, "step": 1,
-                                     "tooltip": "Run VGGT every N frames. Long clips are sampled more coarsely to stay inside the camera memory budget."}),
-                "resolution": ("INT", {"default": 512, "min": 256, "max": 1024, "step": 16}),
-                "compact": ("BOOLEAN", {"default": True,
-                                        "tooltip": "Keep linear/conv layers in bfloat16 and stage the camera head; needed under ~10 GB."}),
-                "device": (list(_support.DEVICES), {"default": "auto"}),
-            },
-            "optional": {
-                "offload_after": ("BOOLEAN", {"default": False,
-                                              "tooltip": "Move VGGT-Omega weights back to CPU after estimation."}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRVGGTCamera",
+            display_name="VGGT Camera Estimate",
+            category=CATEGORY,
+            inputs=[
+                io.Image.Input("image"),
+                io.String.Input("vggt_source", default="", multiline=False,
+                                tooltip="Directory containing the vggt_omega package. Empty uses the bundled third_party/vggt-omega, then the old FlowHMR checkout."),
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.VGGT_CKPT)),
+                io.Int.Input("interval", default=1, min=1, max=32, step=1,
+                             tooltip="Run VGGT every N frames. Long clips are sampled more coarsely to stay inside the camera memory budget."),
+                io.Int.Input("resolution", default=512, min=256, max=1024, step=16),
+                io.Boolean.Input("compact", default=True,
+                                 tooltip="Keep linear/conv layers in bfloat16 and stage the camera head; needed under ~10 GB."),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
+                io.Boolean.Input("offload_after", default=False, optional=True,
+                                 tooltip="Move VGGT-Omega weights back to CPU after estimation."),
+            ],
+            outputs=[
+                CAMERA.Output("camera"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_CAMERA", "STRING")
-    RETURN_NAMES = ("camera", "report")
-    FUNCTION = "estimate"
-    CATEGORY = CATEGORY
-
-    def estimate(self, image, vggt_source, checkpoint, interval, resolution, compact, device, offload_after=False):
+    @classmethod
+    def execute(cls, image, vggt_source, checkpoint, interval, resolution, compact, device, offload_after=False) -> io.NodeOutput:
         source, _ = sources.require("vggt", vggt_source)
         target = _support.torch_device(device)
         path = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.VGGT_CKPT)
@@ -541,7 +588,7 @@ class FlowHMRVGGTCamera:
                                       offload=offload_after) as job:
                     event = worker_run(job, cancel=worker_interrupted)
                 camera = worker_jobs.vggt_result(event)
-                return (camera, vggt_adapter.camera_report(camera))
+                return io.NodeOutput(camera, vggt_adapter.camera_report(camera))
             except WorkerUnavailable as error:
                 _worker_problem("vggt camera", error)
         model = _cache.get(key) or _cache.put(
@@ -554,40 +601,49 @@ class FlowHMRVGGTCamera:
             if offload_after:
                 model.cpu()
                 _support.free_memory()
-        return (camera, vggt_adapter.camera_report(camera))
+        return io.NodeOutput(camera, vggt_adapter.camera_report(camera))
 
 
-class FlowHMRCameraFeature:
+class FlowHMRCameraFeature(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"camera": ("FLOWHMR_CAMERA",)}}
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRCameraFeature",
+            display_name="Camera To Feature",
+            category=CATEGORY,
+            inputs=[
+                CAMERA.Input("camera"),
+            ],
+            outputs=[
+                TENSOR.Output("camera_R"),
+                io.String.Output("report"),
+            ],
+        )
 
-    RETURN_TYPES = ("TENSOR", "STRING")
-    RETURN_NAMES = ("camera_R", "report")
-    FUNCTION = "encode"
-    CATEGORY = CATEGORY
-
-    def encode(self, camera):
+    @classmethod
+    def execute(cls, camera) -> io.NodeOutput:
         feature, report = vggt_adapter.camera_conditioning(camera)
-        return (feature[None], report)
+        return io.NodeOutput(feature[None], report)
 
 
-class FlowHMRFeatureAssemble:
+class FlowHMRFeatureAssemble(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "tokens": ("TENSOR",),
-                "camera_R": ("TENSOR",),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRFeatureAssemble",
+            display_name="Assemble FlowHMR Feature",
+            category=CATEGORY,
+            inputs=[
+                TENSOR.Input("tokens"),
+                TENSOR.Input("camera_R"),
+            ],
+            outputs=[
+                FEATURE.Output("feature"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_FEATURE",)
-    RETURN_NAMES = ("feature",)
-    FUNCTION = "assemble"
-    CATEGORY = CATEGORY
-
-    def assemble(self, tokens, camera_R):
+    @classmethod
+    def execute(cls, tokens, camera_R) -> io.NodeOutput:
         tokens = tokens.float()
         if tokens.dim() == 3:
             tokens = tokens[0]
@@ -597,27 +653,30 @@ class FlowHMRFeatureAssemble:
             camera = camera.unsqueeze(0)
         if camera.shape[1] != frames:
             raise ValueError(f"camera_R has {camera.shape[1]} frames but tokens have {frames}")
-        return ({"feature": tokens.unsqueeze(0), "camera_R": camera},)
+        return io.NodeOutput({"feature": tokens.unsqueeze(0), "camera_R": camera})
 
 
-class FlowHMRPersonCrop:
+class FlowHMRPersonCrop(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "boxes": ("FLOWHMR_BOXES",),
-                "size": ("INT", {"default": 512, "min": 64, "max": 2048, "step": 32}),
-                "expand": ("FLOAT", {"default": 1.2, "min": 1.0, "max": 3.0, "step": 0.05}),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRPersonCrop",
+            display_name="Person Crop",
+            category=CATEGORY,
+            inputs=[
+                io.Image.Input("image"),
+                BOXES.Input("boxes"),
+                io.Int.Input("size", default=512, min=64, max=2048, step=32),
+                io.Float.Input("expand", default=1.2, min=1.0, max=3.0, step=0.05),
+            ],
+            outputs=[
+                io.Image.Output("crops"),
+                BOXES.Output("crop_boxes"),
+            ],
+        )
 
-    RETURN_TYPES = ("IMAGE", "FLOWHMR_BOXES")
-    RETURN_NAMES = ("crops", "crop_boxes")
-    FUNCTION = "crop"
-    CATEGORY = CATEGORY
-
-    def crop(self, image, boxes, size, expand):
+    @classmethod
+    def execute(cls, image, boxes, size, expand) -> io.NodeOutput:
         height, width = image.shape[1], image.shape[2]
         boxes = _support.boxes_to_xyxy(boxes, width, height)
         crops, used = [], []
@@ -629,40 +688,40 @@ class FlowHMRPersonCrop:
             patch = torch.nn.functional.interpolate(patch, size=(size, size), mode="bilinear", align_corners=False)
             crops.append(patch[0])
             used.append(box)
-        return (torch.stack(crops, dim=0).permute(0, 2, 3, 1), torch.tensor(used, dtype=torch.float32))
+        return io.NodeOutput(torch.stack(crops, dim=0).permute(0, 2, 3, 1), torch.tensor(used, dtype=torch.float32))
 
 
-class FlowHMRIntrinsics:
+class FlowHMRIntrinsics(io.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "mode": (["auto_focal", "fov_degrees"], {"default": "auto_focal"}),
-                "horizontal_fov": ("FLOAT", {"default": 60.0, "min": 5.0, "max": 170.0, "step": 0.5}),
-            },
-            "optional": {
-                "camera": ("FLOWHMR_CAMERA",),
-            },
-        }
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRIntrinsics",
+            display_name="Camera Intrinsics",
+            category=CATEGORY,
+            inputs=[
+                io.Image.Input("image"),
+                io.Combo.Input("mode", options=["auto_focal", "fov_degrees"], default="auto_focal"),
+                io.Float.Input("horizontal_fov", default=60.0, min=5.0, max=170.0, step=0.5),
+                CAMERA.Input("camera", optional=True),
+            ],
+            outputs=[
+                INTRINSICS.Output("intrinsics"),
+            ],
+        )
 
-    RETURN_TYPES = ("FLOWHMR_INTRINSICS",)
-    RETURN_NAMES = ("intrinsics",)
-    FUNCTION = "build"
-    CATEGORY = CATEGORY
-
-    def build(self, image, mode, horizontal_fov, camera=None):
+    @classmethod
+    def execute(cls, image, mode, horizontal_fov, camera=None) -> io.NodeOutput:
         frames = int(image.shape[0])
         # A measured intrinsic is what the model conditions on; the image-based
         # fallbacks below only cover clips without a camera estimate.
         if camera is not None and camera.get("intrinsic") is not None:
             intrinsic = torch.as_tensor(camera["intrinsic"], dtype=torch.float32).reshape(3, 3)
-            return (intrinsic.repeat(frames, 1, 1),)
+            return io.NodeOutput(intrinsic.repeat(frames, 1, 1))
         height, width = image.shape[1], image.shape[2]
         if mode == "auto_focal":
-            return (vggt_adapter.intrinsic_from_image(image[0].permute(2, 0, 1)),)
+            return io.NodeOutput(vggt_adapter.intrinsic_from_image(image[0].permute(2, 0, 1)))
         focal = (width * 0.5) / float(np.tan(np.radians(horizontal_fov) * 0.5))
         matrix = torch.tensor([[focal, 0.0, width / 2.0],
                                [0.0, focal, height / 2.0],
                                [0.0, 0.0, 1.0]], dtype=torch.float32)
-        return (matrix,)
+        return io.NodeOutput(matrix)

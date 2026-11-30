@@ -93,6 +93,10 @@ matplotlib、opencv-python。
 - torch / torchvision / numpy / scipy / einops / PyYAML / Pillow / tqdm 本来就随 ComfyUI 安装，插件不锁版本。
 - **SAM 2.1** 节点额外需要官方 `sam2` 包（与权重 `sam2.1_hiera_small.pt` 一起提供）。
 - `flash_attn` 是可选后端：缺失时 vendored 注意力自动退回 `torch` SDPA，功能不变。
+- 想把区间钉成具体版本、或在独立 venv 里跑，见 `requirements-resolved.txt`（2026-11-30 /
+  python 3.13.11 的解析快照，15 个 wheel / 106 MiB）与 `docs/custom_venv.md`（为什么值得做、
+  用哪套 python、torch 的 cu130 变体怎么装、opencv 与 ComfyUI 的冲突、常见坑）。
+  独立 venv 自担风险：插件只认上面这些区间，不承诺支持某个具体组合。
 
 ## 3 节点（68 个，按类别）
 

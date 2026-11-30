@@ -1,0 +1,51 @@
+# requirements-resolved.txt — requirements.txt 的区间在这台机器上的解析快照
+#
+# 上层约束不改：requirements.txt 的区间才是契约，插件只认它。本文件只是把那些区间
+# 在 2026-11-30 落成一组具体版本，给想用独立 venv 的人一条可复现的安装命令。
+# 插件代码不读这个文件，删掉它不影响任何节点。做法、坑与不承诺的支持见 docs/custom_venv.md。
+#
+# 解析（pip 25.3 / CPython 3.13.11 MSC v.1944 64-bit win_amd64 / PyPI 索引）：
+#   python -m pip install --dry-run --ignore-installed --only-binary=:all: \
+#       --report report.json -r requirements.txt
+# 下载验证：15 个包全部可取 = 15 个 wheel / 0 个 sdist / 111,158,419 字节（≈106 MiB），
+#           只证明"装得上"，不证明某个组合跑得对（见文末"验证的边界"）；临时目录已删。
+#
+# 行格式：<包>==<版本>  # <上层区间> | 解析于 2026-11-30 / python 3.13.11 | 本机 <已装版本>
+# "本机"= 这台 ComfyUI 便携包 + 本仓库测试实际跑的版本，即 requirements.txt 注释里记过的
+# 那套已验证组合。两列不同不是错误：索引在 2025-11 之后又发了新版，而本机那套是唯一被
+# 68 个节点与 gate --all 验过的。要"已验证组合"而非"索引最新"，按本机列装（§4）；要钉
+# 索引最新，用本文件。
+
+# --- 直接依赖（7 行，来自 requirements.txt） ---
+numpy==2.5.5             # numpy>=1.23,<3 | 解析于 2026-11-30 / python 3.13.11 | 本机 2.3.5
+scipy==1.18.1            # scipy>=1.9,<2 | 解析于 2026-11-30 / python 3.13.11 | 本机 1.17.0
+einops==0.8.2            # einops>=0.6,<1 | 解析于 2026-11-30 / python 3.13.11 | 本机 0.8.1
+PyYAML==6.0.4            # PyYAML>=6,<7 | 解析于 2026-11-30 / python 3.13.11 | 本机 6.0.3
+pillow==12.3.0           # Pillow>=9,<13 | 解析于 2026-11-30 / python 3.13.11 | 本机 12.1.0
+opencv-python==4.14.0.94 # opencv-python>=4.6,<5 | 解析于 2026-11-30 / python 3.13.11 | 本机没装这个发行版：cv2 由 opencv-contrib-python-headless 4.13.0.90 提供（同一个 import cv2，不同包名，是 ComfyUI 便携包的选择）
+matplotlib==3.11.2       # matplotlib>=3.5,<4 | 解析于 2026-11-30 / python 3.13.11 | 本机 3.10.8
+
+# --- matplotlib 的传递依赖（8 行；pip 会自己装，列出来是为了整棵树可钉） ---
+contourpy==1.4.0         # ← matplotlib 传入 | 解析于 2026-11-30 / python 3.13.11 | 本机 1.3.3
+cycler==0.12.1           # ← matplotlib 传入 | 解析于 2026-11-30 / python 3.13.11 | 本机 0.12.1（一致）
+fonttools==4.69.1        # ← matplotlib 传入 | 解析于 2026-11-30 / python 3.13.11 | 本机 4.61.1
+kiwisolver==1.5.1        # ← matplotlib 传入 | 解析于 2026-11-30 / python 3.13.11 | 本机 1.4.9
+packaging==26.4          # ← matplotlib 传入 | 解析于 2026-11-30 / python 3.13.11 | 本机 25.0
+pyparsing==3.3.3         # ← matplotlib 传入 | 解析于 2026-11-30 / python 3.13.11 | 本机 3.3.1
+python-dateutil==4.0.0   # ← matplotlib 传入 | 解析于 2026-11-30 / python 3.13.11 | 本机 2.9.0.post0
+tzdata==2026.6           # ← matplotlib 传入 | 解析于 2026-11-30 / python 3.13.11 | 本机 2026.5
+
+# --- 不在本文件里的依赖 ---
+# torch / torchvision / torchaudio：随 ComfyUI 安装，插件不锁。本机是 2.9.1+cu130 /
+# 0.24.1+cu130 / 2.9.1+cu130，来自 https://download.pytorch.org/whl/cu130 的 cp313
+# win_amd64 wheel（torch 1,862,084,212 B ≈ 1.73 GiB，torchvision 8,946,081 B）。
+# 装进 venv 时必须先装它、且必须带 --index-url .../cu130，默认 PyPI 的 torch 是另一个
+# CUDA 变体。见 docs/custom_venv.md §4。
+# sam2：官方无 PyPI 发行版，从 SAM 2 发布页与权重一起装，故不在 requirements 里。
+# flash_attn：可选加速后端，缺失时 vendored 注意力退回 torch SDPA。
+#
+# --- 验证的边界 ---
+# 1. 只验证了"这 15 个 wheel 在 2026-11-30 都能下载"，没有在建好的 venv 里跑过节点。
+# 2. "本机"列才是被 tests/gate.py --all 覆盖过的组合；本文件钉的是索引最新，两者都在
+#    requirements.txt 的区间内，但新版未逐项验证。
+# 3. 解析结果与日期绑定：索引再发新版，本文件不会自己更新。

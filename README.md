@@ -4,7 +4,7 @@
 ![license](https://img.shields.io/badge/license-Apache--2.0-brightgreen)
 ![python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![nodes](https://img.shields.io/badge/nodes-69-lightgrey)
-[![ci](https://github.com/your-github-account/ysc-flowhmr/actions/workflows/ci.yml/badge.svg)](https://github.com/your-github-account/ysc-flowhmr/actions/workflows/ci.yml)
+[![ci](https://github.com/Yscgreedy/ysc-flowhmr/actions/workflows/ci.yml/badge.svg)](https://github.com/Yscgreedy/ysc-flowhmr/actions/workflows/ci.yml)
 
 FlowHMR 视频动捕搬进 ComfyUI：普通视频 → 3D 人体动作 → SMPL-H 参数 / 关节 / GLB。
 上游模型权重由你自己安装，插件只负责读取和推理，没有任何下载、上传或联网代码。
@@ -44,7 +44,7 @@ SMPL-H 蒙皮 → 接触/贴地修正 → 度量 → 导出/预览，全部在�
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/your-github-account/ysc-flowhmr.git
+git clone https://github.com/Yscgreedy/ysc-flowhmr.git
 cd ysc-flowhmr
 pip install -r requirements.txt
 ```

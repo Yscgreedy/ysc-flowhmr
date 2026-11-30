@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: 前置条件与权重放哪
-    url: https://github.com/your-github-account/ysc-flowhmr#2-前置条件
+    url: https://github.com/Yscgreedy/ysc-flowhmr#2-前置条件
     about: 权重目录、源码树、Python 依赖，先看这一节
   - name: 排错
-    url: https://github.com/your-github-account/ysc-flowhmr#8-排错
+    url: https://github.com/Yscgreedy/ysc-flowhmr#8-排错
     about: 显存不够、源码树没找到、导出是空的

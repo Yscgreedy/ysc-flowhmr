@@ -31,9 +31,9 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/your-github-account/ysc-flowhmr"
-Changelog = "https://github.com/your-github-account/ysc-flowhmr/blob/main/CHANGELOG.md"
-Issues = "https://github.com/your-github-account/ysc-flowhmr/issues"
+Repository = "https://github.com/Yscgreedy/ysc-flowhmr"
+Changelog = "https://github.com/Yscgreedy/ysc-flowhmr/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Yscgreedy/ysc-flowhmr/issues"
 
 [tool.comfy]
 # From comfy.org -> Account -> Publisher: the id, not the display name.
@@ -41,4 +41,4 @@ PublisherId = "your-publisher-id"
 DisplayName = "YSC FlowHMR"
 # Icon wants a square PNG/SVG URL the registry can fetch (256x256 or larger).
 # Nothing in examples/ is one; add a real icon and point this at it.
-# Icon = "https://raw.githubusercontent.com/your-github-account/ysc-flowhmr/main/assets/icon.png"
+# Icon = "https://raw.githubusercontent.com/Yscgreedy/ysc-flowhmr/main/assets/icon.png"

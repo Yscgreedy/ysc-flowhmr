@@ -14,9 +14,9 @@ enough VRAM, the GPU lock held for ten minutes) writes the reason into the
 "error" field and exits 0: the gate then skips instead of comparing numbers
 nobody measured.  A bug in this script still exits non-zero.
 
-The GPU is shared with every other job here, so the run takes
-<analysis>/_gpu.lock for its duration (FLOWHMR_GPU_LOCK says where that is) and
-waits up to ten minutes for it.
+The GPU is shared with every other job on the machine, so the run takes a lock
+directory for its duration - FLOWHMR_GPU_LOCK names it, the default sits in the
+system temp dir - and waits up to ten minutes for it.
 """
 
 import argparse
@@ -26,6 +26,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -86,7 +87,7 @@ def _models_root(argument):
 
 def _lock_path():
     override = os.environ.get("FLOWHMR_GPU_LOCK")
-    return Path(override) if override else ROOT.parents[2] / "_analysis" / "_gpu.lock"
+    return Path(override) if override else Path(tempfile.gettempdir()) / "flowhmr_gpu.lock"
 
 
 def _take_lock(path):

@@ -10,9 +10,9 @@ names the property rather than the picture.
 The long shot the plan is checked against is five of the rose shots joined end to
 end.  All 24 are h264 1920x1080 30 fps, so the join is a stream copy:
 
-    cd /d/works/BlenderProject/projects/rose/refs/source/shots
+    cd <shots dir>
     ls shot19a_*.mp4 shot19b_*.mp4 shot19c_*.mp4 shot20_*.mp4 shot21_*.mp4 \
-        | sed "s|^|file 'D:/works/BlenderProject/projects/rose/refs/source/shots/|; s|$|'|" \
+        | sed "s|^|file '<shots dir>/|; s|$|'|" \
         > list.txt
     ffmpeg -f concat -safe 0 -i list.txt -c copy -y joined.mp4
 

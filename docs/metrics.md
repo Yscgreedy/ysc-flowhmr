@@ -208,7 +208,8 @@
 花时间手工量取）。下面是把 `status` 推到 `externally-validated` 的完整做法，按顺序做即可：
 
 1. **选素材**：3 段脚部全程可见的短片——一段行走、一段转身、一段原地踏步。
-   现成候选在 `/d/works/BlenderProject/projects/rose/refs/source/shots`（24 个 mp4，2–3 s，1080×1920 竖屏）。
+   现成候选是任意一组 2–3 s、1080×1920 竖屏的短片——本文量过的那 24 段见
+   `docs/design/fps-normalization.md` §6.3 的取素材办法。
 2. **外部真值 A（首选，不依赖他人实现）**：把同一片段导出 GLB/NPZ → 在 Blender 里取
    "脚部主导顶点"（与本文同一口径：`lbs_weights` 对 7/10/8/11 的和 > 0.5）→ 逐帧读最低点与
    地面系 (x, z) → 手算出滑移序列与穿地深度。此路只需 Blender，不需要第二套算法。

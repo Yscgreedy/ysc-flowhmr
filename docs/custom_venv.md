@@ -29,9 +29,9 @@ torch 的 1.7 GiB 轮子和约 2.7 GB 的解包体积要你自己出一份。
 
 跟宿主同大版本、同位数，否则 torch 的 cp313 轮子装不上：
 
-| 项 | 本机实测值 | 要求 |
+| 项 | 验证过的一组值 | 要求 |
 | --- | --- | --- |
-| 解释器 | `E:\ComfyUI-aki-v3\python\python.exe` | 3.13.x，64-bit |
+| 解释器 | ComfyUI 便携包里的 `python\python.exe` | 3.13.x，64-bit |
 | 版本 | `3.13.11 (MSC v.1944 64-bit AMD64)` | 与 `torch` 轮子的 `cp313` 对齐 |
 | venv 工具 | `python -m venv`（自带）/ `uv 0.12.23`（可选） | 不必装新工具 |
 
@@ -41,20 +41,24 @@ torch 的 1.7 GiB 轮子和约 2.7 GB 的解包体积要你自己出一份。
 ## 4 装：先 torch，再插件依赖
 
 ```bat
-:: 1) 建 venv（路径随你，别建在插件目录里）
-E:\ComfyUI-aki-v3\python\python.exe -m venv E:\venvs\flowhmr
-E:\venvs\flowhmr\Scripts\python.exe -m pip install --upgrade pip
+:: 0) 两处路径换成你的：COMFY 是 ComfyUI 便携包根目录，VENV 是你要建的环境（别建在插件目录里）
+set COMFY=D:\ComfyUI
+set VENV=D:\venvs\flowhmr
+
+:: 1) 建 venv
+%COMFY%\python\python.exe -m venv %VENV%
+%VENV%\Scripts\python.exe -m pip install --upgrade pip
 
 :: 2) torch 三件套：必须带 --index-url，PyPI 上没有 +cu130 这个本地版本号
-E:\venvs\flowhmr\Scripts\python.exe -m pip install ^
+%VENV%\Scripts\python.exe -m pip install ^
   torch==2.9.1+cu130 torchvision==0.24.1+cu130 torchaudio==2.9.1+cu130 ^
   --index-url https://download.pytorch.org/whl/cu130
 
-:: 3) 插件依赖，二选一
+:: 3) 插件依赖，二选一（在插件目录里跑）
 ::    a. 钉具体版本（本次解析快照）
-E:\venvs\flowhmr\Scripts\python.exe -m pip install -r requirements-resolved.txt
+%VENV%\Scripts\python.exe -m pip install -r requirements-resolved.txt
 ::    b. 只要区间
-E:\venvs\flowhmr\Scripts\python.exe -m pip install -r requirements.txt
+%VENV%\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 两个 `-r` 的差别：
@@ -66,9 +70,9 @@ E:\venvs\flowhmr\Scripts\python.exe -m pip install -r requirements.txt
 验证装对了（三条都要过）：
 
 ```bat
-E:\venvs\flowhmr\Scripts\python.exe -c "import sys;print(sys.version)"
-E:\venvs\flowhmr\Scripts\python.exe -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-E:\venvs\flowhmr\Scripts\python.exe -c "import numpy,scipy,einops,yaml,PIL,cv2,matplotlib;print(numpy.__version__,scipy.__version__,cv2.__version__)"
+%VENV%\Scripts\python.exe -c "import sys;print(sys.version)"
+%VENV%\Scripts\python.exe -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+%VENV%\Scripts\python.exe -c "import numpy,scipy,einops,yaml,PIL,cv2,matplotlib;print(numpy.__version__,scipy.__version__,cv2.__version__)"
 ```
 
 第二条必须打印 `2.9.1+cu130 13.0 True <你的显卡名>`。打印 `None` / `False` 就是拿错了
@@ -82,11 +86,11 @@ requirements 里，见 §6.5。）
 ComfyUI 是普通 Python 程序，**用 venv 的解释器启动它就是指向 venv**：
 
 ```bat
-cd /d E:\ComfyUI-aki-v3\ComfyUI
-E:\venvs\flowhmr\Scripts\python.exe main.py --listen 127.0.0.1 --port 8188
+cd /d %COMFY%\ComfyUI
+%VENV%\Scripts\python.exe main.py --listen 127.0.0.1 --port 8188
 ```
 
-- 绘图启动器：把「Python/解释器路径」那一项改成 `E:\venvs\flowhmr\Scripts\python.exe`，
+- 绘图启动器：把「Python/解释器路径」那一项改成 `%VENV%\Scripts\python.exe`，
   工作目录仍指向 `ComfyUI\`；启动器自带的依赖检查可能报"缺包"，忽略即可。
 - 不要用 `PYTHONPATH` 或 `--system-site-packages` 把两套环境拼起来（§6.3）。
 - 自定义节点、权重目录、`output/` 都不变：它们相对 ComfyUI 根目录，跟哪个解释器无关。

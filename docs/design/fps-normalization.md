@@ -375,7 +375,7 @@ def retime_motion(motion: dict, target_fps: float) -> dict:
 
 ```bash
 # 底料：全 24 段都是 30 fps；用 shot01（89 帧 / 2.9667 s）
-SRC=/d/works/BlenderProject/projects/rose/refs/source/shots/shot01_000.000-002.967.mp4
+SRC=<素材目录>/shot01_000.000-002.967.mp4
 OUT=/tmp/fpsfix && mkdir -p "$OUT" && cd "$OUT"
 
 # 30 fps 基准（直接是源片，或用 fps=30 归一化后的副本）
@@ -471,7 +471,7 @@ vfr.mp4   30/1,650/29,2.900000,65
 ```bash
 # 1) 三档素材与 ffprobe（§6.3，已跑）
 # 2) 度量的解析用例（24 条，0.15 s，无 GPU）
-cd ComfyUI/custom_nodes/ysc-flowhmr && /e/ComfyUI-aki-v3/python/python.exe \
+cd ComfyUI/custom_nodes/ysc-flowhmr && python \
    -m unittest discover -s tests -p "test_metrics_analytic.py"     # Ran 24 tests ... OK
 
 # 3) §1.2 的偏差表（同一条 1 m/s 匀速滑移 / c·t³/6 轨迹，used_fps 取 30）

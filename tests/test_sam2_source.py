@@ -13,7 +13,7 @@ it (a *.jpg glob plus an OpenCV decode) and answers with a chroma threshold
 instead of weights, so these checks measure the frame path and nothing else.
 
     python tests/test_sam2_source.py            # what discover runs
-    python tests/test_sam2_source.py measure    # the same two paths on a real clip
+    python tests/test_sam2_source.py measure CLIP.mp4   # the same two paths on a real clip
 """
 
 import importlib
@@ -318,8 +318,8 @@ def measure(video, count=48):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "measure":
-        measure(sys.argv[2] if len(sys.argv) > 2
-                else "D:/works/BlenderProject/projects/rose/refs/source/shots/"
-                     "shot01_000.000-002.967.mp4")
+        if len(sys.argv) < 3:
+            sys.exit("usage: python tests/test_sam2_source.py measure <clip.mp4>")
+        measure(sys.argv[2])
     else:
         unittest.main()

@@ -33,6 +33,8 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,7 +48,10 @@ import comfy_stub
 import gate
 
 ROOT = Path(__file__).resolve().parents[1]
-BLENDER = Path("C:/Program Files/Blender Foundation/Blender 5.3/blender.exe")
+BLENDER = Path(os.environ["FLOWHMR_BLENDER"]) if os.environ.get("FLOWHMR_BLENDER") \
+    else Path(shutil.which("blender") or "")
+NO_BLENDER = f"no Blender at {BLENDER}" if BLENDER.name \
+    else "no Blender: set FLOWHMR_BLENDER to the executable"
 BODY_FILES = ("flowhmr_body/smplh/neutral/model.npz", "flowhmr_body/smplh/SMPLH_NEUTRAL.npz")
 NO_BODY = "neutral SMPL-H model not found: set FLOWHMR_MODELS_ROOT to the models folder"
 
@@ -409,7 +414,7 @@ out.write_text(json.dumps(facts))
 
 
 @unittest.skipIf(BODY is None, NO_BODY)
-@unittest.skipUnless(BLENDER.is_file(), f"no Blender at {BLENDER}")
+@unittest.skipUnless(BLENDER.is_file(), NO_BLENDER)
 class BlenderRigTest(unittest.TestCase):
     """The GLB has to import as a rig, not as loose empties and a static mesh."""
 

@@ -64,7 +64,7 @@ smpl = importlib.import_module("ysc_flowhmr.flowhmr_core.smpl")
 geometry = importlib.import_module("ysc_flowhmr.flowhmr_core.geometry")
 
 BODY_FILES = ("flowhmr_body/smplh/neutral/model.npz", "flowhmr_body/smplh/SMPLH_NEUTRAL.npz")
-OUTPUT_DIR = Path(os.environ.get("FLOWHMR_OUTPUT_DIR", r"E:/ComfyUI-aki-v3/ComfyUI/output/flowhmr"))
+OUTPUT_DIR = Path(os.environ.get("FLOWHMR_OUTPUT_DIR") or ROOT.parents[1] / "output" / "flowhmr")
 
 
 def _body_file():

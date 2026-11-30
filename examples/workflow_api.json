@@ -19,7 +19,7 @@
   "4": {
     "class_type": "SAM3DLoader",
     "inputs": {
-      "sam3d_source": "D:/FlowHMR/third_party/sam-3d-body",
+      "sam3d_source": "",
       "checkpoint": "model.ckpt",
       "device": "auto"
     }
@@ -125,7 +125,7 @@
       "motion": ["23", 0],
       "image": ["5", 0],
       "hand_boxes": ["8", 1],
-      "hamer_source": "D:/FlowHMR/third_party/hamer_inference",
+      "hamer_source": "",
       "checkpoint": "hamer.ckpt",
       "stride": 1,
       "batch_size": 8,

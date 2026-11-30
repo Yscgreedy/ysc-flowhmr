@@ -7,7 +7,7 @@ FlowHMR 视频动捕搬进 ComfyUI：普通视频 → 3D 人体动作 → SMPL-H
 
 - 1 简介
 - 2 前置条件 — 2.1 权重放哪 / 2.2 第三方源码树 / 2.3 Python 依赖
-- 3 节点（68 个，按类别）
+- 3 节点（69 个，按类别）
 - 4 用法 — 4.1 最短可用链路 / 4.2 人员跟踪 / 4.3 SAM 2.1 交叉遮挡 / 4.4 躯干优化 /
   4.5 手指精修 / 4.6 接触修正、贴地与度量 / 4.7 导出与骨骼名映射 / 4.8 离线迭代与 token 复用
 - 5 显存与运行效率 — 5.1 显存策略 / 5.2 批处理边界 / 5.3 hand_stride / 5.4 16 帧全链路实测
@@ -98,17 +98,16 @@ matplotlib、opencv-python。
   用哪套 python、torch 的 cu130 变体怎么装、opencv 与 ComfyUI 的冲突、常见坑）。
   独立 venv 自担风险：插件只认上面这些区间，不承诺支持某个具体组合。
 
-## 3 节点（68 个，按类别）
+## 3 节点（69 个，按类别）
 
 菜单位置：`YSC > FlowHMR > 类别`。插件目录名 `ysc-flowhmr`，和 `ysc-dlss5-pro`、
 `ysc-kimodo`、`ysc-motion-bricks`、`ysc-hi3dv1` 统一归在 `YSC` 下。
 
-节点名与代码里的 `NODE_DISPLAY_NAME_MAPPINGS` 逐字一致；括号里的 key 是 `NODE_CLASS_MAPPINGS`
-的键（也就是 `class_type`，工作流 JSON 与 API 里用的是它）。
+节点名来自各节点的 `io.Schema(display_name=...)`；括号里的 key 是 `node_id`
+（也就是 `class_type`，工作流 JSON 与 API 里用的是它）。
 
-计数方法：统计各 `nodes/*.py` 的 `NODE_CLASS_MAPPINGS` 键数，即 `ast.ClassDef` 且类体里带
-`FUNCTION = ...` 的类（`nodes/__init__.py` 遍历 12 个模块把它们收进 `NODE_CLASS_MAPPINGS`，
-与 `NODE_DISPLAY_NAME_MAPPINGS` 的 68 条逐键对应）。逐模块实测：
+计数方法：`nodes/__init__.py` 遍历 12 个模块，收集所有 `io.ComfyNode` 子类，由 `comfy_entrypoint()`
+交给 ComfyUI；每个节点的 `define_schema()` 是签名、显示名与类别的唯一来源。实测 69 个。逐模块：
 
 | 模块 | 节点数 | 菜单类别（`CATEGORY`） |
 | --- | --- | --- |
@@ -117,7 +116,7 @@ matplotlib、opencv-python。
 | `segmentation.py` | 4 | Perception 3 + Visualize 1 |
 | `motion.py` | 10 | Motion |
 | `body.py` | 4 | Body |
-| `postprocess.py` | 9 | Postprocess |
+| `postprocess.py` | 10 | Postprocess |
 | `contact.py` | 1 | Postprocess |
 | `sole.py` | 1 | Postprocess |
 | `exporting.py` | 7 | Export |
@@ -189,7 +188,7 @@ Visualize = `visualize.py` 4 + `FlowHMRMaskOverlay` 1（5）。
 | Motion Body Shape `(FlowHMRMotionBodyShape)` | 输出 betas 与身高提示 | `motion` → `betas` `height_hint` `report` |
 | Joint Selector `(FlowHMRJointSelector)` | 按名字挑关节子集 | `joints` `names` → `selected` `resolved` |
 
-### 3.5 Postprocess（11 = `postprocess.py` 9 + `contact.py` 1 + `sole.py` 1）
+### 3.5 Postprocess（12 = `postprocess.py` 10 + `contact.py` 1 + `sole.py` 1）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
@@ -203,7 +202,8 @@ Visualize = `visualize.py` 4 + `FlowHMRMaskOverlay` 1（5）。
 | Motion Resample `(FlowHMRMotionResample)` | 改 motion 帧数 | `motion` `frames` → `motion` |
 | Motion Blend `(FlowHMRMotionBlend)` | 两段动作按 alpha 混合 | `motion_a` `motion_b` `alpha` → `motion` |
 | Motion Trim `(FlowHMRMotionTrim)` | 截取一段 | `motion` `start` `length` → `motion` |
-| Motion Concat `(FlowHMRMotionConcat)` | 首尾拼接，可选过渡帧与根对齐 | `motion_a` `motion_b`，可选 `blend_frames` `align_root` → `motion` |
+| Motion Concat `(FlowHMRMotionConcat)` | 拼接 2–8 段：可选过渡帧、根对齐、重叠接缝；记录每段在合成时间轴上的位置 | `motion_a` `motion_b`，可选 `segments` `take_id` `motion_c`…`motion_h` `blend_frames` `align_root` `segment_policy` `seam_blend` → `motion`（附 `take_id` / `segment_index` / `segment_bounds`） |
+| Motion Segment Table `(FlowHMRMotionSegments)` | 逐段与整段各出一行度量（slip / penetration / jitter），用来判断接缝是否比段内更贵；只读度量，不改 motion | `motion` `body` → `report` |
 
 ### 3.6 Metrics（2）
 

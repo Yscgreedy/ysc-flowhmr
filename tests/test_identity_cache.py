@@ -15,6 +15,7 @@ import importlib.util
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -80,6 +81,8 @@ identity, tokens, perception = _bootstrap()
 
 PROBE = "test.probe"
 HEXES = set("0123456789abcdef")
+# What the release before this one wrote: no schema_version, no key, no build.
+LEGACY_KEYS = ("created", "fps", "frames", "hand_boxes", "source", "tokens")
 
 
 def _frames(count=4, size=16):
@@ -108,6 +111,23 @@ def _camera(count):
 def _names(count=4, *, hand_stride=1, salt=""):
     """The key of the default clip, the way the node asks for it: no checkpoint wired."""
     return tokens.keys(_frames(count), _boxes(count), _camera(count), "", hand_stride, salt)
+
+
+def _tokens(frames=4):
+    return torch.arange(frames * tokens.FEATURE_DIM, dtype=torch.float32).reshape(frames, tokens.FEATURE_DIM)
+
+
+def _previous_release_file(path, frames=4):
+    """Exactly what the release before this one wrote: six members, no provenance."""
+    with open(path, "wb") as handle:
+        np.savez(handle,
+                 tokens=_tokens(frames).numpy(),
+                 hand_boxes=np.zeros((frames, 2, 4), dtype=np.float32),
+                 frames=np.int64(frames),
+                 fps=np.float32(30.0),
+                 source=np.array("sam3d"),
+                 created=np.array("2026-11-23T16:39:09"))
+    return Path(path)
 
 
 class Register(unittest.TestCase):
@@ -192,45 +212,31 @@ class Files(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _tokens(self, frames=4):
-        return torch.arange(frames * tokens.FEATURE_DIM, dtype=torch.float32).reshape(frames, tokens.FEATURE_DIM)
-
-    def _previous_release_file(self, path, frames=4):
-        """Exactly what the release before this one wrote: six members, no provenance."""
-        with open(path, "wb") as handle:
-            np.savez(handle,
-                     tokens=self._tokens(frames).numpy(),
-                     hand_boxes=np.zeros((frames, 2, 4), dtype=np.float32),
-                     frames=np.int64(frames),
-                     fps=np.float32(30.0),
-                     source=np.array("sam3d"),
-                     created=np.array("2026-11-23T16:39:09"))
-
     def test_a_saved_file_records_the_key_and_reads_back_bit_for_bit(self):
         names = _names()
         path = self.root / f"{names['key']}.npz"
-        tokens.save(path, self._tokens(), torch.zeros(4, 2, 4), names=names)
+        tokens.save(path, _tokens(), torch.zeros(4, 2, 4), names=names)
         payload, info = tokens.read(path)
         self.assertEqual(info["frames"], 4)
         self.assertEqual(info["identity"], names["identity"])
         self.assertEqual(info["inputs"], names["inputs"])
         self.assertEqual(info["keys"], sorted(tokens.FIELDS))
-        self.assertEqual(float((payload["tokens"] - self._tokens()).abs().max()), 0.0)
+        self.assertEqual(float((payload["tokens"] - _tokens()).abs().max()), 0.0)
 
     def test_a_file_from_the_previous_release_still_reads(self):
         names = _names()
         path = self.root / f"{names['inputs']}.npz"
-        self._previous_release_file(path)
+        _previous_release_file(path)
         payload, info = tokens.read(path)
         self.assertEqual(info["frames"], 4)
         self.assertEqual(info["identity"], "", "the old file records no build to report")
         self.assertEqual(info["inputs"], "")
         self.assertEqual(payload["tokens"].shape, (4, tokens.FEATURE_DIM))
-        self.assertEqual(float((payload["tokens"] - self._tokens()).abs().max()), 0.0)
+        self.assertEqual(float((payload["tokens"] - _tokens()).abs().max()), 0.0)
 
     def test_the_previous_release_file_is_not_a_hit_for_this_build(self):
         names = _names()
-        self._previous_release_file(self.root / f"{names['inputs']}.npz")
+        _previous_release_file(self.root / f"{names['inputs']}.npz")
         self.assertFalse((self.root / f"{names['key']}.npz").is_file())
         self.assertEqual(tokens.why_miss(self.root, names), "identity-changed")
 
@@ -239,7 +245,7 @@ class Files(unittest.TestCase):
         identity.register(PROBE, lambda: b"probe")
         try:
             other = _names()
-            tokens.save(self.root / f"{other['key']}.npz", self._tokens(), torch.zeros(4, 2, 4),
+            tokens.save(self.root / f"{other['key']}.npz", _tokens(), torch.zeros(4, 2, 4),
                         names=other)
         finally:
             identity.unregister(PROBE)
@@ -363,15 +369,47 @@ class Coverage(unittest.TestCase):
 
 
 class ReleaseFile(unittest.TestCase):
-    """The cache files the previous release wrote on this machine, when there are any."""
+    """The layout the release before this one wrote: pinned here, not looked for.
+
+    This case used to scan the cache folder the node writes to for a 32 hex name
+    and assert the file had no identity.  That folder belongs to whoever ran the
+    pipeline, so the case asserted on the machine: the first time this build wrote
+    an entry of its own - a cache file that carries its build - the scan found it
+    and discover and the gate's clean group went red with no code change.  The
+    fixture is therefore written here, in a temporary folder, in the old six
+    member layout; the real folder is read only by the second case, and only for
+    the entries of that layout.
+    """
 
     def setUp(self):
-        self.files = _release_files()
-        if not self.files:
-            self.skipTest(f"no cache file from the previous release under {RELEASE_CACHE}")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
 
-    def test_they_still_read_and_read_back_bit_for_bit(self):
-        for path in self.files:
+    def test_the_previous_release_layout_reads_without_a_build(self):
+        """Six members, no schema_version, no identity: what an old file reports."""
+        path = _previous_release_file(self.root / f"{'0' * 32}.npz")
+        payload, info = tokens.read(path)
+        self.assertEqual(info["frames"], 4)
+        self.assertEqual(info["frames"], payload["tokens"].shape[0])
+        self.assertEqual(payload["tokens"].shape[-1], tokens.FEATURE_DIM)
+        self.assertEqual(float((payload["tokens"] - _tokens()).abs().max()), 0.0)
+        self.assertEqual(info["identity"], "", "the old file records no build to report")
+        self.assertEqual(info["inputs"], "", "and no key it was written under")
+        self.assertEqual(info["keys"], list(LEGACY_KEYS))
+
+    def test_a_previous_release_file_this_machine_has_still_reads(self):
+        """The optional half: an old entry that is really there, if one is.
+
+        An entry carrying a build was written by this build, not by the previous
+        release, so it is named on the console and skipped rather than asserted
+        on - that is exactly the file that used to turn this case red.
+        """
+        old, newer = _previous_release_files()
+        if not old:
+            self.skipTest(f"no cache file of the previous release under {RELEASE_CACHE}"
+                          + (f": {len(newer)} entry(s) there carry this build" if newer else ""))
+        for path in old:
             with self.subTest(file=path.name):
                 payload, info = tokens.read(path)
                 with np.load(path, allow_pickle=False) as archive:
@@ -380,20 +418,35 @@ class ReleaseFile(unittest.TestCase):
                 self.assertEqual(payload["tokens"].shape[-1], tokens.FEATURE_DIM)
                 self.assertEqual(float((payload["tokens"] - stored).abs().max()), 0.0)
                 self.assertEqual(info["identity"], "", "the old file records no build")
-                self.assertEqual(info["keys"],
-                                 ["created", "fps", "frames", "hand_boxes", "source", "tokens"])
+                self.assertEqual(info["keys"], list(LEGACY_KEYS))
 
 
-def _release_files():
-    """Cache entries: a name of 32 hex characters and nothing else.
+def _previous_release_files(root=None):
+    """The entries of the real cache folder, split by whether they carry a build.
 
-    The user-named copies in the same folder are not entries of the cache and are
-    left out.
+    An entry is a name of 32 hex characters and nothing else; the user-named
+    copies in the same folder are not entries of the cache and are left out.  A
+    file with 'identity' in it was written by this build - its layout is not the
+    previous release's, so it is reported instead of checked.
     """
-    if not RELEASE_CACHE.is_dir():
-        return []
-    return sorted(path for path in RELEASE_CACHE.glob("*.npz")
-                  if len(path.stem) == 32 and set(path.stem) <= HEXES)
+    root = RELEASE_CACHE if root is None else Path(root)
+    if not root.is_dir():
+        return [], []
+    old, newer = [], []
+    for path in sorted(Path(root).glob("*.npz")):
+        if len(path.stem) != 32 or not set(path.stem) <= HEXES:
+            continue
+        try:
+            with np.load(path, allow_pickle=False) as archive:
+                carries_build = "identity" in archive.files
+        except (OSError, ValueError, zipfile.BadZipFile):
+            continue  # a neighbour that cannot be read is not an entry either
+        if carries_build:
+            newer.append(path)
+            print(f"cache {path.name}: written by this build, not by the previous release - skipped")
+        else:
+            old.append(path)
+    return old, newer
 
 
 if __name__ == "__main__":

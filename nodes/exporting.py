@@ -256,7 +256,7 @@ class FlowHMRLoadMotionNPZ(io.ComfyNode):
             display_name="FlowHMR Load Motion NPZ",
             category=CATEGORY,
             inputs=[
-                io.String.Input("filename", default="rose_vnext.npz",
+                io.String.Input("filename", default="flowhmr_motion.npz",
                                 tooltip="Absolute path, or a name looked up under input/, output/, or their flowhmr/ subfolder."),
                 io.Float.Input("fps", default=0.0, min=0.0, max=240.0, step=0.01, optional=True,
                                tooltip="0 keeps the rate stored in the file."),

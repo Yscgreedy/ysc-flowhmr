@@ -40,7 +40,7 @@ class FlowHMRFootContactIK(io.ComfyNode):
                                tooltip="How far the root may sink to keep a plant reachable. 0 leaves out-of-reach plants at their residual error; negative sinks the whole clip instead."),
                 io.Float.Input("max_knee_flex", default=160.0, min=90.0, max=175.0, step=1.0, optional=True),
                 io.Combo.Input("contact_adv", options=list(MODES), default="off", optional=True,
-                               tooltip="The second half of this pass, one stage at a time. levels: hold the point the prediction says is down, so a toe plant is pinned at the toe (slip p95 -55% on the rose clip, at the cost of letting the ankle roll). root: a root least squares inside a 3 cm/s band, for a long shot whose root drifts. anchor: let a plant the leg cannot reach roll instead of sliding. full: root + levels. off is the pass this node has always run, bit for bit."),
+                               tooltip="The second half of this pass, one stage at a time. levels: hold the point the prediction says is down, so a toe plant is pinned at the toe (slip p95 -55% on the captured clip, at the cost of letting the ankle roll). root: a root least squares inside a 3 cm/s band, for a long shot whose root drifts. anchor: let a plant the leg cannot reach roll instead of sliding. full: root + levels. off is the pass this node has always run, bit for bit."),
             ],
             outputs=[
                 Motion.Output("motion"),

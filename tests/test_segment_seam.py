@@ -7,7 +7,7 @@ The real fixture under ComfyUI/output/flowhmr/ is used where a p95 of
 frame-to-frame steps means something; everything else is synthetic, so a failure
 names the property rather than the picture.
 
-The long shot the plan is checked against is five of the rose shots joined end to
+The long shot the plan is checked against is five shots of one take joined end to
 end.  All 24 are h264 1920x1080 30 fps, so the join is a stream copy:
 
     cd <shots dir>

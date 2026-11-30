@@ -52,7 +52,7 @@ ROLLING_SLACK = 0.03
 ROLLING_RATE = 0.05
 # Smoothness of the root path between two plants, and the band the correction is
 # allowed to move in: at 3 cm/s a drift is removed exactly while a body's own sway
-# (8 cm/s on the rose fixture) or a walk (1.4 m/s) is left alone.
+# (8 cm/s on the captured fixture) or a walk (1.4 m/s) is left alone.
 LS_SMOOTH = 0.02
 LS_RATE = 0.03
 LS_ITERATIONS = 200

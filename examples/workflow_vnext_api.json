@@ -2,7 +2,7 @@
  "1": {
   "class_type": "VHS_LoadVideo",
   "inputs": {
-   "video": "rose_hf_48f.mp4",
+   "video": "example_48f.mp4",
    "force_rate": 0,
    "custom_width": 0,
    "custom_height": 0,
@@ -185,7 +185,7 @@
     "14",
     0
    ],
-   "filename": "rose_stage1_latest",
+   "filename": "stage1_latest",
    "index": 0
   }
  },
@@ -262,7 +262,7 @@
     "14",
     0
    ],
-   "filename": "rose_stage2_torso",
+   "filename": "stage2_torso",
    "index": 0
   }
  },
@@ -326,7 +326,7 @@
     "14",
     0
    ],
-   "filename": "rose_vnext",
+   "filename": "vnext",
    "index": 0
   }
  },
@@ -341,7 +341,7 @@
     "14",
     0
    ],
-   "filename": "rose_vnext",
+   "filename": "vnext",
    "index": 0,
    "include_joints": true
   }
@@ -357,7 +357,7 @@
     "14",
     0
    ],
-   "filename": "rose_vnext_joints",
+   "filename": "vnext_joints",
    "index": 0
   }
  },
@@ -372,7 +372,7 @@
     "14",
     0
    ],
-   "filename": "rose_vnext_rigify",
+   "filename": "vnext_rigify",
    "index": 0,
    "scale": 1,
    "rig": "rigify"
@@ -419,7 +419,7 @@
    ],
    "frame_rate": 30,
    "loop_count": 0,
-   "filename_prefix": "flowhmr_rose/skeleton_hands",
+   "filename_prefix": "flowhmr_example/skeleton_hands",
    "format": "video/h264-mp4",
    "pingpong": false,
    "save_output": true
@@ -471,7 +471,7 @@
     "35",
     0
    ],
-   "filename_prefix": "flowhmr_rose/curve_root_velocity"
+   "filename_prefix": "flowhmr_example/curve_root_velocity"
   }
  },
  "39": {
@@ -481,7 +481,7 @@
     "36",
     0
    ],
-   "filename_prefix": "flowhmr_rose/curve_foot_contacts"
+   "filename_prefix": "flowhmr_example/curve_foot_contacts"
   }
  },
  "40": {
@@ -491,7 +491,7 @@
     "37",
     0
    ],
-   "filename_prefix": "flowhmr_rose/curve_joint_rotation"
+   "filename_prefix": "flowhmr_example/curve_joint_rotation"
   }
  },
  "41": {
@@ -512,7 +512,7 @@
     "41",
     0
    ],
-   "filename_prefix": "flowhmr_rose/root_trajectory"
+   "filename_prefix": "flowhmr_example/root_trajectory"
   }
  },
  "43": {
@@ -631,7 +631,7 @@
     "14",
     0
    ],
-   "filename": "rose_stage3_hamer",
+   "filename": "stage3_hamer",
    "index": 0
   }
  },
@@ -798,7 +798,7 @@
     "14",
     0
    ],
-   "filename": "rose_stage4_contact",
+   "filename": "stage4_contact",
    "index": 0
   }
  },
@@ -813,7 +813,7 @@
     "14",
     0
    ],
-   "filename": "rose_stage5_sole",
+   "filename": "stage5_sole",
    "index": 0
   }
  },

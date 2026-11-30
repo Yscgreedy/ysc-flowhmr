@@ -2,7 +2,7 @@
  "1": {
   "class_type": "VHS_LoadVideo",
   "inputs": {
-   "video": "rose_hf_48f.mp4",
+   "video": "example_48f.mp4",
    "force_rate": 0,
    "custom_width": 0,
    "custom_height": 0,
@@ -99,7 +99,7 @@
  "10": {
   "class_type": "FlowHMRLoadMotionNPZ",
   "inputs": {
-   "filename": "rose_stage3_hamer.npz",
+   "filename": "stage3_hamer.npz",
    "fps": 0,
    "index": 0,
    "body": [

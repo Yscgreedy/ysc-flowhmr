@@ -16,7 +16,7 @@ A group whose fixture nobody has landed yet skips instead of failing, and says
 what it needs on its own line: the golden npz come from tests/make_golden.py,
 the perf numbers from a benchmark run, the worker tests from the subprocess lane.
 
-    tests/perf/latest.json            {"frames": 16, "clip": "rose_01",
+    tests/perf/latest.json            {"frames": 16, "clip": "example_01",
                                        "s_per_frame": 2.1, "peak_vram_gb": 6.1,
                                        "peak_rss_gb": 4.2}
 

@@ -494,6 +494,10 @@ class FlowHMRMotionSegments(io.ComfyNode):
 
     @classmethod
     def execute(cls, motion, body) -> io.NodeOutput:
+        # SMPLHBodyLoader(device="cpu") under a cuda decode is a combination the
+        # loader offers, and summarize adds what it is handed without moving any
+        # of it; nodes/body.py has carried the same statement all along.
+        body = body.to(motion["rot6d"].device)
         fps = float(motion.get("fps", 30.0))
         frames = int(motion["rot6d"].shape[1])
         recorded = motion.get("segment_bounds")

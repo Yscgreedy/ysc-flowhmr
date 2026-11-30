@@ -21,6 +21,31 @@ seam pass belongs to L-D; the key table is guarded by `tests/test_motion_keys.py
 - GLB / CSV / JSON are views.  They may be rebuilt from the parameters alone and may
   carry no information the parameters do not have.
 
+## When a rebuilt view is bit for bit
+
+"Rebuilt from the npz" is byte-identical to "exported from the motion" on one
+device, not in general.  `save_glb` blends the shape vector on the body's device
+(`body.j_template + blend_shapes(betas, body.j_shapedirs)`) and builds the rotation
+matrices on the motion's device, so the same parameters go through a different
+sequence of roundings per device; `read_npz` hands back cpu tensors, which is
+where a downstream consumer starts.
+
+- **Same device, same dtype: bit for bit.**  `tests/gate_export.py` puts the rebuild
+  back on the device the export ran on and compares the bytes.
+- **A cpu rebuild of a cuda export: up to 2 ulp.**  Measured on the G2 clip: 3381 of
+  119434 float32 values differ, max |d| = 1.1920928955078125e-07 = 1 ulp, the JSON
+  `nodes` / `accessors` min/max move with them, and 3404 of the 477736 binary bytes
+  change.  `CrossDeviceRebuildTest` pins that bound and says out loud that it
+  records the fact - it is not the same-device promise made looser.
+- The bound is measured against the largest magnitude in the file, not each value's
+  own: a component that is a cancellation (a 1e-5 child offset, a quaternion near
+  zero) sits many representable steps away while staying inside one step of the
+  numbers it was subtracted from.
+
+Nothing that compares files may assume byte identity across devices: a digest, a
+cache key or a retest either rebuilds on the export's device or compares the values
+within 2 ulp.
+
 ## The npz layout
 
 `export.save_npz` writes the layout it writes into `schema_version`, and the build's

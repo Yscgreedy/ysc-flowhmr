@@ -12,8 +12,10 @@ re-orthonormalisation per joint - the test says so instead of pretending the two
 paths agree.
 
 The views: a GLB, CSV or JSON rebuilt from the npz alone is byte-identical to the
-one exported from the motion, so no derived view carries information the
-parameters do not have.
+one exported from the motion when it is rebuilt on the device that export ran on,
+so no derived view carries information the parameters do not have.  A rebuild on
+another device lands a ulp away - the shape blend rounds differently there - and
+that case is pinned as 2 ulp, the same fact the contract records.
 
 The container: the glTF rules the export group already checks, plus the same
 validator run against two deliberately broken files - a scalar accessor min/max
@@ -103,6 +105,12 @@ def _motion(frames=12, fps=30.0, spans=None):
         "segment_index": 1,
         "segment_bounds": spans if spans is not None else [[0, frames // 2], [frames // 2, frames]],
     }
+
+
+def _on(motion, device):
+    """The same motion with every tensor on `device`."""
+    return {key: value.to(device) if torch.is_tensor(value) else value
+            for key, value in motion.items()}
 
 
 def _archive(path):
@@ -207,24 +215,86 @@ class DerivedViewTest(unittest.TestCase):
 
     def test_every_view_matches_the_one_exported_from_the_motion(self):
         motion = _motion(frames=10)
+        # Byte identity is a same-device promise: save_glb blends the shape on
+        # the body's device, so the rebuild belongs where the export ran.
+        device = motion["rot6d"].device
+        body = BODY.to(device)
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             direct = {
-                "GLB": export.save_glb(motion, BODY, folder / "direct.glb", 30.0),
-                "CSV": export.save_joints_csv(motion, BODY, folder / "direct.csv"),
-                "JSON": export.save_json(motion, BODY, folder / "direct.json", 30.0),
+                "GLB": export.save_glb(motion, body, folder / "direct.glb", 30.0),
+                "CSV": export.save_joints_csv(motion, body, folder / "direct.csv"),
+                "JSON": export.save_json(motion, body, folder / "direct.json", 30.0),
             }
-            npz = export.save_npz(motion, BODY, folder / "motion.npz", 30.0)
-            back, _ = export.read_npz(npz)
+            npz = export.save_npz(motion, body, folder / "motion.npz", 30.0)
+            back = _on(export.read_npz(npz)[0], device)
             rebuilt = {
-                "GLB": export.save_glb(back, BODY, folder / "rebuilt.glb", back["fps"]),
-                "CSV": export.save_joints_csv(back, BODY, folder / "rebuilt.csv"),
-                "JSON": export.save_json(back, BODY, folder / "rebuilt.json", back["fps"]),
+                "GLB": export.save_glb(back, body, folder / "rebuilt.glb", back["fps"]),
+                "CSV": export.save_joints_csv(back, body, folder / "rebuilt.csv"),
+                "JSON": export.save_json(back, body, folder / "rebuilt.json", back["fps"]),
             }
             for kind, path in direct.items():
                 with self.subTest(view=kind):
                     self.assertEqual(Path(path).read_bytes(), Path(rebuilt[kind]).read_bytes(),
                                      f"{kind} rebuilt from the npz differs from the direct export")
+
+
+def _float_view(path):
+    """Every float32 value in a GLB, in the order the file stores them."""
+    gltf, binary = gate._glb_chunks(Path(path).read_bytes())
+    chunks = [gate._accessor(gltf, binary, index).astype(np.float32).ravel()
+              for index, accessor in enumerate(gltf["accessors"])
+              if accessor["componentType"] == 5126]
+    return np.concatenate(chunks)
+
+
+def _ulp(values):
+    """One float32 step at the largest magnitude in the buffer: 1.19e-7 near 1.0."""
+    return float(np.spacing(np.float32(np.abs(values).max())))
+
+
+@unittest.skipIf(BODY is None, NO_BODY)
+@unittest.skipUnless(torch.cuda.is_available(),
+                     "no CUDA device here: a decode writes its npz on one")
+class CrossDeviceRebuildTest(unittest.TestCase):
+    """A rebuild on the other device: 2 ulp, and that is a record, not a wider gate.
+
+    The npz carries parameters, not the floats of one machine.  `read_npz` hands
+    back cpu tensors and `save_glb` blends the shape vector on the body's device,
+    so a consumer on cpu rebuilding a cuda export runs a different sequence of
+    roundings: 3381 of 119434 floats on the G2 clip, max |d| 1.19e-7, 3404 binary
+    bytes (docs/contracts/motion_schema.md, "When a rebuilt view is bit for bit").
+
+    This case records that difference.  It is not the same-device promise made
+    looser - `DerivedViewTest` still asks for the bytes - and 2 ulp of the largest
+    magnitude in the file is the rounding of one float32 add, not room to drift.
+    A value that is a cancellation (a 1e-5 child offset, a quaternion component
+    near zero) sits many representable steps away while inside that same step of
+    the numbers it was subtracted from, which is why the bound is measured
+    against the file's largest magnitude rather than each value's own.
+    """
+
+    def test_a_cpu_rebuild_of_a_cuda_export_agrees_to_two_ulp(self):
+        motion = _on(_motion(frames=6), "cuda")
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            cuda = BODY.to("cuda")
+            direct = export.save_glb(motion, cuda, folder / "cuda.glb", 30.0)
+            npz = export.save_npz(motion, cuda, folder / "motion.npz", 30.0)
+            # No move here on purpose: this is the cpu consumer, the one the
+            # contract says is 2 ulp away rather than bit for bit.
+            rebuilt = export.save_glb(export.read_npz(npz)[0], BODY, folder / "cpu.glb", 30.0)
+            direct_values, rebuilt_values = _float_view(direct), _float_view(rebuilt)
+        self.assertEqual(direct_values.shape, rebuilt_values.shape,
+                         "the rebuild changed how many floats the file carries")
+        difference = np.abs(direct_values.astype(np.float64) - rebuilt_values.astype(np.float64))
+        moved, ceiling = int((difference > 0).sum()), 2.0 * _ulp(direct_values)
+        self.assertLessEqual(float(difference.max()), ceiling,
+                             f"{moved}/{difference.size} floats moved, max |d| "
+                             f"{float(difference.max()):.3e} is past 2 ulp ({ceiling:.3e})")
+        self.assertGreater(moved, 0,
+                           "nothing moved: this is no longer a cross-device rebuild, "
+                           "check that the export still ran on cuda")
 
 
 @unittest.skipIf(BODY is None, NO_BODY)

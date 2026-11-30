@@ -223,6 +223,7 @@ EXPECTED_IO = {
             ('optional', 'floor_height', 'FLOAT', {'default': 0.0, 'min': -10.0, 'max': 10.0, 'step': 0.01}),
             ('optional', 'pelvis_drop', 'FLOAT', {'default': 0.05, 'min': -0.25, 'max': 0.25, 'step': 0.01}),
             ('optional', 'max_knee_flex', 'FLOAT', {'default': 160.0, 'min': 90.0, 'max': 175.0, 'step': 1.0}),
+            ('optional', 'contact_adv', ('off', 'root', 'anchor', 'levels', 'full'), {'default': 'off'}),
         ],
         "returns": ('FLOWHMR_MOTION', 'STRING', 'TENSOR'),
         "return_names": (

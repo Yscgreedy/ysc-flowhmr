@@ -649,7 +649,8 @@
     "floor_mode",
     "floor_height",
     "pelvis_drop",
-    "max_knee_flex"
+    "max_knee_flex",
+    "contact_adv"
    ]
   ],
   "inputs": {
@@ -736,6 +737,19 @@
      "min": 90.0,
      "max": 175.0,
      "step": 1.0
+    }
+   ],
+   "contact_adv": [
+    [
+     "off",
+     "root",
+     "anchor",
+     "levels",
+     "full"
+    ],
+    {
+     "default": "off",
+     "tooltip": "The second half of this pass, one stage at a time. levels: hold the point the prediction says is down, so a toe plant is pinned at the toe (slip p95 -55% on the rose clip, at the cost of letting the ankle roll). root: a root least squares inside a 3 cm/s band, for a long shot whose root drifts. anchor: let a plant the leg cannot reach roll instead of sliding. full: root + levels. off is the pass this node has always run, bit for bit."
     }
    ]
   },

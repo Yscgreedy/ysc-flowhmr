@@ -10,6 +10,12 @@ schema_view.v1_form(): it reads the live V3 schema back into the V1 shape the
 snapshot was taken in.  A dropped tooltip, a reordered input, or a combo whose
 options moved all fail here, whoever edits the node.
 
+The recording is no longer a picture of the migration: it is the schema contract
+this pack promises to keep.  An intended change - a new optional input, a new
+node - is one that also re-baselines this file in the same commit, and the diff
+has to show that change and nothing else; a diff that carries anything else is an
+accident and has to be rolled back before the commit.
+
     python tests/test_schema_parity.py
 """
 

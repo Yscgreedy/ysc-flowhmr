@@ -4,7 +4,8 @@ import torch
 
 from comfy_api.latest import io
 
-from ..flowhmr_core import contact, motionops
+from ..flowhmr_core import motionops
+from ..flowhmr_core.contact_adv import MODES, apply_contact_adv, format_report
 
 CATEGORY = "YSC/FlowHMR/Postprocess"
 
@@ -38,6 +39,8 @@ class FlowHMRFootContactIK(io.ComfyNode):
                 io.Float.Input("pelvis_drop", default=0.05, min=-0.25, max=0.25, step=0.01, optional=True,
                                tooltip="How far the root may sink to keep a plant reachable. 0 leaves out-of-reach plants at their residual error; negative sinks the whole clip instead."),
                 io.Float.Input("max_knee_flex", default=160.0, min=90.0, max=175.0, step=1.0, optional=True),
+                io.Combo.Input("contact_adv", options=list(MODES), default="off", optional=True,
+                               tooltip="The second half of this pass, one stage at a time. levels: hold the point the prediction says is down, so a toe plant is pinned at the toe (slip p95 -55% on the rose clip, at the cost of letting the ankle roll). root: a root least squares inside a 3 cm/s band, for a long shot whose root drifts. anchor: let a plant the leg cannot reach roll instead of sliding. full: root + levels. off is the pass this node has always run, bit for bit."),
             ],
             outputs=[
                 Motion.Output("motion"),
@@ -48,13 +51,14 @@ class FlowHMRFootContactIK(io.ComfyNode):
 
     @classmethod
     def execute(cls, motion, body, release=0.65, strength=1.0, plant=True, fix_skate=False,
-                floor_mode="auto", floor_height=0.0, pelvis_drop=0.05, max_knee_flex=160.0) -> io.NodeOutput:
+                floor_mode="auto", floor_height=0.0, pelvis_drop=0.05, max_knee_flex=160.0,
+                contact_adv="off") -> io.NodeOutput:
         motion = motionops.require_keys(
             motion, ("rot6d", "shapes", "trans"),
             hint="Motion Foot Contact IK solves a decoded motion: wire FlowHMR Decode Latent (or FlowHMR Load Motion NPZ) into motion")
         with torch.inference_mode():
-            result, report = contact.apply_contact_ik(
-                motion, body, release=release, strength=strength, plant=plant, deskate=fix_skate,
-                floor_mode=floor_mode, floor_height=floor_height, pelvis_drop=pelvis_drop,
-                max_knee_flex=max_knee_flex)
-        return io.NodeOutput(result, contact.format_report(report), result["ground"])
+            result, report = apply_contact_adv(
+                motion, body, contact_adv, release=release, strength=strength, plant=plant,
+                deskate=fix_skate, floor_mode=floor_mode, floor_height=floor_height,
+                pelvis_drop=pelvis_drop, max_knee_flex=max_knee_flex)
+        return io.NodeOutput(result, format_report(report), result["ground"])

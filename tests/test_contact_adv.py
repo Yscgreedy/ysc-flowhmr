@@ -51,6 +51,7 @@ contact = importlib.import_module("ysc_flowhmr.flowhmr_core.contact")
 export = importlib.import_module("ysc_flowhmr.flowhmr_core.export")
 metrics = importlib.import_module("ysc_flowhmr.flowhmr_core.metrics")
 smpl = importlib.import_module("ysc_flowhmr.flowhmr_core.smpl")
+node = importlib.import_module("ysc_flowhmr.nodes.contact")
 
 BODY_FILES = ("flowhmr_body/smplh/neutral/model.npz", "flowhmr_body/smplh/SMPLH_NEUTRAL.npz")
 NO_FIXTURE = f"no decoded npz fixture at {FIXTURE}"
@@ -340,6 +341,43 @@ class ContactLevels(unittest.TestCase):
         mask[0, 0, 1] = False
         ankle = adv.multi_level_contacts(joints[:, :1], mask, FPS, gap=0)[0]
         self.assertEqual(int(ankle[0, 0, 0]), adv.LEVEL_ANKLE)
+
+
+class NodeSwitch(unittest.TestCase):
+    """The switch as the node carries it: default off, and full has to earn its place."""
+
+    @unittest.skipIf(BODY is None, NO_BODY)
+    @unittest.skipUnless(FIXTURE.is_file(), NO_FIXTURE)
+    def test_the_default_is_the_previous_output(self):
+        motion = fixture()
+        base, base_report = contact.apply_contact_ik(motion, BODY)
+        result, report, ground = node.FlowHMRFootContactIK.execute(motion=motion, body=BODY).args
+        for key in ("rot6d", "trans"):
+            self.assertTrue(torch.equal(base[key], result[key]), f"{key} moved on the default path")
+        self.assertTrue(torch.equal(base["ground"], ground))
+        self.assertEqual(report, contact.format_report(base_report))
+        self.assertEqual(sorted(base), sorted(result))
+
+    @unittest.skipIf(BODY is None, NO_BODY)
+    @unittest.skipUnless(FIXTURE.is_file(), NO_FIXTURE)
+    def test_full_cuts_slip_by_40_percent(self):
+        motion = fixture()
+        off = node.FlowHMRFootContactIK.execute(motion=motion, body=BODY, contact_adv="off").args[0]
+        full = node.FlowHMRFootContactIK.execute(motion=motion, body=BODY, contact_adv="full").args[0]
+        off_values, _ = metrics.summarize(off, BODY, FPS)
+        full_values, _ = metrics.summarize(full, BODY, FPS)
+        drop = 1.0 - full_values["slip_p95_cm"] / max(off_values["slip_p95_cm"], 1e-9)
+        self.assertGreaterEqual(drop, 0.40,
+                                f"slip p95 {off_values['slip_p95_cm']:.4f} -> "
+                                f"{full_values['slip_p95_cm']:.4f} cm is only {drop * 100:.1f}%")
+
+    def test_the_input_is_optional_and_defaults_to_off(self):
+        schema = node.FlowHMRFootContactIK.GET_SCHEMA()
+        entry = next(item for item in schema.inputs if item.id == "contact_adv")
+        spec = entry.as_dict()
+        self.assertEqual(spec["default"], "off")
+        self.assertTrue(spec["optional"])
+        self.assertEqual(list(spec["options"]), list(adv.MODES))
 
 
 class LongShot(unittest.TestCase):

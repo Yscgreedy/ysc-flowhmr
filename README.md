@@ -1,22 +1,32 @@
 # ysc-flowhmr
 
+![version](https://img.shields.io/badge/version-0.4.0-blue)
+![license](https://img.shields.io/badge/license-Apache--2.0-brightgreen)
+![python](https://img.shields.io/badge/python-3.10%2B-blue)
+![nodes](https://img.shields.io/badge/nodes-69-lightgrey)
+[![ci](https://github.com/your-github-account/ysc-flowhmr/actions/workflows/ci.yml/badge.svg)](https://github.com/your-github-account/ysc-flowhmr/actions/workflows/ci.yml)
+
 FlowHMR 视频动捕搬进 ComfyUI：普通视频 → 3D 人体动作 → SMPL-H 参数 / 关节 / GLB。
 上游模型权重由你自己安装，插件只负责读取和推理，没有任何下载、上传或联网代码。
 
+> **装之前先看许可**：`third_party/vggt-omega/` 是 Meta 的 **FAIR 非商用研究许可**，
+> 随插件分发时整包只能用于非商用研究。要商用就删掉那个目录、把 `vggt_source` 指向你自己的检出，
+> 相机节点行为不变。详见 [NOTICE.md](NOTICE.md) 与 10。
+
 ## 目录
 
-- 1 简介
-- 2 前置条件 — 2.1 权重放哪 / 2.2 第三方源码树 / 2.3 Python 依赖
-- 3 节点（69 个，按类别）
-- 4 用法 — 4.1 最短可用链路 / 4.2 人员跟踪 / 4.3 SAM 2.1 交叉遮挡 / 4.4 躯干优化 /
+- [1 简介](#1-简介) — 1.1 安装
+- [2 前置条件](#2-前置条件) — 2.1 权重放哪 / 2.2 第三方源码树 / 2.3 Python 依赖
+- [3 节点（69 个，按类别）](#3-节点69-个按类别)
+- [4 用法](#4-用法) — 4.1 最短可用链路 / 4.2 人员跟踪 / 4.3 SAM 2.1 交叉遮挡 / 4.4 躯干优化 /
   4.5 手指精修 / 4.6 接触修正、贴地与度量 / 4.7 导出与骨骼名映射 / 4.8 离线迭代与 token 复用
-- 5 显存与运行效率 — 5.1 显存策略 / 5.2 批处理边界 / 5.3 hand_stride / 5.4 16 帧全链路实测
-- 6 检测器一致性
-- 7 已知限制 — 7.1 未移植的上游功能 / 7.2 已知不采用的做法 / 7.3 硬件、显存与序列长度
-- 8 排错
-- 9 实现说明 — 9.1 token 落盘复用 / 9.2 源码树随插件分发 / 9.3 相机链口径修正 / 9.4 旋钮变更
-- 10 许可与致谢
-- 11 版本与测试
+- [5 显存与运行效率](#5-显存与运行效率) — 5.1 显存策略 / 5.2 批处理边界 / 5.3 hand_stride / 5.4 16 帧全链路实测
+- [6 检测器一致性](#6-检测器一致性)
+- [7 已知限制](#7-已知限制) — 7.1 未移植的上游功能 / 7.2 已知不采用的做法 / 7.3 硬件、显存与序列长度
+- [8 排错](#8-排错)
+- [9 实现说明](#9-实现说明) — 9.1 token 落盘复用 / 9.2 源码树随插件分发 / 9.3 相机链口径修正 / 9.4 旋钮变更
+- [10 许可与致谢](#10-许可与致谢)
+- [11 版本与测试](#11-版本与测试)
 
 ## 1 简介
 
@@ -25,10 +35,26 @@ SMPL-H 蒙皮 → 接触/贴地修正 → 度量 → 导出/预览，全部在�
 
 - 网络结构来自 FlowHMR 官方仓库（Apache-2.0），MMDiT 460.4M 参数、491 维动作编码与官方一致。
 - YOLOX-L 检测器是重新实现的纯推理版本，参数量 54,208,895，与 `yolox_l.pth` 逐层对齐（见 6）。
-- SAM 3D Body / HaMeR / VGGT 的**源码树随插件分发**（`third_party/`，7.53 MiB / 7,900,623 字节，见 9.2）；
+- SAM 3D Body / HaMeR / VGGT 的**源码树随插件分发**（`third_party/`，1.78 MiB / 1,864,351 字节，见 9.2）；
   `sam3d_source` / `hamer_source` / `vggt_source` 留空即用自带副本，旧工作流里的绝对路径也仍然能跑。
 - 分工边界：插件做到 SMPL-H 动作与文件写出为止；FBX / VMD / VRMA 容器、角色重定向留在 Blender 侧，
   原因见 7.1。
+
+### 1.1 安装
+
+```bash
+cd ComfyUI/custom_nodes
+git clone https://github.com/your-github-account/ysc-flowhmr.git
+cd ysc-flowhmr
+pip install -r requirements.txt
+```
+
+- 也可以从 ComfyUI-Manager 里搜 `ysc-flowhmr`（registry 登记后可用）。
+- 重启 ComfyUI，菜单在 `YSC > FlowHMR`；装完先跑一个 **FlowHMR Model Paths**，它逐项报缺什么。
+- 权重不随插件走：一个都没放也能启动，节点会告诉你缺哪个文件、该放哪（2.1）。
+- 升级只 `git pull`，不要覆盖 `ComfyUI/models/`。
+- 装在 `custom_nodes/` 下哪个子目录都行，目录名不必是 `ysc-flowhmr`；插件用
+  `__file__` 定位自己的 `third_party/` 与测试，不依赖目录名。
 
 ## 2 前置条件
 
@@ -82,8 +108,12 @@ ComfyUI/models/
 
 SAM 3D Body、HaMeR、VGGT 不是 pip 依赖，而是按目录导入的源码树。插件自带一份
 （`third_party/`：dinov3 / geocalib_inference / hamer_inference / sam-3d-body / vggt-omega，
-共 7.53 MiB / 7,900,623 字节），
-所以对应输入留空就能跑；解析顺序与旧路径兼容见 9.2。
+共 1.78 MiB / 1,864,351 字节，只留推理读到的文件），
+所以对应输入留空就能跑；解析顺序与旧路径兼容见 9.2，每棵树的来源、许可、删掉了什么见
+[`third_party/README.md`](third_party/README.md)。
+
+> `third_party/vggt-omega/` 是 Meta 的 FAIR 非商用研究许可，带着它整包只能用于非商用研究。
+> 要商用就删掉那个目录、把 `vggt_source` 指向你自己的检出，相机节点行为不变（见 10）。
 
 ### 2.3 Python 依赖
 
@@ -790,21 +820,22 @@ SAM 3D Body **没有 dtype 量化的余地**：ckpt 自己就是混合精度（8
 
 适配器不 vendor 第三方代码，而是按路径加载一棵源码树：`flowhmr_core/source_import.py` 从包的
 `__init__.py` 直接建模块，不再往 `sys.path` 里 `insert`，所以三棵树互不遮蔽、进程里也不再残留路径。
-那棵树现在就在插件里（下表逐棵树实测、不含 `__pycache__`）：
+那棵树现在就在插件里，只保留推理真正读到的文件（下表逐棵树实测、不含 `__pycache__`）：
 
 ```
-custom_nodes/ysc-flowhmr/third_party/   合计 7,900,623 B = 7.53 MiB
-├── sam-3d-body/        1,217,522 B  1.16 MiB  ← sam3d_source 留空时用这个
-├── dinov3/             1,151,020 B  1.10 MiB  ← sam_3d_body 内部的 torch.hub 按相对路径找它，必须是同级目录
-├── hamer_inference/       44,252 B  0.04 MiB  ← hamer_source
-├── vggt-omega/         5,331,148 B  5.08 MiB  ← vggt_source
-└── geocalib_inference/   156,681 B  0.15 MiB
+custom_nodes/ysc-flowhmr/third_party/   合计 1,864,351 B = 1.78 MiB
+├── sam-3d-body/         388,906 B  0.37 MiB  ← sam3d_source 留空时用这个
+├── dinov3/            1,151,020 B  1.10 MiB  ← sam_3d_body 内部的 torch.hub 按相对路径找它，必须是同级目录
+├── hamer_inference/      44,252 B  0.04 MiB  ← hamer_source
+├── vggt-omega/          123,492 B  0.12 MiB  ← vggt_source
+└── geocalib_inference/  156,681 B  0.15 MiB
 ```
 
-取证：`Get-ChildItem -LiteralPath third_party/<树> -Recurse -File | Measure-Object Length -Sum`
-逐棵树求和，1,217,522 + 1,151,020 + 44,252 + 5,331,148 + 156,681 = 7,900,623 B，与
-`git ls-files third_party` 里跟踪文件的总长一致。`__pycache__` 由 import 生成、在 `.gitignore`
-里，所以不算；工作区里已经带着 90 个 `__pycache__` 目录时同一条命令给 10,604,149 B = 10.11 MiB。
+取证：`git ls-files -z third_party | xargs -0 stat -c %s | awk '{s+=$1} END {print s}'` 求和，
+388,906 + 1,151,020 + 44,252 + 123,492 + 156,681 = 1,864,351 B，与 `git ls-files third_party`
+里跟踪文件的总长一致。`__pycache__` 由 import 生成、在 `.gitignore` 里，所以不算。
+训练、评测、notebook、demo 与数据集清单已经删掉（7.53 MiB → 1.78 MiB）：删了哪些、为什么
+`dinov3/` 整棵保留，写在 [`third_party/README.md`](third_party/README.md)。
 
 解析顺序（`flowhmr_core/sources.py`）：
 
@@ -853,15 +884,25 @@ custom_nodes/ysc-flowhmr/third_party/   合计 7,900,623 B = 7.53 MiB
 
 ## 10 许可与致谢
 
-- 仓库内的许可：`LICENSE` 是上游 FlowHMR 的 Apache-2.0 全文，插件沿用这份许可。
-- 第三方来源、vendored 文件清单、权重授权说明都在 [NOTICE.md](NOTICE.md)：FlowHMR 网络层与
-  数学工具是 vendored 的上游代码；`flowhmr_core/` 其余模块与 `nodes/` 是为本插件写的。
-- `third_party/` 下每棵树保留自己的许可文件：`sam-3d-body/LICENSE`、
-  `vggt-omega/LICENSE`、`dinov3/LICENSE.md`、`hamer_inference/LICENSE.md`、
-  `geocalib_inference/LICENSE`。
-- 权重不随插件分发：FlowHMR 权重是 `license: other`，SAM 3D Body / DINOv3 是 Meta 的门控模型，
-  SMPL-H / MANO 需要注册下载，YOLOX-L 是 Megvii 的 Apache-2.0，HaMeR 与 SAM 2.1 各有自己的条款。
-  凡是你发布的、包含 SMPL-H 衍生网格或动作的内容，都继承这些条款。
+- 仓库内的许可：`LICENSE` 是上游 FlowHMR 的 Apache-2.0 全文，插件代码沿用这份许可
+  （`Copyright (c) 2026 Yscgreedy`）。第三方来源、vendored 文件清单、权重授权说明都在
+  [NOTICE.md](NOTICE.md)。
+- `third_party/` 下每棵树保留自己的许可文件，随代码一起分发是那些许可明确允许的用法：
+
+  | 树 | 许可 | 能否商用 |
+  | --- | --- | --- |
+  | `sam-3d-body/` | SAM License（Meta） | 可以，按该许可 |
+  | `vggt-omega/` | FAIR Noncommercial Research License v1 | **只能非商用研究** |
+  | `dinov3/` | DINOv3 License（Meta） | 可以，按该许可 |
+  | `hamer_inference/` | MIT | 可以 |
+  | `geocalib_inference/` | Apache-2.0 | 可以 |
+
+- **整包的实际许可看最严的那一份**：只要 `third_party/vggt-omega/` 在，整包就是非商用研究用途，
+  它的许可连"输出与结果"都禁止商用。删掉那个目录、把 `vggt_source` 指向你自己的检出即可解除，
+  `FlowHMR Model Paths` 会告诉你每棵树落到了哪里。
+- 权重同样不随插件分发，条款各自独立：FlowHMR 权重是 `license: other`，SAM 3D Body / DINOv3
+  是 Meta 的门控模型，SMPL-H / MANO 需要注册下载，YOLOX-L 是 Megvii 的 Apache-2.0，
+  HaMeR 与 SAM 2.1 各有自己的条款。凡是你发布的、包含 SMPL-H 衍生网格或动作的内容，都继承这些条款。
 - 致谢：FlowHMR 作者（动作生成网络与桌面管线）、Meta AI（SAM 3D Body、DINOv3、SAM 2.1、VGGT-Omega）、
   Megvii（YOLOX）、HaMeR 作者（手部重建）。
 
@@ -876,10 +917,10 @@ custom_nodes/ysc-flowhmr/third_party/   合计 7,900,623 B = 7.53 MiB
 
     python -m unittest discover -s tests
 
-**入口只认这一种写法。** 本机 site-packages 里另有一个 top-level 包 `tests`
-（`ComfyUI-aki-v3/python/Lib/site-packages/tests`），所以 `python -m unittest tests.test_motion_keys`
-解析到的是它，跑出来是别人的用例；`discover -s tests` 把 `tests/` 自己放进 `sys.path`、按裸模块名
-导入，才落在本插件上。单文件调试仍然可以 `python tests/test_motion_keys.py`。
+**入口只认这一种写法。** 有的环境里 site-packages 另有一个 top-level 包 `tests`，
+那时 `python -m unittest tests.test_motion_keys` 解析到的是它，跑出来是别人的用例；`discover -s tests`
+把 `tests/` 自己放进 `sys.path`、按裸模块名导入，才落在本插件上。单文件调试仍然可以
+`python tests/test_motion_keys.py`。
 
 测试文件共用同一个 `folder_paths` 桩（`tests/comfy_stub.py`）：discover 把全部测试放进同一个进程，
 而 `nodes/_support` 在导入时就把 `folder_paths` 绑定了，所以桩必须幂等、并且能替换更薄的桩。
@@ -915,7 +956,7 @@ custom_nodes/ysc-flowhmr/third_party/   合计 7,900,623 B = 7.53 MiB
 `tests/perf_history.jsonl`（带时间、git rev、素材名、帧数、步数），再与上一条同素材记录比：
 1.25x 以内正常，1.25–2x 只在行里打 `WARN`、退出码仍是 0，超过 2x 才算失败；第一次跑只写基线。
 
-数字由 `python tests/perf_run.py` 产出（16 帧、20 步、bfloat16；跑之前自己拿 `_analysis/_gpu.lock`）：
+数字由 `python tests/perf_run.py` 产出（16 帧、20 步、bfloat16；跑之前先拿 GPU 锁，默认在系统临时目录下，`FLOWHMR_GPU_LOCK` 可改）：
 
     python tests/perf_run.py                  # 写 tests/perf/latest.json
     python tests/perf_run.py --frames 89      # 换素材长度，clip 名字要跟着换

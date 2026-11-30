@@ -40,8 +40,9 @@ frames and the graph carries the result.
 
 - **FlowHMR weights** — published as `license: other`. Not relicensed here.
 - **SAM 3D Body**, **VGGT-Omega**, **DINOv3** — Meta models, gated on Hugging
-  Face, distributed under their own terms.  Only DINOv3's source tree is
-  vendored here: the backbone weights arrive inside `sam-3d-body/model.ckpt`
+  Face, distributed under their own terms.  Their *source* trees are vendored
+  under `third_party/` (see below); their weights are not, and never are.  The
+  DINOv3 backbone weights arrive inside `sam-3d-body/model.ckpt`
   (`Dinov3Backbone` builds with `pretrained=False`), so no separate DINOv3
   weight file is needed or shipped.
 - **SMPL-H / MANO** — registration-gated research licenses from
@@ -54,3 +55,37 @@ frames and the graph carries the result.
 
 Anything you publish that contains SMPL-H derived meshes or motions inherits
 those terms.
+
+## Bundled source trees (`third_party/`)
+
+Copied from upstream and cut down to the files inference reads — byte counts,
+what was dropped and how to refetch it are in
+[`third_party/README.md`](third_party/README.md).
+
+| Tree | Upstream | License file | Commercial use |
+| --- | --- | --- | --- |
+| `third_party/sam-3d-body/` | SAM 3D Body, Meta Superintelligence Labs | `LICENSE` (SAM License) | permitted, under that license |
+| `third_party/vggt-omega/` | VGGT-Ω, Meta FAIR | `LICENSE` (FAIR Noncommercial Research License v1) | **noncommercial research only** |
+| `third_party/dinov3/` | `facebookresearch/dinov3` | `LICENSE.md` (DINOv3 License) | permitted, under that license |
+| `third_party/hamer_inference/` | HaMeR, rev `3a01849f4148352e9260b69bf28b65d1671a4905` | `LICENSE.md` (MIT) | permitted |
+| `third_party/geocalib_inference/` | `cvg/GeoCalib`, rev `1dedb29f94fc11b896c5f572005978aeebccd67f` | `LICENSE` (Apache-2.0) | permitted |
+
+The DINOv3, SAM and VGGT-Ω licenses all say the same thing about redistribution:
+the material may be passed on, but only under that license and only with a copy
+of it attached.  Each folder keeps its copy, so a clone carries the terms with
+the code.
+
+**`third_party/vggt-omega/` is noncommercial.**  Its license restricts use to
+"Noncommercial Research Uses" and forbids commercial use of the material *or of
+its outputs*.  While that folder is in the tree, this pack is a noncommercial
+research build whatever `LICENSE` says above it in the file list.  Remove the
+folder and point `vggt_source` at your own checkout to make that go away; the
+camera nodes are the only reader, and the `FlowHMR Model Paths` report names
+which tree every source resolved to.
+
+## Copyright
+
+`Copyright (c) 2026 Yscgreedy`.  The plugin code written for this repository —
+everything under `nodes/`, and the `flowhmr_core/` modules `NOTICE` lists as
+written for this plugin — is licensed Apache-2.0 (`LICENSE`).  Vendored and
+bundled material keeps the terms recorded above.

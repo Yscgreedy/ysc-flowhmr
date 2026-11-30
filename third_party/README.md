@@ -27,7 +27,9 @@ notebook, demo and dataset-list files are gone — 6,036,272 B (5.76 MiB) of the
 | `vggt-omega/` | `training/` (incl. `valid_seqs/*.txt`), `eval/`, `demo_gradio.py`, `visual_util.py`, `reproduction.md`, `requirements_demo.txt`, `pyproject.toml` |
 | `sam-3d-body/` | `notebook/`, `tools/`, `data/`, `assets/`, `demo.py` |
 
-No file inside a package was edited, and `dinov3/` is untouched on purpose:
+No file inside a package was edited, so the code still imports exactly as
+upstream wrote it; only the READMEs inside those trees may now link to a removed
+image or notebook.  `dinov3/` is untouched on purpose:
 `hubconf.py` imports `dinov3.eval.*`, so `torch.hub.load` needs the eval tree
 present even though only the ViT backbone is built.  `tests/test_source_import.py`
 imports all three packages from here, which is what keeps the trimmed copy honest.

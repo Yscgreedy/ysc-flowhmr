@@ -5,6 +5,52 @@ All notable changes to ysc-flowhmr are recorded here.  The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and the released
 version is `version.py`.
 
+## [Unreleased]
+
+Public-release preparation.  No node behavior changed; everything below is what a
+fresh clone sees.
+
+### Added
+
+- `pyproject.toml`: the pack's registry entry (`[project]` + `[tool.comfy]`), with
+  the same version string as `version.py` and the same ranges as
+  `requirements.txt`.  `tests/test_utilities_report.py` now compares the two
+  versions, so a release cannot bump one without the other.
+- `.github/workflows/ci.yml`: `python -m unittest discover -s tests` on 3.10 and
+  3.13, Windows and Linux, plus `tests/gate.py --all` on Linux.  Nothing there
+  needs weights, a GPU or Blender; the groups that do report `skip`.
+- `CONTRIBUTING.md`, `SECURITY.md`, an issue form and a pull request template.
+- `third_party/README.md`: which tree each source came from, its license file,
+  its byte count, what was trimmed out of it and how to refetch it.
+- `.gitattributes`: text normalized to LF in the index, weights and fixtures kept
+  binary, tests and CI config left out of `git archive`.
+
+### Changed
+
+- `third_party/` is cut down to the files inference reads: training, evaluation,
+  notebook, demo and dataset-list files are gone.  7,900,623 B -> 1,864,351 B
+  (7.53 MiB -> 1.78 MiB).  No file inside a package was edited, and `dinov3/` is
+  untouched because `torch.hub` runs its `hubconf.py`, which imports
+  `dinov3.eval.*`.
+- `NOTICE.md` covers the bundled trees, names the copyright holder, and states the
+  one that matters: `third_party/vggt-omega/` is noncommercial research only, so
+  the pack as a whole is too while that folder is present.
+- README gained an install section, a preview strip, a licensing table and links;
+  the byte counts in 2.2 / 9.2 and the "third_party is 7.53 MiB" claim are the
+  recomputed ones.
+
+### Fixed
+
+- No machine-specific path is left in the repository: the two absolute source
+  trees in `examples/workflow_api.json` are empty again (the bundled tree is what
+  an empty input resolves to), the Blender executable in `tests/gate_export.py`
+  comes from `FLOWHMR_BLENDER` or `PATH`, the output folder in
+  `tests/test_metrics_reference.py` defaults to this install's `output/flowhmr`,
+  the GPU lock in `tests/perf_run.py` defaults to the system temp dir, and the
+  sample clips in `tests/test_sam2_source.py` / `tests/test_segment_seam.py` are
+  arguments instead of one machine's project folder.
+- `docs/custom_venv.md` uses `%COMFY%` / `%VENV%` instead of one machine's paths.
+
 ## [0.4.0] - 2026-11-29
 
 The hardening round: three internal seams, one version string, one gate, one

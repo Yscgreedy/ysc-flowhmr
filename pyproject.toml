@@ -39,4 +39,6 @@ Issues = "https://github.com/your-github-account/ysc-flowhmr/issues"
 # From comfy.org -> Account -> Publisher: the id, not the display name.
 PublisherId = "your-publisher-id"
 DisplayName = "YSC FlowHMR"
-Icon = "https://raw.githubusercontent.com/your-github-account/ysc-flowhmr/main/examples/preview_camera.png"
+# Icon wants a square PNG/SVG URL the registry can fetch (256x256 or larger).
+# Nothing in examples/ is one; add a real icon and point this at it.
+# Icon = "https://raw.githubusercontent.com/your-github-account/ysc-flowhmr/main/assets/icon.png"

@@ -1,0 +1,42 @@
+# The registry entry for this pack.  `comfy node publish` reads [project] and
+# [tool.comfy]; everything else here is for humans and for pip.
+#
+# The version string lives in version.py;
+# tests/test_utilities_report.py::test_the_registry_entry_names_the_same_version
+# compares the two, so a release bumps both or neither.
+
+[project]
+name = "ysc-flowhmr"
+version = "0.4.0"
+description = "FlowHMR video motion capture as ComfyUI nodes: a video in, SMPL-H motion, joints and GLB out."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+keywords = ["comfyui", "motion-capture", "smpl-h", "human-mesh-recovery", "flowhmr"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+]
+# torch and torchvision come from ComfyUI itself and are deliberately not listed:
+# pinning them here is how a node pack breaks somebody else's working install.
+dependencies = [
+    "numpy>=1.23,<3",
+    "scipy>=1.9,<2",
+    "einops>=0.6,<1",
+    "PyYAML>=6,<7",
+    "Pillow>=9,<13",
+    "opencv-python>=4.6,<5",
+    "matplotlib>=3.5,<4",
+]
+
+[project.urls]
+Repository = "https://github.com/your-github-account/ysc-flowhmr"
+Changelog = "https://github.com/your-github-account/ysc-flowhmr/blob/main/CHANGELOG.md"
+Issues = "https://github.com/your-github-account/ysc-flowhmr/issues"
+
+[tool.comfy]
+# From comfy.org -> Account -> Publisher: the id, not the display name.
+PublisherId = "your-publisher-id"
+DisplayName = "YSC FlowHMR"
+Icon = "https://raw.githubusercontent.com/your-github-account/ysc-flowhmr/main/examples/preview_camera.png"

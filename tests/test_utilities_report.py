@@ -41,6 +41,13 @@ class Report(unittest.TestCase):
     def test_the_version_is_semantic(self):
         self.assertRegex(version.__version__, r"^\d+\.\d+\.\d+$")
 
+    def test_the_registry_entry_names_the_same_version(self):
+        """A release bumps version.py; pyproject.toml is the copy that drifts."""
+        text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        found = re.search(r'^version = "([^"]+)"$', text, re.MULTILINE)
+        self.assertIsNotNone(found, "pyproject.toml has no [project] version")
+        self.assertEqual(found.group(1), version.__version__)
+
     def test_first_line_names_the_build(self):
         self.assertEqual(self.lines[0], f"ysc-flowhmr {version.__version__} | torch {torch.__version__}")
 

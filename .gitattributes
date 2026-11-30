@@ -1,0 +1,32 @@
+# The index is the contract: LF everywhere, CRLF nowhere.  `* text=auto`
+# normalizes on commit and lets each platform check out what it wants, which
+# keeps a Windows working tree from turning into a whole-repo diff.
+* text=auto
+
+*.py     text
+*.md     text
+*.json   text
+*.yml    text
+*.yaml   text
+*.toml   text
+*.txt    text
+*.sh     text
+*.bat    text eol=crlf
+
+# Weights, archives and fixtures are data, not text.
+*.npz    binary
+*.pth    binary
+*.pt     binary
+*.ckpt   binary
+*.safetensors binary
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.webp   binary
+*.gif    binary
+*.mp4    binary
+
+# A source tarball does not need the tests, the CI config or the golden files.
+tests/golden/  export-ignore
+tests/         export-ignore
+.github/       export-ignore

@@ -913,9 +913,17 @@ custom_nodes/ysc-flowhmr/third_party/   合计 1,864,351 B = 1.78 MiB
 
 ### 11.1 单元测试
 
-不需要权重、不需要 GPU，fixtures 全在仓库里：
+不需要权重、不需要 GPU，fixtures 全在仓库里；但**要在 ComfyUI 安装里跑**。`tests/schema_view.py` 与
+`test_schema_parity.py` 直接 import `comfy_api`（凡是 import `nodes/*` 的用例都要经过它），那是 ComfyUI 本体的包，
+不随插件分发；`tests/comfy_stub.py` 按位置找它——插件在 `<ComfyUI>/custom_nodes/ysc-flowhmr`，往上两级就是
+`<ComfyUI>/comfy_api`。不在这个位置时 `install()` 直接报错，并写出它找的是哪个路径，而不是留下十三行
+`ModuleNotFoundError`。
 
+    cd <ComfyUI>/custom_nodes/ysc-flowhmr
     python -m unittest discover -s tests
+
+CI 就是这么搭的：`.github/workflows/ci.yml` 把 ComfyUI 浅克隆到 runner 的临时目录（固定到 0.46.0 那个提交），
+把这个仓库 copy 进 `custom_nodes/ysc-flowhmr`，再在插件目录里跑上面那条命令。
 
 **入口只认这一种写法。** 有的环境里 site-packages 另有一个 top-level 包 `tests`，
 那时 `python -m unittest tests.test_motion_keys` 解析到的是它，跑出来是别人的用例；`discover -s tests`

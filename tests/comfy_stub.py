@@ -9,7 +9,10 @@ stub that lacks the model list rather than keeping it.
 The node registry imports comfy_api for the V3 types, which live in ComfyUI
 itself; install() appends that root to sys.path.  Appended, not prepended: the
 only thing the tests need from it is comfy_api, and nothing there may shadow a
-module this pack already imports.
+module this pack already imports.  That root is found by position - the plugin
+sits in <ComfyUI>/custom_nodes/<plugin> - so a checkout anywhere else gets one
+RuntimeError naming the path it looked for, instead of thirteen ModuleNotFound
+errors from the test modules that import comfy_api themselves.
 """
 
 import sys
@@ -31,16 +34,30 @@ def _stub(root):
 
 
 def _api_root(root):
-    """ComfyUI's root, where comfy_api/ sits."""
+    """ComfyUI's root, where comfy_api/ sits: the plugin lives in custom_nodes/."""
     parents = root.parents
     return parents[1] if len(parents) > 1 else root
 
 
+def _not_installed(root, api_root):
+    return RuntimeError(
+        "comfy_api is not here: this suite runs inside a ComfyUI install, with the "
+        "plugin at <ComfyUI>/custom_nodes/ysc-flowhmr, so that <ComfyUI>/comfy_api "
+        "is importable.\n"
+        f"  looked for: {api_root / 'comfy_api'}\n"
+        f"  plugin at:  {root}\n"
+        "  to run it: clone ComfyUI, put this directory in its custom_nodes/, then run "
+        "'python -m unittest discover -s tests' from there - .github/workflows/ci.yml "
+        "builds exactly that layout.")
+
+
 def install(root):
+    api_root = Path(_api_root(root))
+    if not (api_root / "comfy_api").is_dir():
+        raise _not_installed(root, api_root)
     module = sys.modules.get("folder_paths")
     if module is None or not hasattr(module, "get_filename_list"):
         module = sys.modules["folder_paths"] = _stub(root)
-    api_root = str(_api_root(root))
-    if (Path(api_root) / "comfy_api").is_dir() and api_root not in sys.path:
-        sys.path.append(api_root)
+    if str(api_root) not in sys.path:
+        sys.path.append(str(api_root))
     return module

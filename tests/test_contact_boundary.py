@@ -37,8 +37,24 @@ if "ysc_flowhmr" not in sys.modules:
     _register("ysc_flowhmr.nodes", ROOT / "nodes")
 
 contact = importlib.import_module("ysc_flowhmr.flowhmr_core.contact")
+geometry = importlib.import_module("ysc_flowhmr.flowhmr_core.geometry")
 
 FRAMES = 12
+
+
+def _turn(degrees):
+    """One rotation about Z in the 6D layout the net writes, as a (1, 1, 6) row."""
+    radians = torch.tensor(float(degrees)) * torch.pi / 180.0
+    cosine, sine = torch.cos(radians), torch.sin(radians)
+    matrix = torch.tensor([[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]])
+    return geometry.rotation_matrix_to_rot6d(matrix).reshape(1, 1, 6)
+
+
+def _angle(first, second):
+    """Rotation angle between two 6D rows, in degrees."""
+    cosine = ((geometry.rot6d_to_rotation_matrix(first)
+               * geometry.rot6d_to_rotation_matrix(second)).sum(dim=(-1, -2)) - 1.0) / 2.0
+    return torch.acos(cosine.clamp(-1.0, 1.0)) * 180.0 / torch.pi
 
 
 def _mask(runs, frames=FRAMES):
@@ -77,6 +93,50 @@ class BridgeTest(unittest.TestCase):
         contact_mask = _mask([(2, 3)])
         gate = torch.ones(1, FRAMES, 1, dtype=torch.bool)
         self.assertFalse(bool(contact._morph(contact_mask, gate, 2, 3).any()))
+
+
+class FadeTest(unittest.TestCase):
+    """A plant is entered and left over a smoothstep instead of in one frame."""
+
+    def _plant(self, frames=20, runs=((4, 14),), fade=3):
+        active = torch.zeros(1, frames, 2, dtype=torch.bool)
+        for start, end in runs:
+            active[0, start:end, 0] = True
+        return active, contact._fade(active, fade)
+
+    def test_the_weight_is_a_smoothstep_over_each_end(self):
+        _, weight = self._plant()
+        ramp = weight[0, 4:14, 0]
+        self.assertEqual(float(ramp[3]), 1.0)
+        self.assertEqual(float(ramp[6]), 1.0)
+        for left, right in ((0, 9), (1, 8), (2, 7), (3, 6)):
+            self.assertAlmostEqual(float(ramp[left]), float(ramp[right]), places=12)
+        self.assertGreater(float(ramp[1]), float(ramp[0]))
+        self.assertLess(float(ramp[0]), 0.5)
+        self.assertGreater(float(ramp[2]), 0.5)
+
+    def test_a_frame_outside_every_plant_carries_no_weight(self):
+        _, weight = self._plant()
+        self.assertEqual(float(weight[0, :4, 0].abs().max()), 0.0)
+        self.assertEqual(float(weight[0, 14:, 0].abs().max()), 0.0)
+        self.assertEqual(float(weight[0, :, 1].abs().max()), 0.0)
+
+    def test_a_locked_frame_publishes_the_solved_pose_bit_for_bit(self):
+        predicted, solved = _turn(0.0), _turn(40.0)
+        weight = torch.tensor([[[1.0]]])
+        self.assertTrue(torch.equal(contact._mix(predicted, solved, weight), solved))
+
+    def test_a_frame_with_no_weight_publishes_the_prediction_bit_for_bit(self):
+        predicted, solved = _turn(0.0), _turn(40.0)
+        weight = torch.tensor([[[0.0]]])
+        self.assertTrue(torch.equal(contact._mix(predicted, solved, weight), predicted))
+
+    def test_the_ramp_is_a_rotation_between_the_two(self):
+        predicted, solved = _turn(0.0), _turn(40.0)
+        weight = torch.tensor([[[0.5]]])
+        mixed = contact._mix(predicted, solved, weight)
+        self.assertAlmostEqual(float(_angle(predicted, mixed)), 20.0, delta=0.2)
+        self.assertAlmostEqual(float(_angle(mixed, solved)), 20.0, delta=0.2)
 
 
 if __name__ == "__main__":

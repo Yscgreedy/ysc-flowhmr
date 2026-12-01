@@ -357,12 +357,13 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
     fixed = rotation_matrix_to_rot6d(solved.reshape(batch, frames, 52, 3, 3)).to(dtype)
     if 0.0 < float(strength) < 1.0:
         fixed = blend_rot6d(rot6d, fixed, float(strength))
+    weight = C._fade(active, max(1, round(C.FADE_SECONDS * fps)))
     for foot, chain in enumerate(K.LEGS):
         if not bool(solved_frames.any()) or not bool(active[..., foot].any()):
             continue
+        ramp = weight[..., foot, None]
         for joint in chain:
-            published[..., joint, :] = torch.where(active[..., foot, None], fixed[..., joint, :],
-                                                   rot6d[..., joint, :])
+            published[..., joint, :] = C._mix(rot6d[..., joint, :], fixed[..., joint, :], ramp)
     trans_out[..., 1] = trans_out[..., 1] - (drop - bias)
 
     result = dict(motion)

@@ -80,6 +80,18 @@ def _sigma_radius(sigma_frames, frames):
     return frames - 1 if sigma_frames >= (frames - 1) / 4 else int(sigma_frames * 4 + 0.5)
 
 
+def smoothstep(count, fade):
+    """count weights that ramp in and out over fade frames and sit at one between.
+
+    A span shorter than the two ramps has no flat middle and never reaches one: it
+    spends its whole length turning, which is the honest answer for a plant too
+    short to hold a pose.
+    """
+    step = torch.arange(1, count + 1, dtype=torch.float64)
+    phase = (torch.minimum(step, count + 1 - step) / (fade + 1)).clamp(max=1.0)
+    return phase * phase * (3 - 2 * phase)
+
+
 def smooth_motion(motion, sigma_frames, finger_sigma_frames=None, keep=None):
     """Gaussian smoothing on rotations (quaternion space) and world translation.
 

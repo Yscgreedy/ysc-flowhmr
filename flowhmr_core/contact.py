@@ -16,7 +16,7 @@ from scipy.ndimage import gaussian_filter1d
 from . import kinematics as K
 from .geometry import rot6d_to_rotation_matrix, rotation_matrix_to_rot6d
 from .lbs_function import blend_shapes
-from .motionops import DERIVED_KEYS, TRANS_HINT, blend_rot6d, require_keys
+from .motionops import DERIVED_KEYS, TRANS_HINT, blend_rot6d, require_keys, smoothstep
 
 # foot_contacts order is left ankle / left toe / right ankle / right toe.
 FOOT_POINTS = (7, 10, 8, 11)
@@ -39,6 +39,7 @@ TV_ITERATIONS = 60
 SLIP_REFERENCE_FPS = 30.0    # slip is scaled to this rate so clips stay comparable
 SHIFT_LIMIT = 0.12           # m of horizontal root correction, the RGBMocap cap
 SHIFT_SIGMA_SECONDS = 0.06   # Gaussian that turns the per-frame anchor offset into a path
+FADE_SECONDS = 0.10          # s of smoothstep a plant is entered and left over
 
 
 def contact_probability(joints, foot_contacts=None, fps=30.0, floor=None):
@@ -309,14 +310,19 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
     fixed = rotation_matrix_to_rot6d(solved.reshape(batch, frames, 52, 3, 3)).to(dtype)
     if 0.0 < float(strength) < 1.0:
         fixed = blend_rot6d(rot6d, fixed, float(strength))
-    # One leg at a time: a leg that was never solved keeps the input bits exactly,
-    # instead of the round trip through matrices it would otherwise cost.
+    # A plant is entered and left over a smoothstep instead of being switched on
+    # in one frame: at the ends of a step the solved leg and the predicted one are
+    # a leg's width apart, and switching there is a one frame jolt.  The middle of
+    # a plant stays a hard lock, so a plant long enough to have one keeps the pose
+    # the solver produced, bit for bit; one leg at a time, because a leg that was
+    # never solved keeps the input bits instead of a round trip through matrices.
+    weight = _fade(active, max(1, round(FADE_SECONDS * fps)))
     for foot, chain in enumerate(K.LEGS):
         if not bool(solved_frames.any()) or not bool(active[..., foot].any()):
             continue
+        ramp = weight[..., foot, None]
         for joint in chain:
-            published[..., joint, :] = torch.where(active[..., foot, None], fixed[..., joint, :],
-                                                   rot6d[..., joint, :])
+            published[..., joint, :] = _mix(rot6d[..., joint, :], fixed[..., joint, :], ramp)
     trans_out[..., 1] = trans_out[..., 1] - (drop - bias)
 
     result = dict(motion)
@@ -460,6 +466,22 @@ def _morph(contact, gate, min_len, max_gap):
             for start, end in merged:
                 result[item, start:end, channel] = True
     return result
+
+
+def _fade(active, fade):
+    """(B,T,F) weight per plant: a smoothstep at both ends, one in between, zero outside."""
+    weight = torch.zeros(active.shape, dtype=torch.float64, device=active.device)
+    for item in range(active.shape[0]):
+        for foot in range(active.shape[-1]):
+            for start, end in _runs(active[item, :, foot]):
+                weight[item, start:end, foot] = smoothstep(end - start, fade)
+    return weight
+
+
+def _mix(predicted, solved, weight):
+    """Solved inside a plant, predicted outside it, a shortest-arc blend across the ramp."""
+    mixed = blend_rot6d(predicted, solved, weight.to(predicted.dtype))
+    return torch.where(weight >= 1.0, solved, torch.where(weight <= 0.0, predicted, mixed))
 
 
 def _runs(flags):

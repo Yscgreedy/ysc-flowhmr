@@ -138,6 +138,14 @@ class GuardTest(unittest.TestCase):
                         "the sole normal did not come up")
         self.assertGreater(float((leveled["rot6d"] - motion["rot6d"]).abs().max()), 0.0)
 
+    @unittest.skipIf(BODY is None, NO_BODY)
+    def test_a_frame_no_foot_stands_on_is_not_touched(self):
+        motion = _pitched()
+        motion["foot_contacts"][:, 12:] = 0.0
+        leveled, _ = sole.level_soles(motion, BODY, strength=1.0)
+        self.assertTrue(torch.equal(leveled["rot6d"][:, 12:], motion["rot6d"][:, 12:]),
+                        "a frame with no support foot was rewritten")
+
 
 if __name__ == "__main__":
     unittest.main()

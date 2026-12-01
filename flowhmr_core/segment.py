@@ -43,8 +43,8 @@ def plan(frames, max_frame, overlap=DEFAULT_OVERLAP):
         cuts.pop()
     # The stub's stretch goes to the slice before it, which moves its own start
     # back to the last window its length allows.  It may only do that while it
-    # still clears the slice before it by a seam: a two frame overlap would cost
-    # the seam more than the short slice does.
+    # still clears the slice before it by MIN_OVERLAP: a seam too short to fade
+    # across costs more than a short last slice does.
     while len(cuts) > 2 and frames - cuts[-2][1] < shared:
         start, stop = cuts[-1]
         pulled = max(cuts[-2][0], stop - max_frame)

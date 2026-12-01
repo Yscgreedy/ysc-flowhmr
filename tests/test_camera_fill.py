@@ -112,7 +112,7 @@ class Conditioning(unittest.TestCase):
         self.assertTrue(torch.allclose(feature[2], feature[1]))
         self.assertTrue(torch.allclose(feature[4], feature[3]))
         self.assertFalse(torch.allclose(feature[2], feature[0]))
-        self.assertIn("2 invalid replaced by the nearest valid frame", report)
+        self.assertIn("2 without a sample of their own", report)
 
     def test_the_nearest_frame_is_used_and_the_first_only_when_none_is_valid(self):
         valid = torch.tensor([False, False, True, True, False])

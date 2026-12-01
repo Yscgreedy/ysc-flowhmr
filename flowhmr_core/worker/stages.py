@@ -19,7 +19,7 @@ import time
 import numpy as np
 import torch
 
-from .. import sam3d_adapter, vggt_adapter
+from .. import sam3d_adapter, vram, vggt_adapter
 from . import camera_wire, payload, protocol, runner
 
 # One model per stage: two copies of either do not fit on an 8 GB card, so a job
@@ -107,11 +107,20 @@ def vggt_camera(job, emit, cancel):
     # The frames are the uint8 pixels VGGT preprocesses to anyway, and only the ones
     # the pass samples; 'frame_index' says where each of them sat in the clip.
     frames = torch.from_numpy(arrays["frames"]).permute(0, 3, 1, 2)
-    camera = vggt_adapter.estimate_camera(
-        model, frames, image_resolution=int(job.get("resolution", vggt_adapter.IMAGE_RESOLUTION)),
-        frame_index=arrays["frame_index"].tolist())
+    budget = int(job["budget"])
+    try:
+        camera = vggt_adapter.estimate_camera(
+            model, frames, image_resolution=int(job.get("resolution", vggt_adapter.IMAGE_RESOLUTION)),
+            sampled_frames=arrays["frame_index"].tolist(), total=int(job["total"]),
+            budget=budget)
+    except vram.Budget:
+        # Not a failure: the caller samples the whole clip again, one budget down.
+        # Thinning these frames instead would read a different set of frames than
+        # a bare pass would have picked, which is why the rung belongs to it.
+        return {"fits": False, "budget": budget}
     cancel.check()
     path, shapes = payload.write(job["output"]["dir"], "result", camera_wire.write(camera))
     if job.get("offload"):
         model.cpu()
-    return {"path": path, "arrays": shapes, "camera": camera_wire.meta(camera), "load": load}
+    return {"fits": True, "path": path, "arrays": shapes,
+            "camera": camera_wire.meta(camera), "load": load}

@@ -14,7 +14,7 @@ from ..flowhmr_core import sources
 from ..flowhmr_core import static_check
 from ..flowhmr_core import tokens as token_files
 from ..flowhmr_core import tracker as person_tracker
-from ..flowhmr_core import vggt_adapter, yolo
+from ..flowhmr_core import vram, vggt_adapter, yolo
 from ..flowhmr_core.sam3d_adapter import extract_tokens, load_sam3d
 from ..flowhmr_core.worker import WorkerUnavailable, enabled as worker_enabled
 from ..flowhmr_core.worker import interrupted as worker_interrupted
@@ -255,6 +255,31 @@ class SAM3DLoader(io.ComfyNode):
         if cached is not None:
             return io.NodeOutput(cached)
         return io.NodeOutput(_cache.put(key, load_sam3d(source, ckpt, mhr, device=target)))
+
+
+def _clip_pixels(views):
+    """A clip as BCHW uint8: the pixels VGGT's preprocessing starts from."""
+    return torch.from_numpy(np.stack(views)).permute(0, 3, 1, 2)
+
+
+def _camera_in_child(frames, source, path, device, compact, interval, resolution, offload):
+    """The camera pass in the child, one budget down each time its samples do not fit.
+
+    The sampling belongs to this side: a pass that does not fit is handed a coarser
+    set of frames taken from the whole clip, so the fallback reads the same frames
+    the pass would have picked by itself.  A child that thinned the frames it was
+    given would sample a different set, and the numbers would move with the memory.
+    """
+    budgets = vggt_adapter.camera_budgets(device)
+    for budget in budgets:
+        with worker_jobs.vggt(frames, source, path, str(device), compact=compact,
+                              interval=interval, budget=budget, resolution=resolution,
+                              offload=offload) as job:
+            event = worker_run(job, cancel=worker_interrupted)
+            if event["fits"]:
+                # The job's directory goes away when this block ends: read it here.
+                return worker_jobs.vggt_result(event)
+    raise vram.Budget(f"vggt camera pass: none of the sample budgets {budgets} fits")
 
 
 def _camera_array(image, intrinsics, frames):
@@ -582,25 +607,19 @@ class FlowHMRVGGTCamera(io.ComfyNode):
             if held is not None:
                 held.cpu()          # the child loads its own copy of 4.3 GB
             try:
-                with worker_jobs.vggt(_support.frames_view(image), source, path, str(target),
-                                      compact=compact, interval=interval, resolution=resolution,
-                                      offload=offload_after) as job:
-                    event = worker_run(job, cancel=worker_interrupted)
-                    # The job's directory goes away when this block ends: read it here.
-                    camera = worker_jobs.vggt_result(event)
+                camera = _camera_in_child(_support.frames_view(image), source, path, target,
+                                          compact, interval, resolution, offload_after)
                 return io.NodeOutput(camera, vggt_adapter.camera_report(camera))
             except WorkerUnavailable as error:
                 _worker_problem("vggt camera", error)
         model = _cache.get(key) or _cache.put(
             key, vggt_adapter.load_vggt(source, path, device=target, compact=compact))
         model.activate(target)
-        # The same frames the worker would have written, and the same pixels
-        # frames_view hands every other node: the pass reads uint8 either way.
-        views = _support.frames_view(image)
-        picks = vggt_adapter.camera_picks(len(views), interval)
-        frames = torch.from_numpy(np.stack([views[index] for index in picks])).permute(0, 3, 1, 2)
+        # The same pixels frames_view hands every other node, and the pass picks
+        # its own samples here: with the clip in hand there is nothing to thin.
+        frames = _clip_pixels(_support.frames_view(image))
         try:
-            camera = vggt_adapter.estimate_camera(model, frames, frame_index=picks,
+            camera = vggt_adapter.estimate_camera(model, frames, interval=interval,
                                                   image_resolution=resolution)
         finally:
             if offload_after:

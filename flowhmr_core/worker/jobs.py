@@ -45,23 +45,27 @@ def sam3d(handle, frames, boxes, camera, hand_stride=1, offload=False):
 
 
 @contextlib.contextmanager
-def vggt(frames, source, checkpoint, device, compact=True, interval=1, resolution=None,
-         offload=False):
+def vggt(frames, source, checkpoint, device, compact=True, interval=1, budget=None,
+         resolution=None, offload=False):
     """A camera job for one clip, carrying only the frames its pass samples.
 
-    VGGT reads all of its samples at once, so a clip is sampled down to
-    MAX_CAMERA_FRAMES at 'interval' before anything is written: the full clip at
-    resolution was a gigabyte of disk for pixels the child then inflated to
-    float32 to throw away.  'frame_index' says where each written frame sat.
+    VGGT reads all of its samples at once, so a clip is sampled down to 'budget'
+    at 'interval' before anything is written: the full clip at resolution was a
+    gigabyte of disk for pixels the child then inflated to float32 to throw away.
+    'frame_index' says where each written frame sat, and 'total' how long the clip
+    is - a pass that does not fit is re-sampled by the caller from the whole clip,
+    one budget down, never from the frames this job happened to carry.
     """
-    picks = vggt_adapter.camera_picks(int(len(frames)), int(interval))
+    total = int(len(frames))
+    budget = int(budget or vggt_adapter.MAX_CAMERA_FRAMES)
+    picks = vggt_adapter.camera_picks(total, int(interval), budget)
     arrays = {"frames": np.stack([frames[index] for index in picks]).astype(np.uint8, copy=False),
               "frame_index": np.asarray(picks, dtype=np.int64)}
     with _directory(arrays) as job:
         job.update({"stage": runner.VGGT_CAMERA,
                     "model": {"source": str(source), "checkpoint": os.path.abspath(str(checkpoint)),
                               "device": str(device), "compact": bool(compact)},
-                    "interval": int(interval), "offload": bool(offload)})
+                    "total": total, "budget": budget, "offload": bool(offload)})
         if resolution is not None:
             job["resolution"] = int(resolution)
         yield job
@@ -96,6 +100,9 @@ def sam3d_result(event, checkpoint=""):
 
 def vggt_result(event):
     """A finished camera job as the nodes read it: the dict camera_report takes."""
+    if not event.get("fits"):
+        raise ValueError(f"this camera job has no result: no pass at budget "
+                         f"{event.get('budget')} fit")
     return camera_wire.restore(payload.read(event["path"], event["arrays"]),
                                event.get("camera") or {})
 

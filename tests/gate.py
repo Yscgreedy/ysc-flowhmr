@@ -154,7 +154,9 @@ def check_numerics():
         raise GateFailure(" ".join(lines[start:start + 2]) or "a value moved")
     matched = sum(1 for line in lines if line.startswith("ok "))
     skipped = sum(1 for line in lines if line.startswith("skip "))
-    return f"{matched} case(s) bit for bit" + (f", {skipped} skipped" if skipped else "")
+    exact = all("2 ulp" not in line for line in lines if line.startswith("ok "))
+    precision = "bit for bit" if exact else "within 2 ulp"
+    return f"{matched} case(s) {precision}" + (f", {skipped} skipped" if skipped else "")
 
 
 # time

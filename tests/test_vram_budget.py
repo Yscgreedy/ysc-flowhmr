@@ -229,7 +229,9 @@ class Camera(unittest.TestCase):
         self._saved = {name: getattr(vggt_adapter, name)
                        for name in ("_import_vggt", "_preprocess_frames", "_predict_pose")}
         vggt_adapter._import_vggt = lambda source: (None, self._encode)
-        vggt_adapter._preprocess_frames = lambda frames, resolution: frames
+        # Skip the real .to(cuda) move so this runs on CPU-only builds too.
+        vggt_adapter._preprocess_frames = lambda frames, resolution: types.SimpleNamespace(
+            to=lambda device: frames)
         vggt_adapter._predict_pose = self._predict
 
     def tearDown(self):

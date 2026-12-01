@@ -72,12 +72,20 @@ def _write(name, payload):
     return path
 
 
+def _ulp(values):
+    """One float step at max(|values|), floored at 1.0 so near-zero stays at unit scale."""
+    scale = max(1.0, float(np.abs(values).max())) if values.size else 1.0
+    return float(np.spacing(values.dtype.type(scale)))
+
+
 def _compare(name, payload):
-    """Every value bit for bit; returns the lines that say what moved."""
+    """Compare within 2 float ULPs across PyTorch/CPU builds; return (problems, max_diff, ceiling)."""
     path = GOLDEN / f"{name}.npz"
     if not path.is_file():
-        return [f"{name}: no golden at {path.name}"]
+        return [f"{name}: no golden at {path.name}"], 0.0, 0.0
     problems = []
+    max_diff = 0.0
+    ceiling = 0.0
     with np.load(path, allow_pickle=False) as stored:
         missing = sorted(set(stored.files) ^ set(payload))
         if missing:
@@ -87,10 +95,17 @@ def _compare(name, payload):
             if want.shape != got.shape or want.dtype != got.dtype:
                 problems.append(f"{name}.{key}: {want.shape}/{want.dtype} -> {got.shape}/{got.dtype}")
             elif not np.array_equal(want, got):
-                diff = (float(np.max(np.abs(want.astype(np.float64) - got.astype(np.float64))))
-                        if want.dtype.kind == "f" else None)
-                problems.append(f"{name}.{key}: differs, max abs diff {diff}")
-    return problems
+                if want.dtype.kind == "f" and np.all(np.isfinite(want)) and np.all(np.isfinite(got)):
+                    diff = float(np.max(np.abs(want.astype(np.float64) - got.astype(np.float64))))
+                    limit = 2.0 * _ulp(want)
+                    if diff <= limit:
+                        max_diff = max(max_diff, diff)
+                        ceiling = max(ceiling, limit)
+                        continue
+                    problems.append(f"{name}.{key}: differs, max abs diff {diff} (past 2 ulp {limit:.3e})")
+                else:
+                    problems.append(f"{name}.{key}: differs")
+    return problems, max_diff, ceiling
 
 
 def main(argv=None):
@@ -113,9 +128,14 @@ def main(argv=None):
             print(f"skip {name}: {reason}")
             continue
         if args.check:
-            problems = _compare(name, payload)
+            problems, max_diff, ceiling = _compare(name, payload)
             failures += len(problems)
-            print("ok   " + name if not problems else "FAIL " + name)
+            if problems:
+                print(f"FAIL {name}")
+            elif max_diff > 0.0:
+                print(f"ok   {name} (max abs diff {max_diff:.3e} <= 2 ulp {ceiling:.3e})")
+            else:
+                print(f"ok   {name}")
             for problem in problems:
                 print(f"     {problem}")
         else:

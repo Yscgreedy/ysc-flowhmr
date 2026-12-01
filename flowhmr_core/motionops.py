@@ -358,12 +358,7 @@ def resample_motion(motion, frames, fps=None):
 
     mats = rot6d_to_rotation_matrix(rot6d.reshape(-1, 6)).reshape(rot6d.shape[0], source, -1, 3, 3)
     quat = _matrix_to_quat(mats)
-    qa, qb = quat[:, low], quat[:, high]
-    dot = (qa * qb).sum(dim=-1, keepdim=True)
-    qb = torch.where(dot < 0, -qb, qb)
-    blended = qa * (1 - weight) + qb * weight
-    blended = blended / blended.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-    new_mats = _quat_to_matrix(blended)
+    new_mats = _quat_to_matrix(_slerp(quat[:, low], quat[:, high], weight))
 
     result = dict(motion)
     new_rot = rotation_matrix_to_rot6d(new_mats).to(rot6d.dtype)
@@ -489,6 +484,29 @@ def blend_rot6d(first, second, alpha):
     blended = quat_a * (1 - alpha) + quat_b * alpha
     blended = blended / blended.norm(dim=-1, keepdim=True).clamp_min(1e-8)
     return rotation_matrix_to_rot6d(_quat_to_matrix(blended)).to(first.dtype)
+
+
+def _slerp(qa, qb, weight):
+    """Shortest-arc interpolation between two quaternion stacks, at a constant rate.
+
+    A normalised straight blend lands on the same rotations at the ends and reaches
+    the middle at the same time (the arc is symmetric), but it turns fastest in the
+    middle: a quarter of the way across a 170 degree step is 35.8 degrees instead of
+    42.5, so a resampled clip speeds up and slows down inside every step.  The
+    weights are the sine of the remaining angle, which is the constant-rate answer.
+
+    A pair that is nearly the same rotation has a sine of nearly zero; there the
+    straight blend is exact and the division is skipped rather than guarded by a
+    denominator that would carry the whole result.
+    """
+    dot = (qa * qb).sum(dim=-1, keepdim=True)
+    qb = torch.where(dot < 0, -qb, qb)
+    angle = torch.acos(dot.clamp(-1.0, 1.0))
+    sine = torch.sin(angle)
+    arc = (torch.sin((1 - weight) * angle) * qa
+           + torch.sin(weight * angle) * qb) / sine.clamp_min(1e-6)
+    blended = torch.where(sine > 1e-6, arc, qa * (1 - weight) + qb * weight)
+    return blended / blended.norm(dim=-1, keepdim=True).clamp_min(1e-8)
 
 
 def _matrix_to_quat(mats):

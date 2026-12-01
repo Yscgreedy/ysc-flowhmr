@@ -115,5 +115,32 @@ class YawTest(unittest.TestCase):
             self.assertTrue(torch.equal(still[key], motion[key]), key)
 
 
+class ResampleTest(unittest.TestCase):
+    """A frame between two decoded ones sits on the arc, at a constant rate."""
+
+    def _turned(self, degrees):
+        motion = _walk(frames=len(degrees))
+        rot6d = torch.cat([_rot6d(value) for value in degrees], dim=1)
+        motion["rot6d"] = rot6d
+        motion["root_rot6d"] = rot6d[:, :, 0]
+        motion["body_rot6d"] = rot6d[:, :, 1:]
+        return motion
+
+    def test_the_steps_are_equal(self):
+        # A quarter of the way across a 170 degree step is 42.5 degrees; the chord
+        # between the two rotations arrives at 35.8 and catches up by the middle.
+        out = motionops.resample_motion(self._turned([0.0, 170.0]), 5)
+        origin = _rot6d(0.0)[0, 0, 0]
+        angles = [float(_angle(out["rot6d"][0, frame, 0], origin)) for frame in range(5)]
+        for frame, want in enumerate((0.0, 42.5, 85.0, 127.5, 170.0)):
+            self.assertAlmostEqual(angles[frame], want, delta=0.1,
+                                   msg=f"frame {frame} is {angles[frame]:.2f} deg round, not {want}")
+
+    def test_a_step_across_the_wrap_stays_on_the_short_arc(self):
+        out = motionops.resample_motion(self._turned([-170.0, 170.0]), 3)
+        middle = _angle(out["rot6d"][0, 1, 0], _rot6d(180.0)[0, 0, 0])
+        self.assertAlmostEqual(float(middle), 0.0, delta=0.5)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -321,7 +321,7 @@ def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offl
         sam3d.cpu()
         try:
             with worker_jobs.sam3d(sam3d, frames, boxes, camera, hand_stride,
-                                   offload=offload_after) as job:
+                                   offload=offload_after, device=device) as job:
                 event = worker_run(job, worker_jobs.progress(on_progress),
                                    cancel=worker_interrupted)
                 # The job's directory goes away when this block ends: read it here.

@@ -27,14 +27,15 @@ WORKER_DIRECTORY = "flowhmr-worker-"
 
 
 @contextlib.contextmanager
-def sam3d(handle, frames, boxes, camera, hand_stride=1, offload=False):
+def sam3d(handle, frames, boxes, camera, hand_stride=1, offload=False, device=None):
     """A token job for one clip, with its frames written out for the child.
 
     'handle' is the loaded SAM 3D Body the node holds: the child needs the same
-    weights and device, not the object.  The caller evicts that copy first -
-    two of them do not fit on an 8 GB card.
+    weights and target device, not the object.  The caller evicts that copy first
+    - two of them do not fit on an 8 GB card - which moves 'handle' to cpu, so
+    it passes the device the child should run on explicitly.
     """
-    spec = _sam3d_spec(handle)
+    spec = _sam3d_spec(handle, device=device)
     arrays = {"frames": np.stack(frames).astype(np.uint8, copy=False),
               "boxes": np.ascontiguousarray(boxes, dtype=np.float32),
               "camera": np.ascontiguousarray(camera, dtype=np.float32)}
@@ -119,7 +120,7 @@ def progress(on_progress):
     return handle
 
 
-def _sam3d_spec(handle):
+def _sam3d_spec(handle, device=None):
     """The weights the child loads: the ones this handle holds, and their home.
 
     The tree comes from the package this process actually imported, not from the
@@ -141,8 +142,9 @@ def _sam3d_spec(handle):
         mhr = os.path.join(str(root), "assets", "mhr_model.pt")
     if not os.path.isfile(mhr):
         raise FileNotFoundError(f"assets/mhr_model.pt next to {checkpoint} is required")
+    target = handle.device if device is None else device
     return {"source": str(source), "checkpoint": os.path.abspath(str(checkpoint)),
-            "mhr": os.path.abspath(mhr), "device": str(handle.device)}
+            "mhr": os.path.abspath(mhr), "device": str(target)}
 
 
 def _loaded_tree(package):

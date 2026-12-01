@@ -101,6 +101,34 @@ class Staging(unittest.TestCase):
                 perception.FlowHMRTokenCache.execute(self.frame, self.boxes, 1, "", sam3d=handle)
         self.assertEqual([str(move) for move in handle.moves], ["cpu"], "none goes to the card")
 
+    def test_the_worker_job_receives_the_target_device_even_after_evicting_the_handle(self):
+        handle = _Handle()
+        seen = {}
+
+        def capture_run(job, *_args, **_kwargs):
+            seen["device"] = job["model"]["device"]
+            return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ckpt = root / "sam3d.ckpt"
+            ckpt.write_bytes(b"ckpt")
+            (root / "assets").mkdir()
+            (root / "assets" / "mhr_model.pt").write_bytes(b"mhr")
+            handle.checkpoint = str(ckpt)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(perception, "worker_enabled", lambda: True))
+                stack.enter_context(mock.patch.object(perception, "worker_run", capture_run))
+                stack.enter_context(mock.patch.object(perception.worker_jobs, "sam3d_result",
+                                                      lambda *_a, **_k: _tokens()))
+                stack.enter_context(mock.patch.object(perception.worker_jobs, "_loaded_tree",
+                                                      lambda _pkg: str(ROOT / "third_party" / "sam-3d-body")))
+                stack.enter_context(mock.patch.object(perception._support, "torch_device",
+                                                      lambda name: torch.device("cuda")))
+                perception.SAM3DFeatureExtract.execute(handle, self.frame, self.boxes, hand_stride=1)
+        self.assertEqual(seen["device"], "cuda")
+        self.assertEqual(str(handle.device), "cpu")
+
 
 if __name__ == "__main__":
     unittest.main()

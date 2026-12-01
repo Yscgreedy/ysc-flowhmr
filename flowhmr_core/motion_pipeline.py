@@ -113,9 +113,14 @@ def _length_to_mask(lengths, max_len):
     return torch.arange(max_len, device=lengths.device).expand(len(lengths), max_len) < lengths
 
 
-def _manual_seed_noise(shape, seed, device, dtype):
+def _manual_seed_noise(shape, seed, device):
+    """The ODE's starting state, float32 whatever the net runs at.
+
+    Only the network's own forward pass is worth bf16; the step arithmetic that
+    accumulates on top of it is not, and a bf16 state would round every step.
+    """
     generator = torch.Generator(device="cpu").manual_seed(int(seed))
-    return torch.randn(shape, generator=generator, dtype=torch.float32).to(device=device, dtype=dtype)
+    return torch.randn(shape, generator=generator, dtype=torch.float32).to(device=device)
 
 
 PREFIXES = ("motion_transformer.", "model.motion_transformer.", "network.",
@@ -226,7 +231,7 @@ class FlowHMRModel:
         length = int(frames)
 
         noise = torch.cat([
-            _manual_seed_noise((1, frames, self.latent_dim), value, self.device, dtype) for value in seeds
+            _manual_seed_noise((1, frames, self.latent_dim), value, self.device) for value in seeds
         ], dim=0)
         repeat = noise.shape[0]
         ctxt, vtxt, mask, _ = self._conditioning(feature, steps, cfg_scale, length, dtype)
@@ -238,7 +243,7 @@ class FlowHMRModel:
 
         do_cfg = cfg_scale > 1.0
         x = noise
-        grid = torch.linspace(0, 1, steps + 1, device=self.device, dtype=dtype)
+        grid = torch.linspace(0, 1, steps + 1, device=self.device, dtype=torch.float32)
         t_eps = 1.0 / steps
 
         def velocity(t, value):
@@ -246,14 +251,15 @@ class FlowHMRModel:
             # divides by (1 - t), so the evaluation time stops one step short of 1.
             t = t.clamp(max=1.0 - t_eps)
             x_input = torch.cat([value, value], dim=0) if do_cfg else value
+            # The state stays float32; only the forward pass pays for the half precision.
             pred = self.network(
-                x=x_input,
+                x=x_input.to(dtype),
                 ctxt_input=ctxt,
                 vtxt_input=vtxt,
-                timesteps=t.expand(x_input.shape[0]),
+                timesteps=t.expand(x_input.shape[0]).to(dtype),
                 x_mask_temporal=mask,
                 ctxt_mask_temporal=mask,
-            )
+            ).float()
             if self.pred_type == "velocity":
                 out = pred
             elif self.pred_type == "x1":

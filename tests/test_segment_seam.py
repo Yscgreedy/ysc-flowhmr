@@ -30,6 +30,7 @@ import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import comfy_stub
 import torch
@@ -263,6 +264,50 @@ class RootSeamTest(unittest.TestCase):
         joined = seam.blend_channel(first["trans"], second["trans"], 1, "root")
         self.assertEqual(joined.shape[1], 7)
         self.assertLess(float((joined[:, 3:4] - first["trans"][:, 3:4]).abs().max()), 1e-6)
+
+
+class RealOverlapTest(unittest.TestCase):
+    """The seam two takes really have, not the one the widget asks for."""
+
+    @staticmethod
+    def _slices(frames=712, max_frame=360):
+        """The takes segment.plan hands out, each carrying the span it was cut from."""
+        motion = _clip(frames)
+        return [dict(_cut(motion, start, stop), segment_bounds=[[start, stop]])
+                for start, stop in segment.plan(frames, max_frame)]
+
+    def test_a_seam_longer_than_the_shared_stretch_is_shortened(self):
+        first, second = self._slices()
+        joined, printed = _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual(joined["rot6d"].shape[1], 712,
+                         "frames were dropped or counted twice at the seam")
+        self.assertIn("the two takes share 8 frames, not 12", printed)
+
+    def test_the_heading_is_aligned_across_the_seam_that_is_there(self):
+        first, second = self._slices()
+        with mock.patch.object(seam, "align_heading", wraps=seam.align_heading) as aligned:
+            _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual(aligned.call_args[0][2], 8,
+                         "the heading pass was handed the widget's number")
+
+    def test_the_spans_are_the_plan_the_shot_was_cut_with(self):
+        first, second = self._slices()
+        joined, _ = _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual([tuple(pair) for pair in joined["segment_bounds"]],
+                         segment.plan(712, 360))
+
+    def test_a_seam_the_takes_can_fill_is_left_alone(self):
+        motion = _clip(600)
+        takes = [dict(_cut(motion, start, stop), segment_bounds=[[start, stop]])
+                 for start, stop in segment.plan(600, 360)]
+        joined, printed = _join(takes[0], takes[1], segment_policy="auto", seam_blend=12)
+        self.assertEqual(joined["rot6d"].shape[1], 600)
+        self.assertNotIn("share", printed)
+
+    def test_takes_that_carry_no_span_keep_the_number_asked_for(self):
+        joined, printed = _join(_clip(9), _clip(7), segment_policy="auto", seam_blend=4)
+        self.assertEqual(joined["rot6d"].shape[1], 12)
+        self.assertNotIn("share", printed)
 
 
 def _angle_to(first, second):

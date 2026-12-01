@@ -598,8 +598,8 @@ def _root_accel(trans, fps):
     """Mean root acceleration from the three point stencil, the metrics definition."""
     if trans.shape[1] < 3:
         return 0.0
-    jerk = trans[:, 2:] - 2.0 * trans[:, 1:-1] + trans[:, :-2]
-    return float(jerk.norm(dim=-1).mean()) * float(fps) ** 2
+    accel = trans[:, 2:] - 2.0 * trans[:, 1:-1] + trans[:, :-2]
+    return float(accel.norm(dim=-1).mean()) * float(fps) ** 2
 
 
 def _travel(trans):

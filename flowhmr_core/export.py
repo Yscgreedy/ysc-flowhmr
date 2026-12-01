@@ -16,10 +16,11 @@ import numpy as np
 
 import torch
 
-from .geometry import angle_axis_to_rotation_matrix, rotation_matrix_to_rot6d, rot6d_to_rotation_matrix
+from .geometry import (angle_axis_to_rotation_matrix, rotation_matrix_to_angle_axis,
+                       rotation_matrix_to_rot6d, rot6d_to_rotation_matrix)
 from .motionops import TRANS_HINT, require_keys
 from .rig_names import PROFILES, bone_names
-from .smpl import JOINT_NAMES, rodrigues_to_axis_angle
+from .smpl import JOINT_NAMES
 
 
 def _producer_version():
@@ -103,7 +104,9 @@ def smplh_params(motion, body, index=0):
     if trans.shape[0] == 1:
         trans = trans.expand(rot6d.shape[0], -1)
     matrices = _export_rotation(rot6d_to_rotation_matrix(rot6d))
-    poses = rodrigues_to_axis_angle(matrices.reshape(-1, 3, 3)).reshape(matrices.shape[0], -1, 3)
+    # Through the quaternion: at a half turn sin(theta) is zero and R - R^T has no
+    # antisymmetric part left, so a Rodrigues formula has no axis to read there.
+    poses = rotation_matrix_to_angle_axis(matrices.reshape(-1, 3, 3)).reshape(matrices.shape[0], -1, 3)
     return {
         "poses": poses.detach().cpu().numpy().astype(np.float32),
         "betas": shapes.reshape(-1)[: body.num_betas].detach().cpu().numpy().astype(np.float32),

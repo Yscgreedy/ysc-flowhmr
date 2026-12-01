@@ -1,10 +1,15 @@
-"""What the parameter files say about a rotation, and the pose they have to carry.
+"""What the parameter files say: one frame, and a half turn that survives it.
 
-The axis-angle has a way to lose a rotation that no re-orthonormalisation shows up
-in: at a half turn sin(theta) is zero and R - R^T has no antisymmetric part left, so
-a Rodrigues formula has no axis to read and writes zeros.  A joint that reaches pi -
-which the export's own 180 degree yaw puts the root at - came out as no rotation at
-all, and the root flipped.
+FlowHMR predicts in the model's own frame; the SMPL-H parameter files are written
+in the desktop app's, which is the model turned 180 degrees about Y (README
+4.7.1).  `rot6d` is the truth (docs/contracts/motion_schema.md), so the file has
+to describe one pose twice - through `rot6d` and through `poses` - instead of
+holding the root rotation in one frame and the view of it in the other.
+
+The axis-angle has a second way to lose the same rotation: at a half turn
+sin(theta) is zero and R - R^T has no antisymmetric part left, so a Rodrigues
+formula has no axis to read and writes zeros.  A joint that reaches pi - which the
+export's own 180 degree yaw puts the root at - came out as no rotation at all.
 
     python -m unittest discover -s tests -p "test_export_frame.py" -v
 """
@@ -15,6 +20,7 @@ import importlib
 import importlib.util
 import math
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -81,11 +87,18 @@ def _motion(root_matrix=None, joint=1, matrix=None):
         rot6d[0, :, joint] = _rot6d(matrix)
     if root_matrix is not None:
         rot6d[0, :, 0] = _rot6d(root_matrix)
+    trans = torch.arange(FRAMES * 3, dtype=torch.float32).reshape(1, FRAMES, 3) * 0.1
     return {"rot6d": rot6d,
             "shapes": torch.zeros(1, 1, 16),
-            "trans": torch.zeros(1, FRAMES, 3),
+            "trans": trans,
+            "pelvis_world": trans.clone(),
             "fps": 30.0,
             "body_reference": "neutral"}
+
+
+def _archive(path):
+    with np.load(path, allow_pickle=False) as archive:
+        return {key: archive[key] for key in archive.files}
 
 
 class HalfTurnTest(unittest.TestCase):
@@ -109,6 +122,55 @@ class HalfTurnTest(unittest.TestCase):
         matrix = _matrix(math.pi, [0.0, 1.0, 0.0])
         stored = export.smplh_params(_motion(root_matrix=matrix), BODY, 0)["poses"][0, 0]
         self._assert_rotation(stored, export._export_rotation(matrix[None])[0])
+
+
+class ExportFrameTest(unittest.TestCase):
+    """One file, one frame: rot6d, poses, trans and the root path all agree."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.path = Path(self.folder.name) / "motion.npz"
+        self.motion = _motion(root_matrix=_matrix(math.pi, [0.0, 1.0, 0.0]),
+                              matrix=_matrix(0.7, [0.0, 1.0, 0.0]), joint=3)
+        export.save_npz(self.motion, BODY, self.path, 30.0)
+        self.payload = _archive(self.path)
+
+    def test_poses_and_rot6d_describe_the_same_pose(self):
+        from_rot6d = geometry.rot6d_to_rotation_matrix(torch.as_tensor(self.payload["rot6d"]))
+        from_poses = geometry.angle_axis_to_rotation_matrix(
+            torch.as_tensor(self.payload["poses"]).reshape(-1, 3)).reshape(from_rot6d.shape)
+        self.assertTrue(torch.allclose(from_poses, from_rot6d, atol=1e-5),
+                        "the file's poses and its rot6d are 180 degrees apart")
+
+    def test_the_root_rotation_is_the_model_rotation_yawed(self):
+        model = geometry.rot6d_to_rotation_matrix(self.motion["rot6d"][0])
+        stored = geometry.rot6d_to_rotation_matrix(torch.as_tensor(self.payload["rot6d"]))
+        self.assertTrue(torch.allclose(stored[:, 0], export._export_rotation(model)[:, 0], atol=1e-6))
+        self.assertTrue(torch.equal(stored[:, 1:], model[:, 1:]),
+                        "only the root moves: the child joints are body relative")
+
+    def test_the_root_path_travels_with_the_translation(self):
+        self.assertTrue(np.array_equal(self.payload["pelvis_world"], self.payload["trans"]),
+                        "a root path written in another frame than trans")
+
+    def test_the_round_trip_gives_back_the_motion_bit_for_bit(self):
+        back, info = export.read_npz(self.path)
+        self.assertEqual(info["truth"], "rot6d")
+        for key in ("rot6d", "trans"):
+            with self.subTest(key=key):
+                self.assertTrue(np.array_equal(back[key].numpy(), self.motion[key].numpy()))
+
+    def test_a_file_in_the_older_layout_still_reads(self):
+        """Layout 1 wrote the root in the model frame: it is not yawed on the way in."""
+        older = dict(self.payload)
+        older["rot6d"] = export._yaw_rot6d(torch.as_tensor(older["rot6d"])).numpy()
+        older["schema_version"] = np.int64(1)
+        path = Path(self.folder.name) / "layout_1.npz"
+        np.savez(path, **older)
+        back, info = export.read_npz(path)
+        self.assertEqual(info["schema_version"], 1)
+        self.assertTrue(np.array_equal(back["rot6d"].numpy(), self.motion["rot6d"].numpy()))
 
 
 if __name__ == "__main__":

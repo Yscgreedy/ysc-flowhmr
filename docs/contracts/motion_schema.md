@@ -10,14 +10,20 @@ seam pass belongs to L-D; the key table is guarded by `tests/test_motion_keys.py
   re-orthonormalised - is the only truth (D-09).  A view that needs a rotation matrix
   rebuilds it from `rot6d` and never the other way round.
 - `poses` / `betas` / `Rh` are compatibility fields written for readers of the
-  older layout: `poses` is the re-orthonormalised axis-angle of the same rotations,
-  `betas` the same numbers as `shapes`.  They are derived, they are allowed to be
-  absent, and nothing may depend on them being present.  D-09 keeps them because the
-  desktop app and the external SMPL tools read `poses` and nothing else.
-- `read_npz` reads `rot6d` as stored.  Only a file without it - one another tool
-  wrote - goes through `poses`, which costs one re-orthonormalisation per joint and
-  moves the numbers; the summary says `truth: poses` so a caller can see which path
-  ran, and the Export / Load reports print it.
+  older layout: `poses` is the re-orthonormalised axis-angle of the same rotations -
+  the same pose, in the file's frame (see "The file's frame" below), never a second
+  pose 180 degrees away - and `betas` the same numbers as `shapes`.  They are
+  derived, they are allowed to be absent, and nothing may depend on them being
+  present.  D-09 keeps them because the desktop app and the external SMPL tools read
+  `poses` and nothing else.
+- `read_npz` reads `rot6d` as stored, then takes the export frame's root yaw back
+  off both it and `trans`.  That is a change of basis - a 180 degree turn about Y is
+  its own inverse and moves no other bit - so the rotation is still not
+  re-orthonormalised: a clip returns as the model produced it.  Only a file without
+  `rot6d` - one another tool wrote - goes through `poses`, which costs one
+  re-orthonormalisation per joint and moves the numbers; the summary says
+  `truth: poses` so a caller can see which path ran, and the Export / Load reports
+  print it.
 - GLB / CSV / JSON are views.  They may be rebuilt from the parameters alone and may
   carry no information the parameters do not have.
 
@@ -54,13 +60,36 @@ within 2 ulp.
 declaration with the archive the writer just produced, so a key cannot be dropped or
 added without the declaration moving with it.
 
+- **Layout 2** is what this build writes: the whole file in one frame, the root
+  rotation included.  **Layout 1** wrote `poses` and `trans` in that frame but left
+  `rot6d` in the model frame, so a reader that took the truth source got the root 180
+  degrees from the compatibility view beside it.  Layout 1 still reads, with its root
+  left as it was written - a clip exported by the release before this one comes back
+  bit for bit, which is what makes the change safe to migrate.
 - A file **without** `schema_version` is the layout the desktop app and this pack wrote
   before E3.  It still reads: everything up to that point wrote the same parameter keys.
-- A file with a **different** number is refused with a clear error.  The same keys may
-  mean something else in a layout this build does not know, and a reader that guesses
-  would hand back a motion that measures wrong.
+- A file with a number this build does not know is refused with a clear error.  The same
+  keys may mean something else in a layout this build does not know, and a reader that
+  guesses would hand back a motion that measures wrong.
 - `schema_version` and `producer_version` are file metadata, not motion keys.  They
   never appear in the motion dict.
+
+## The file's frame
+
+The parameters are written in the desktop app's convention: the root rotation is
+composed with a 180 degree turn about Y (the model works in +X left, +Y up, +Z
+forward), and the translation - with every other position on the root path,
+`pelvis_world` and `smooth_root_pos` - is turned the same way.  That is why a file
+can go straight into the upstream `convert_npz_to_fbx` without a turn of its own,
+and why the two ends are interchangeable.
+
+One frame, not two: `poses` and `Rh` are derived from the turned rotations, so the
+compatibility view and the truth source describe the same pose.  `read_npz` takes
+the whole turn back off - the root's yaw on the rotation, the yaw on the
+translation - so the motion it returns is in the model's frame, which is where every
+other pass in this pack works.  The file and the model are two views of one clip and
+neither is allowed to disagree with the other; a file that says the root twice, 180
+degrees apart, is the bug layout 2 closed.
 
 Besides the fixed fields, the writer stores the optional channels the motion carries:
 `foot_contacts`, `local_joints_positions`, `smooth_root_pos`, `pelvis_world`,

@@ -19,7 +19,7 @@ import torch
 from . import kinematics as K
 from .geometry import (angle_axis_to_rotation_matrix, rotation_matrix_to_angle_axis,
                        rotation_matrix_to_rot6d, rot6d_to_rotation_matrix)
-from .motionops import DERIVED_KEYS, blend_rot6d
+from .motionops import DERIVED_KEYS, blend_rot6d, smoothstep
 
 ANKLES = (7, 8)
 TOES = (10, 11)
@@ -105,13 +105,6 @@ def _runs(flags):
         yield start, len(flags)
 
 
-def _smoothstep(count, fade):
-    """Ramp in and out over fade frames, flat in the middle."""
-    step = torch.arange(1, count + 1, dtype=torch.float64)
-    phase = (torch.minimum(step, count + 1 - step) / (fade + 1)).clamp(max=1.0)
-    return phase * phase * (3 - 2 * phase)
-
-
 def _plan(support, line, fps):
     """Support spans long enough to correct, plus the smoothstep weight over each.
 
@@ -129,7 +122,7 @@ def _plan(support, line, fps):
                 if end - start < minimum:
                     continue
                 spans.append((batch, foot, start, end))
-                ramp[batch, start:end, foot] = _smoothstep(end - start, fade).to(ramp.dtype)
+                ramp[batch, start:end, foot] = smoothstep(end - start, fade).to(ramp.dtype)
     return spans, ramp
 
 
@@ -189,7 +182,10 @@ def _residual(rot6d, heel, fore, world, weight, max_deg):
         # Keep half a millimetre of clearance: the lowest skin vertex moves with the foot.
         error = torch.sign(line[:, 1]) * (line[:, 1].abs() - 0.0005).clamp_min(0.0)
         pitch = torch.atan2(error, span.clamp_min(0.05)).clamp(-limit, limit)
-        turn = angle_axis_to_rotation_matrix(axis * (pitch * weight[active, foot]).unsqueeze(-1))
+        # The pitch is the full residual; how much of it lands is the one blend
+        # below, the same weight the leveling pass used.  Weighting both would
+        # square it, so half a span would get a quarter of its correction.
+        turn = angle_axis_to_rotation_matrix(axis * pitch.unsqueeze(-1))
         wanted = turn @ world[active, ankle]
         parent = world[active, K.LEGS[foot][1]].transpose(-1, -2)
         target6 = rotation_matrix_to_rot6d(parent @ wanted)

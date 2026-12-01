@@ -124,7 +124,7 @@ def _stance(frames=40, flight=(18, 22)):
     """
     rot6d = torch.zeros(1, frames, 52, 6)
     rot6d[..., 0] = 1.0
-    rot6d[..., 4] = 1.0
+    rot6d[..., 3] = 1.0
     contacts = torch.ones(1, frames, 4)
     contacts[:, flight[0]:flight[1]] = 0.0
     return {"rot6d": rot6d, "shapes": torch.zeros(1, 1, 16),

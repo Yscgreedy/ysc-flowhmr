@@ -16,10 +16,11 @@ import numpy as np
 
 import torch
 
-from .geometry import angle_axis_to_rotation_matrix, rotation_matrix_to_rot6d, rot6d_to_rotation_matrix
+from .geometry import (angle_axis_to_rotation_matrix, rotation_matrix_to_angle_axis,
+                       rotation_matrix_to_rot6d, rot6d_to_rotation_matrix)
 from .motionops import TRANS_HINT, require_keys
 from .rig_names import PROFILES, bone_names
-from .smpl import JOINT_NAMES, rodrigues_to_axis_angle
+from .smpl import JOINT_NAMES
 
 
 def _producer_version():
@@ -43,7 +44,13 @@ PRODUCER_VERSION = _producer_version()
 # desktop app and this pack wrote before the schema was declared; it still
 # reads.  A different number is refused rather than guessed at: a reader that
 # does not know what changed would hand back a motion that measures wrong.
-SCHEMA_VERSION = 1
+#
+# Layout 1 wrote poses and trans in the export frame below but left rot6d in the
+# model frame, so a reader that took the truth source got the root 180 degrees
+# from the view beside it.  Layout 2 has one frame: every key is in it, and the
+# root yaw comes off again on the way back.
+SCHEMA_VERSION = 2
+LAYOUTS = (1, SCHEMA_VERSION)
 
 # Every key save_npz writes, and the channels it writes only when the motion
 # carries them.  The export report prints this list and the gate compares it
@@ -56,7 +63,10 @@ NPZ_OPTIONAL_FIELDS = ("foot_contacts", "local_joints_positions", "smooth_root_p
 
 # FlowHMR predicts in a left-handed frame (+X left, +Y up, +Z forward).  Every
 # exporter turns the result 180 degrees about Y, which is what the desktop app
-# does before writing npz/FBX, so files stay interchangeable with it.
+# does before writing npz/FBX, so files stay interchangeable with it.  The npz
+# keeps that frame for every key it holds - the root rotation, the translation and
+# the root path - and read_npz turns all three back, so the file is a view of the
+# motion and not a second one beside it.
 YAW_180 = np.asarray([-1.0, 1.0, -1.0], dtype=np.float32)
 
 
@@ -73,6 +83,19 @@ def _export_rotation(matrices):
     yaw = _yaw_matrix(matrices.device, matrices.dtype)
     root = yaw @ matrices[:, 0]
     return torch.cat([root[:, None], matrices[:, 1:]], dim=1)
+
+
+def _yaw_rot6d(rot6d):
+    """The yaw on a root rotation, in 6D, without leaving the raw vector.
+
+    The 6D form holds the first two columns of the matrix, zipped the way
+    `rot6d_to_rotation_matrix` reads them, and (Y R)[:, j] is Y on column j: the two
+    columns are turned in place, so the number never goes through an
+    orthonormalisation.  Y is its own inverse, so this is also the way back.
+    """
+    yaw = _yaw_matrix(rot6d.device, rot6d.dtype)
+    root = (yaw @ rot6d[..., 0, :].reshape(-1, 3, 2)).reshape(*rot6d.shape[:-2], 6)
+    return torch.cat([root.unsqueeze(-2), rot6d[..., 1:, :]], dim=-2)
 
 
 def _conjugate(matrices):
@@ -103,7 +126,9 @@ def smplh_params(motion, body, index=0):
     if trans.shape[0] == 1:
         trans = trans.expand(rot6d.shape[0], -1)
     matrices = _export_rotation(rot6d_to_rotation_matrix(rot6d))
-    poses = rodrigues_to_axis_angle(matrices.reshape(-1, 3, 3)).reshape(matrices.shape[0], -1, 3)
+    # Through the quaternion: at a half turn sin(theta) is zero and R - R^T has no
+    # antisymmetric part left, so a Rodrigues formula has no axis to read there.
+    poses = rotation_matrix_to_angle_axis(matrices.reshape(-1, 3, 3)).reshape(matrices.shape[0], -1, 3)
     return {
         "poses": poses.detach().cpu().numpy().astype(np.float32),
         "betas": shapes.reshape(-1)[: body.num_betas].detach().cpu().numpy().astype(np.float32),
@@ -124,6 +149,8 @@ def save_npz(motion, body, path, fps=30.0, index=0):
     do costs a per-frame wobble that shows up in slip and jitter.  Keeping the
     raw rotation is what makes read(write(x)) give back x bit for bit, and it is
     why the schema names `rot6d` the truth and `poses` the compatibility view.
+    Both are written in the export frame below - the root rotation turned with the
+    translation and the root path - so the file never holds two poses.
     `schema_version` and `producer_version` date the layout and the build.
     """
     params = smplh_params(motion, body, index)
@@ -144,13 +171,17 @@ def save_npz(motion, body, path, fps=30.0, index=0):
         "body_reference": np.array(reference),
         "fps": np.float32(fps),
         "joint_names": np.array(JOINT_NAMES),
-        "rot6d": motion["rot6d"][index].detach().cpu().numpy().astype(np.float32),
+        "rot6d": _yaw_rot6d(motion["rot6d"][index]).detach().cpu().numpy().astype(np.float32),
         "schema_version": np.int64(SCHEMA_VERSION),
         "producer_version": np.array(PRODUCER_VERSION),
     }
     for name in ("foot_contacts", "local_joints_positions", "smooth_root_pos", "pelvis_world", "ground"):
         if name in motion:
-            payload[name] = motion[name][index].detach().cpu().numpy().astype(np.float32)
+            value = motion[name][index]
+            if name in ("smooth_root_pos", "pelvis_world"):
+                # Positions on the root path: the same frame trans is written in.
+                value = value * torch.tensor(YAW_180, device=value.device)
+            payload[name] = value.detach().cpu().numpy().astype(np.float32)
     # Which take the clip is and where its cuts are, so a file can still be
     # named and re-cut after it left the graph.
     for name in ("take_id", "segment_index"):
@@ -175,9 +206,9 @@ def _schema_version(payload, path):
         version = int(np.asarray(payload["schema_version"]).reshape(-1)[0])
     except (TypeError, ValueError) as error:
         raise ValueError(f"{path.name}: schema_version {payload['schema_version']!r} is not an integer") from error
-    if version != SCHEMA_VERSION:
-        raise ValueError(f"{path.name}: schema_version {version} is not the layout this build reads "
-                         f"({SCHEMA_VERSION}); write the file again with this build")
+    if version not in LAYOUTS:
+        raise ValueError(f"{path.name}: schema_version {version} is not a layout this build reads "
+                         f"({', '.join(str(layout) for layout in LAYOUTS)}); write the file again with this build")
     return version
 
 
@@ -187,8 +218,11 @@ def read_npz(path, index=0, fps=0.0):
     `rot6d` is the truth and is read as stored.  A file without it - one
     written by another tool - is rebuilt from `poses`, which costs one
     re-orthonormalisation per joint; the summary says which path was taken.  The
-    writer yaws the root 180 degrees about Y and rotates the translation the same
-    way; both are their own inverse, so the file is undone in two steps.
+    file is one frame: the writer yaws the root 180 degrees about Y, and rotates
+    the translation and the root path the same way.  The yaw is its own inverse,
+    so it comes off the root and the translation on the way back - whether the
+    rotation was read from rot6d or rebuilt from poses.  Layout 1 has no yaw on
+    its rot6d and is read as it was written.
     """
     path = Path(path)
     with np.load(path, allow_pickle=False) as archive:
@@ -210,6 +244,11 @@ def read_npz(path, index=0, fps=0.0):
     if "rot6d" in payload:
         rot6d = torch.as_tensor(np.asarray(payload["rot6d"], dtype=np.float32))
         rot6d = rot6d.unsqueeze(0) if rot6d.dim() == 3 else rot6d
+        if version != 1:
+            # Layout 1 kept rot6d in the model frame.  A file without a version is
+            # the desktop app's, which never carried rot6d, so a rot6d here came
+            # from a build that wrote it in the file's frame.
+            rot6d = _yaw_rot6d(rot6d)
     else:
         matrices = angle_axis_to_rotation_matrix(poses.reshape(-1, 3)).reshape(
             poses.shape[0], frames, len(JOINT_NAMES), 3, 3)

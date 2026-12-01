@@ -11,6 +11,12 @@ desktop app reads, and a file that only has it comes back through one
 re-orthonormalisation per joint - the test says so instead of pretending the two
 paths agree.
 
+The frame: the file is written in the desktop app's convention - the root turned
+180 degrees about Y, and the translation and the root path rotated with it - so
+`poses`, `trans`, `rot6d`, `pelvis_world` and `smooth_root_pos` describe one
+pose in one frame, and the reader takes the yaw off again.  A file that says the
+root twice, 180 degrees apart, is the bug this pins shut.
+
 The views: a GLB, CSV or JSON rebuilt from the npz alone is byte-identical to the
 one exported from the motion when it is rebuilt on the device that export ran on,
 so no derived view carries information the parameters do not have.  A rebuild on
@@ -70,6 +76,7 @@ _register("ysc_flowhmr", ROOT)
 _register("ysc_flowhmr.nodes", ROOT / "nodes")
 
 export = importlib.import_module("ysc_flowhmr.flowhmr_core.export")
+geometry = importlib.import_module("ysc_flowhmr.flowhmr_core.geometry")
 smpl = importlib.import_module("ysc_flowhmr.flowhmr_core.smpl")
 version = importlib.import_module("ysc_flowhmr.version")
 exporting = importlib.import_module("ysc_flowhmr.nodes.exporting")
@@ -112,6 +119,14 @@ def _motion(frames=12, fps=30.0, spans=None):
     }
 
 
+def _framed_motion(frames=6):
+    """The same clip with the root path, which the writer also turns into the file's frame."""
+    motion = _motion(frames=frames)
+    motion["pelvis_world"] = motion["trans"] * 2.0
+    motion["smooth_root_pos"] = motion["trans"] * 3.0
+    return motion
+
+
 def _on(motion, device):
     """The same motion with every tensor on `device`."""
     return {key: value.to(device) if torch.is_tensor(value) else value
@@ -151,9 +166,44 @@ class NpzRoundTrip(unittest.TestCase):
         self.assertEqual(back["segment_bounds"], [[0, 6], [6, 12]])
         self.assertEqual(info["truth"], "rot6d")
 
-    def test_the_raw_6d_in_the_file_is_the_raw_6d_that_went_in(self):
-        export.save_npz(self.motion, BODY, self.path, 30.0)
-        self.assertTrue(np.array_equal(_archive(self.path)["rot6d"], self.motion["rot6d"][0].numpy()))
+    def test_the_file_holds_one_frame_for_the_rotation_and_the_root_path(self):
+        """The root, the pose and the root path are turned together, and the reader turns them back."""
+        motion = _framed_motion()
+        export.save_npz(motion, BODY, self.path, 30.0)
+        payload = _archive(self.path)
+        yaw = torch.as_tensor(export.YAW_180)
+
+        # poses is the axis-angle view of the rotations rot6d carries: one pose,
+        # written twice, not the model's pose beside the file's.
+        matrices = geometry.rot6d_to_rotation_matrix(torch.as_tensor(payload["rot6d"]))
+        from_poses = geometry.angle_axis_to_rotation_matrix(
+            torch.as_tensor(payload["poses"]).reshape(-1, 3)).reshape(matrices.shape)
+        self.assertTrue(torch.allclose(from_poses, matrices, atol=1e-5),
+                        "the file's poses and its rot6d are 180 degrees apart")
+        self.assertTrue(np.array_equal(payload["Rh"], payload["poses"][:, 0, :]))
+
+        # The root is the model's root yawed, and only the root: a child joint is
+        # body relative and stays where the network put it.
+        model = geometry.rot6d_to_rotation_matrix(motion["rot6d"][0])
+        self.assertTrue(torch.allclose(matrices[:, 0], (export._yaw_matrix(
+            matrices.device, matrices.dtype) @ model[:, 0]), atol=1e-6))
+        self.assertTrue(torch.equal(matrices[:, 1:], model[:, 1:]))
+        self.assertTrue(np.array_equal(payload["rot6d"][:, 1:, :], motion["rot6d"][0][:, 1:, :].numpy()))
+
+        # Every position the writer puts in the file takes the same yaw.
+        for key in ("trans", "pelvis_world", "smooth_root_pos"):
+            with self.subTest(key=key):
+                self.assertTrue(np.array_equal(payload[key], (motion[key][0] * yaw).numpy()),
+                                f"{key} is in another frame than the root")
+
+        # One round trip restores the frame, bit for bit, for both channels it reads back.
+        back, info = export.read_npz(self.path)
+        self.assertEqual(info["schema_version"], export.SCHEMA_VERSION)
+        self.assertEqual(info["truth"], "rot6d")
+        for key in ("rot6d", "trans"):
+            with self.subTest(key=key):
+                self.assertTrue(np.array_equal(back[key].numpy(), motion[key].numpy()),
+                                f"{key} did not come back out of the export frame")
 
     def test_the_declared_fields_are_the_keys_the_writer_wrote(self):
         export.save_npz(self.motion, BODY, self.path, 30.0)
@@ -186,6 +236,11 @@ class NpzRoundTrip(unittest.TestCase):
                          "poses alone cannot reproduce the raw 6D: that is why rot6d is the truth")
 
     def test_a_file_written_before_the_schema_still_reads(self):
+        """No stamp means the desktop app's file, and its rot6d is this build's own.
+
+        The desktop app never wrote rot6d, so one in an unstamped file came from a
+        build that put it in the file's frame - still undone on the way in.
+        """
         export.save_npz(self.motion, BODY, self.path, 30.0)
         legacy = self._rewrite("pre_e3.npz", lambda payload: (
             payload.pop("schema_version"), payload.pop("producer_version")))
@@ -194,6 +249,26 @@ class NpzRoundTrip(unittest.TestCase):
         self.assertIsNone(info["producer_version"])
         self.assertEqual(info["truth"], "rot6d")
         self.assertTrue(np.array_equal(back["rot6d"].numpy(), self.motion["rot6d"].numpy()))
+
+    def test_a_layout_1_file_reads_in_the_frame_it_was_written_in(self):
+        """Layout 1 kept rot6d in the model frame while poses and trans were yawed.
+
+        The reader leaves such a root alone: a clip written by the release before
+        this one still comes back bit for bit, which is the one thing a layout
+        change has to keep.
+        """
+        motion = _framed_motion()
+        export.save_npz(motion, BODY, self.path, 30.0)
+        payload = _archive(self.path)
+        payload["rot6d"] = export._yaw_rot6d(torch.as_tensor(payload["rot6d"])).numpy()
+        payload["schema_version"] = np.int64(1)
+        older = Path(self.folder.name) / "layout_1.npz"
+        np.savez(older, **payload)
+        back, info = export.read_npz(older)
+        self.assertEqual(info["schema_version"], 1)
+        for key in ("rot6d", "trans"):
+            with self.subTest(key=key):
+                self.assertTrue(np.array_equal(back[key].numpy(), motion[key].numpy()))
 
     def test_a_file_from_another_tool_reads_through_poses(self):
         export.save_npz(self.motion, BODY, self.path, 30.0)

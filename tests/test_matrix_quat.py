@@ -83,6 +83,15 @@ class Helpers(unittest.TestCase):
         out = matrix.quat_rotate(q, torch.tensor([[1.0, 0.0, 0.0]]))
         self.assertTrue(torch.allclose(out, torch.tensor([[0.0, 1.0, 0.0]]), atol=1e-6))
 
+    def test_angle_axis_builds_the_turn_it_names(self):
+        quarter = math.pi / 2.0
+        q = matrix.tgm_quat_from_angle_axis(torch.tensor([quarter]), torch.tensor([[0.0, 0.0, 1.0]]))
+        # The helpers here read xyzw, real part last: the old build put it first,
+        # which turned the z rotation it was asked for into an x rotation.
+        self.assertAlmostEqual(float(q[0, 3]), math.cos(quarter / 2.0), places=5)
+        out = matrix.quat_rotate(q, torch.tensor([[1.0, 0.0, 0.0]]))
+        self.assertTrue(torch.allclose(out, torch.tensor([[0.0, 1.0, 0.0]]), atol=1e-6))
+
     def test_product_of_unit_quats_is_unit(self):
         q = matrix.quat_unit(torch.tensor([[0.2, 0.3, 0.4, 0.5]]))
         self.assertAlmostEqual(float(matrix.quat_mul_norm(q, q).norm()), 1.0, places=5)

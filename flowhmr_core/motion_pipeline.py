@@ -113,9 +113,14 @@ def _length_to_mask(lengths, max_len):
     return torch.arange(max_len, device=lengths.device).expand(len(lengths), max_len) < lengths
 
 
-def _manual_seed_noise(shape, seed, device, dtype):
+def _manual_seed_noise(shape, seed, device):
+    """The ODE's starting state, float32 whatever the net runs at.
+
+    Only the network's own forward pass is worth bf16; the step arithmetic that
+    accumulates on top of it is not, and a bf16 state would round every step.
+    """
     generator = torch.Generator(device="cpu").manual_seed(int(seed))
-    return torch.randn(shape, generator=generator, dtype=torch.float32).to(device=device, dtype=dtype)
+    return torch.randn(shape, generator=generator, dtype=torch.float32).to(device=device)
 
 
 PREFIXES = ("motion_transformer.", "model.motion_transformer.", "network.",
@@ -196,7 +201,14 @@ class FlowHMRModel:
 
     # ---------------------------------------------------------------- sampling
 
-    def _conditioning(self, feature, steps, cfg_scale, length, dtype):
+    def _conditioning(self, feature, cfg_scale, length, repeat, dtype):
+        """One row per seed, then the unconditional half of CFG behind them.
+
+        The rows are laid out as [unconditional..., conditional...] before the
+        sampling loop starts: `velocity` halves the batch to pair the two, so a
+        row built per seed first would pair one seed's unconditional prediction
+        with the next seed's conditional one and the difference would be noise.
+        """
         feat = feature["feature"].to(device=self.device, dtype=dtype)
         camera = feature["camera_R"].to(device=self.device, dtype=dtype)
         if feat.dim() == 2:
@@ -205,14 +217,17 @@ class FlowHMRModel:
             camera = camera.unsqueeze(0)
         frames = feat.shape[1]
         ctxt = {"feature": feat, "camera_R": camera}
+        if repeat > 1:
+            ctxt = {key: value.repeat((repeat,) + (1,) * (value.dim() - 1)) for key, value in ctxt.items()}
         if cfg_scale > 1.0:
-            ctxt = {key: torch.cat([value, value], dim=0) if key == "camera_R"
-                    else torch.cat([torch.zeros_like(value), value], dim=0)
+            # The unconditional row keeps the camera and drops the feature, as upstream does.
+            ctxt = {key: torch.cat([torch.zeros_like(value) if key == "feature" else value, value], dim=0)
                     for key, value in ctxt.items()}
+        rows = ctxt["feature"].shape[0]
         mask = _length_to_mask(torch.tensor([length], device=self.device), frames)
-        mask = mask if cfg_scale <= 1.0 else torch.cat([mask, mask], dim=0)
-        vtxt = torch.zeros((mask.shape[0], 1, self.network.vtxt_input_dim), device=self.device, dtype=dtype)
-        return ctxt, vtxt, mask, frames
+        mask = mask.repeat((rows,) + (1,) * (mask.dim() - 1))
+        vtxt = torch.zeros((rows, 1, self.network.vtxt_input_dim), device=self.device, dtype=dtype)
+        return ctxt, vtxt, mask
 
     def sample(self, feature, steps=None, cfg_scale=1.0, seed=0, batch_seeds=None, solver="euler",
                progress_callback=None):
@@ -226,19 +241,13 @@ class FlowHMRModel:
         length = int(frames)
 
         noise = torch.cat([
-            _manual_seed_noise((1, frames, self.latent_dim), value, self.device, dtype) for value in seeds
+            _manual_seed_noise((1, frames, self.latent_dim), value, self.device) for value in seeds
         ], dim=0)
-        repeat = noise.shape[0]
-        ctxt, vtxt, mask, _ = self._conditioning(feature, steps, cfg_scale, length, dtype)
-        if repeat > 1:
-            ctxt = {key: value.repeat((repeat,) + (1,) * (value.dim() - 1)) for key, value in ctxt.items()}
-            mask = mask.repeat((repeat,) + (1,) * (mask.dim() - 1))
-        mask = mask[:, :frames]
-        vtxt = vtxt.repeat((repeat,) + (1,) * (vtxt.dim() - 1))
+        ctxt, vtxt, mask = self._conditioning(feature, cfg_scale, length, noise.shape[0], dtype)
 
         do_cfg = cfg_scale > 1.0
         x = noise
-        grid = torch.linspace(0, 1, steps + 1, device=self.device, dtype=dtype)
+        grid = torch.linspace(0, 1, steps + 1, device=self.device, dtype=torch.float32)
         t_eps = 1.0 / steps
 
         def velocity(t, value):
@@ -246,14 +255,15 @@ class FlowHMRModel:
             # divides by (1 - t), so the evaluation time stops one step short of 1.
             t = t.clamp(max=1.0 - t_eps)
             x_input = torch.cat([value, value], dim=0) if do_cfg else value
+            # The state stays float32; only the forward pass pays for the half precision.
             pred = self.network(
-                x=x_input,
+                x=x_input.to(dtype),
                 ctxt_input=ctxt,
                 vtxt_input=vtxt,
-                timesteps=t.expand(x_input.shape[0]),
+                timesteps=t.expand(x_input.shape[0]).to(dtype),
                 x_mask_temporal=mask,
                 ctxt_mask_temporal=mask,
-            )
+            ).float()
             if self.pred_type == "velocity":
                 out = pred
             elif self.pred_type == "x1":
@@ -313,9 +323,11 @@ class FlowHMRModel:
         if index is not None:
             context = feature["feature"]
             camera = feature["camera_R"]
+            # camera_R arrives as (T, 9) from a loader and as (1, T, 9) once a pass
+            # has batched it; the frames are one axis in from the end either way.
             feature = {**feature,
                        "feature": context.index_select(context.dim() - 2, index.to(context.device)),
-                       "camera_R": camera.index_select(0, index.to(camera.device))}
+                       "camera_R": camera.index_select(camera.dim() - 2, index.to(camera.device))}
         return feature, {"source_fps": rate, "effective_fps": effective, "fps_basis": basis,
                          "frames": frames, "kept": int(index.numel()) if index is not None else frames,
                          "note": note}

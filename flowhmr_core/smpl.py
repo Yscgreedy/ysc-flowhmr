@@ -190,20 +190,3 @@ class SMPLHBody:
 def load_body(path, device="cpu", variant="neutral"):
     path = Path(path)
     return SMPLHBody(load_smplh(path), device=device, source=path.name, variant=variant)
-
-
-def rodrigues_to_axis_angle(rot_mats):
-    """Rotation matrices (...,3,3) -> axis-angle vectors (...,3)."""
-    trace = rot_mats[..., 0, 0] + rot_mats[..., 1, 1] + rot_mats[..., 2, 2]
-    angle = torch.acos(((trace - 1.0) / 2.0).clamp(-1.0, 1.0))
-    axis = torch.stack([
-        rot_mats[..., 2, 1] - rot_mats[..., 1, 2],
-        rot_mats[..., 0, 2] - rot_mats[..., 2, 0],
-        rot_mats[..., 1, 0] - rot_mats[..., 0, 1],
-    ], dim=-1)
-    denom = (2.0 * torch.sin(angle)).clamp_min(1e-6)
-    return axis / denom.unsqueeze(-1) * angle.unsqueeze(-1)
-
-
-def rot6d_to_axis_angle(rot6d):
-    return rodrigues_to_axis_angle(rot6d_to_rotation_matrix(rot6d))

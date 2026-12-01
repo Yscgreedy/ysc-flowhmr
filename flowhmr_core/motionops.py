@@ -292,30 +292,44 @@ def body_height(motion, body):
 
 
 def transform_motion(motion, scale=1.0, yaw_degrees=0.0, offset=(0.0, 0.0, 0.0)):
-    """Uniform scale, heading yaw, and world offset applied to the root path."""
+    """Uniform scale, heading yaw, and world offset applied to the whole motion.
+
+    The yaw turns the body and the ground it walks on: rotating the root joint
+    alone leaves a clip facing one way and travelling another, which is a skate
+    with the whole clip in it.  Every world track the motion carries -- the root
+    path and the pelvis track -- is turned about the origin with the heading, and
+    the offset is added afterwards, so a scaled and turned clip lands where offset
+    says and not on a rotated offset.
+    """
     result = dict(motion)
     rot6d = motion["rot6d"]
+    yaw = None
     if yaw_degrees:
-        yaw_t = torch.as_tensor(Rotation.from_euler("y", yaw_degrees, degrees=True).as_matrix(),
-                                dtype=torch.float32, device=rot6d.device)
+        yaw = torch.as_tensor(Rotation.from_euler("y", yaw_degrees, degrees=True).as_matrix(),
+                              dtype=torch.float32, device=rot6d.device)
         mats = rot6d_to_rotation_matrix(rot6d.reshape(-1, 6)).reshape(rot6d.shape[0], rot6d.shape[1], -1, 3, 3)
         # The yaw pre-multiplies the root only; child joints stay body relative.
-        mats = torch.cat([(yaw_t @ mats[:, :, 0]).unsqueeze(2), mats[:, :, 1:]], dim=2)
+        mats = torch.cat([(yaw @ mats[:, :, 0]).unsqueeze(2), mats[:, :, 1:]], dim=2)
         rot6d = rotation_matrix_to_rot6d(mats).to(rot6d.dtype)
         result["rot6d"] = rot6d
         result["root_rot6d"] = rot6d[:, :, 0]
         result["body_rot6d"] = rot6d[:, :, 1:]
+
+    def place(value):
+        """One world track: turned with the heading, scaled, then moved by the offset."""
+        turned = value if yaw is None else torch.einsum("ij,...j->...i", yaw.to(value.dtype), value)
+        return turned * scale + torch.as_tensor(offset, dtype=value.dtype, device=value.device)
+
     translation = motion.get("trans")
     if translation is not None:
-        delta = torch.tensor(offset, dtype=translation.dtype, device=translation.device)
-        result["trans"] = translation * scale + delta
+        result["trans"] = place(translation)
+    # The ground track is a height per frame, so a turn about the vertical axis
+    # leaves it alone and only the scale and the vertical offset reach it.
     track = motion.get(GROUND_KEY)
     if track is not None:
         result[GROUND_KEY] = track * scale + float(offset[1])
-    for key in ("pelvis_world",):
-        if key in motion:
-            value = motion[key] * scale + torch.tensor(offset, dtype=motion[key].dtype, device=motion[key].device)
-            result[key] = value
+    if "pelvis_world" in motion:
+        result["pelvis_world"] = place(motion["pelvis_world"])
     return result
 
 

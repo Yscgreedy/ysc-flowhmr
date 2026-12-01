@@ -201,7 +201,14 @@ class FlowHMRModel:
 
     # ---------------------------------------------------------------- sampling
 
-    def _conditioning(self, feature, steps, cfg_scale, length, dtype):
+    def _conditioning(self, feature, cfg_scale, length, repeat, dtype):
+        """One row per seed, then the unconditional half of CFG behind them.
+
+        The rows are laid out as [unconditional..., conditional...] before the
+        sampling loop starts: `velocity` halves the batch to pair the two, so a
+        row built per seed first would pair one seed's unconditional prediction
+        with the next seed's conditional one and the difference would be noise.
+        """
         feat = feature["feature"].to(device=self.device, dtype=dtype)
         camera = feature["camera_R"].to(device=self.device, dtype=dtype)
         if feat.dim() == 2:
@@ -210,14 +217,17 @@ class FlowHMRModel:
             camera = camera.unsqueeze(0)
         frames = feat.shape[1]
         ctxt = {"feature": feat, "camera_R": camera}
+        if repeat > 1:
+            ctxt = {key: value.repeat((repeat,) + (1,) * (value.dim() - 1)) for key, value in ctxt.items()}
         if cfg_scale > 1.0:
-            ctxt = {key: torch.cat([value, value], dim=0) if key == "camera_R"
-                    else torch.cat([torch.zeros_like(value), value], dim=0)
+            # The unconditional row keeps the camera and drops the feature, as upstream does.
+            ctxt = {key: torch.cat([torch.zeros_like(value) if key == "feature" else value, value], dim=0)
                     for key, value in ctxt.items()}
+        rows = ctxt["feature"].shape[0]
         mask = _length_to_mask(torch.tensor([length], device=self.device), frames)
-        mask = mask if cfg_scale <= 1.0 else torch.cat([mask, mask], dim=0)
-        vtxt = torch.zeros((mask.shape[0], 1, self.network.vtxt_input_dim), device=self.device, dtype=dtype)
-        return ctxt, vtxt, mask, frames
+        mask = mask.repeat((rows,) + (1,) * (mask.dim() - 1))
+        vtxt = torch.zeros((rows, 1, self.network.vtxt_input_dim), device=self.device, dtype=dtype)
+        return ctxt, vtxt, mask
 
     def sample(self, feature, steps=None, cfg_scale=1.0, seed=0, batch_seeds=None, solver="euler",
                progress_callback=None):
@@ -233,13 +243,7 @@ class FlowHMRModel:
         noise = torch.cat([
             _manual_seed_noise((1, frames, self.latent_dim), value, self.device) for value in seeds
         ], dim=0)
-        repeat = noise.shape[0]
-        ctxt, vtxt, mask, _ = self._conditioning(feature, steps, cfg_scale, length, dtype)
-        if repeat > 1:
-            ctxt = {key: value.repeat((repeat,) + (1,) * (value.dim() - 1)) for key, value in ctxt.items()}
-            mask = mask.repeat((repeat,) + (1,) * (mask.dim() - 1))
-        mask = mask[:, :frames]
-        vtxt = vtxt.repeat((repeat,) + (1,) * (vtxt.dim() - 1))
+        ctxt, vtxt, mask = self._conditioning(feature, cfg_scale, length, noise.shape[0], dtype)
 
         do_cfg = cfg_scale > 1.0
         x = noise

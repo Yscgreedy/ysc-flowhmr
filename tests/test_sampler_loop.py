@@ -1,7 +1,14 @@
-"""The sampling loop, and what precision the ODE state is carried at.
+"""The sampling loop: which rows CFG pairs, and what precision they hold.
 
-bf16 is a forward-pass setting: the state, the grid and the step arithmetic stay
-float32, so a twenty step integration does not round twenty times.
+`velocity` halves the batch and reads the two halves as (unconditional,
+conditional).  That pairing is only right when the rows were laid out that way
+*before* the seeds were stacked: with a batch of seeds and cfg_scale > 1 the old
+layout was [u, c, u, c], the halving paired two unconditional rows, and cfg_scale
+did nothing at all - silently, because the shape still came out right.
+
+The same loop is where the ODE state lives.  bf16 is a forward-pass setting: the
+state, the grid and the step arithmetic stay float32, so a twenty step
+integration does not round twenty times.
 
     python -m unittest discover -s tests -p "test_sampler_loop.py" -v
 """
@@ -85,6 +92,47 @@ def _feature(seed=3):
     generator = torch.Generator().manual_seed(seed)
     return {"feature": torch.randn(1, FRAMES, 8, generator=generator) + 0.1,
             "camera_R": torch.randn(1, FRAMES, 9, generator=generator)}
+
+
+class ConditioningRowsTest(unittest.TestCase):
+    def test_a_single_seed_hands_the_net_the_conditioning_it_was_given(self):
+        feature = _feature()
+        ctxt, vtxt, mask = _model()._conditioning(feature, 1.0, FRAMES, 1, torch.float32)
+        self.assertTrue(torch.equal(ctxt["feature"], feature["feature"]))
+        self.assertTrue(torch.equal(ctxt["camera_R"], feature["camera_R"]))
+        self.assertEqual(tuple(ctxt["feature"].shape), (1, FRAMES, 8))
+        self.assertEqual(tuple(mask.shape), (1, FRAMES))
+        self.assertEqual(int(mask.sum()), FRAMES)
+        self.assertEqual(tuple(vtxt.shape), (1, 1, 3))
+
+    def test_two_seeds_with_cfg_put_both_unconditional_rows_first(self):
+        model = _model()
+        model.sample(_feature(), steps=1, cfg_scale=2.0, seed=0, batch_seeds=[1, 2], solver="euler")
+        call = model.network.calls[0]
+        self.assertEqual(call["rows"], 4, "the net sees each seed unconditionally and conditionally")
+        signals = call["signal"]
+        self.assertEqual(signals[:2], [0.0, 0.0])
+        self.assertAlmostEqual(signals[2], signals[3], places=5)
+        self.assertNotEqual(signals[2], 0.0)
+
+    def test_a_batch_of_seeds_gives_each_seed_what_it_gives_alone(self):
+        feature = _feature()
+        for cfg_scale in (1.0, 2.0):
+            with self.subTest(cfg_scale=cfg_scale):
+                alone = [_model().sample(feature, steps=2, cfg_scale=cfg_scale, seed=seed, solver="euler")
+                         for seed in (1, 2)]
+                together = _model().sample(feature, steps=2, cfg_scale=cfg_scale, seed=0,
+                                           batch_seeds=[1, 2], solver="euler")
+                self.assertEqual(tuple(together.shape), (2, FRAMES, 491))
+                for index, expected in enumerate(alone):
+                    self.assertTrue(torch.equal(together[index], expected[0]),
+                                    f"seed {index + 1} moved when it was sampled with the other")
+
+    def test_a_seed_alone_is_reproducible(self):
+        feature = _feature()
+        first = _model().sample(feature, steps=2, cfg_scale=2.0, seed=7, solver="euler")
+        second = _model().sample(feature, steps=2, cfg_scale=2.0, seed=7, solver="euler")
+        self.assertTrue(torch.equal(first, second))
 
 
 class PrecisionTest(unittest.TestCase):

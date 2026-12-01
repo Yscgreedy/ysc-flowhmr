@@ -554,6 +554,9 @@ def _join_pair(motion_a, motion_b, blend_frames, align_root, segment_policy, sea
         trans_b[..., [0, 2]] = trans_b[..., [0, 2]] + offset_xz.to(trans_b.dtype)
         motion_b["trans"] = trans_b
 
+    if do_blend and mode == "smooth":
+        motion_b = seam.align_heading(motion_a, motion_b, overlap)
+
     result = {}
     for key, value in motion_a.items():
         other = motion_b.get(key)

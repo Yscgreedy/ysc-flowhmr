@@ -241,6 +241,62 @@ class RootSeamTest(unittest.TestCase):
         self.assertLess(float((joined[:, 3:4] - first["trans"][:, 3:4]).abs().max()), 1e-6)
 
 
+def _angle_to(first, second):
+    """Rotation angle between two 6D rows, in degrees."""
+    cosine = ((geometry.rot6d_to_rotation_matrix(first)
+               * geometry.rot6d_to_rotation_matrix(second)).sum(dim=(-1, -2)) - 1.0) / 2.0
+    return torch.acos(cosine.clamp(-1.0, 1.0)) * 180.0 / torch.pi
+
+
+class HeadingSeamTest(unittest.TestCase):
+    """Two decodes of one moment disagree on which way the body faces, too."""
+
+    def _turn(self, motion, degrees):
+        return motionops.transform_motion(motion, 1.0, degrees)
+
+    def test_the_following_segment_is_turned_onto_the_first(self):
+        first = _clip(9)
+        second = self._turn(_clip(7), 40.0)
+        joined = seam.blend(first, second, 4)
+        straight = geometry.rotation_matrix_to_rot6d(torch.eye(3)).reshape(1, 6)
+        worst = float(_angle_to(joined["rot6d"][:, 8:, 0], straight).max())
+        self.assertLess(worst, 0.1, f"the joined clip still faces {worst:.1f} deg off after the seam")
+
+    def test_the_path_turns_with_the_heading(self):
+        first = _clip(9)
+        second = self._turn(_clip(7), 40.0)
+        joined = seam.blend(first, second, 4)
+        step = (joined["trans"][:, 9] - joined["trans"][:, 8])[0]
+        self.assertGreater(float(step[0]), 0.0)
+        self.assertLess(abs(float(step[2])), 0.1 * abs(float(step[0])),
+                        f"the path still walks {float(step[2]) / float(step[0]):.2f} sideways per step")
+
+    def test_two_segments_that_agree_are_left_alone(self):
+        first, second = _clip(9), _clip(7)
+        self.assertIs(seam.align_heading(first, second, 4), second)
+
+    def test_the_ground_track_follows_the_plane_of_the_first_segment(self):
+        first = _clip(9)
+        second = _clip(7)
+        second["ground"] = second["ground"] + 0.05
+        aligned = seam.align_heading(first, self._turn(second, 30.0), 4)
+        self.assertAlmostEqual(float(aligned["ground"].abs().max()), 0.0, places=6)
+
+    def test_the_node_turns_the_following_segment_too(self):
+        first = _clip(9)
+        second = self._turn(_clip(7), 40.0)
+        joined, _ = _join(first, second, segment_policy="auto", seam_blend=4)
+        straight = geometry.rotation_matrix_to_rot6d(torch.eye(3)).reshape(1, 6)
+        worst = float(_angle_to(joined["rot6d"][:, 8:, 0], straight).max())
+        self.assertLess(worst, 0.1, f"Motion Concat left the seam facing {worst:.1f} deg off")
+
+    def test_a_seam_that_does_not_fit_is_not_turned(self):
+        first, second = _clip(3), self._turn(_clip(5), 40.0)
+        joined, printed = _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual(joined["rot6d"].shape[1], 8)
+        self.assertIn("needs both segments longer", printed)
+
+
 class ChannelSeamTest(unittest.TestCase):
     def test_a_track_stays_between_the_two_segments(self):
         first = torch.zeros(1, 6)

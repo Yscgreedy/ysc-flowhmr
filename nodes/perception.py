@@ -285,11 +285,13 @@ def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offl
     flowhmr_core/worker (docs/contracts/worker.md) owns the process: progress
     arrives as protocol events, the tokens and hand boxes cross back as one npz,
     and the resident child keeps the 3.5 GB of weights loaded for the next prompt.
-    This process still holds its own copy - the loader ran - so it is evicted
-    first: two of them do not fit on an 8 GB card.  With no child to be had, the
-    same call runs here on the device it was on, and the reason is printed once.
+    The loader may have left its own copy on the card, so it goes back to the CPU
+    before the child starts: two of them do not fit on an 8 GB card, and staging
+    them there on the way past only costs two 3.5 GB moves.  With no child to be
+    had, the same call runs here on the device it was on, and the reason is
+    printed once.
     """
-    device = sam3d.device
+    device = sam3d.device if sam3d.device.type != "cpu" else _support.torch_device("auto")
     if worker_enabled():
         sam3d.cpu()
         try:
@@ -334,8 +336,6 @@ class SAM3DFeatureExtract(io.ComfyNode):
         height, width = frames[0].shape[:2]
         boxes = _support.boxes_to_xyxy(boxes, width, height).numpy()
         camera = _camera_array(image, intrinsics, len(frames))
-        target = sam3d.device if sam3d.device.type != "cpu" else _support.torch_device("auto")
-        sam3d.activate(target)
         pbar = _support.Progress(len(frames))
         try:
             result = _extract_tokens(sam3d, frames, boxes, camera, hand_stride, pbar.update,
@@ -415,8 +415,6 @@ class FlowHMRTokenCache(io.ComfyNode):
             raise FileNotFoundError(
                 f"{stamp} | hit:no | reason:{reason} | wire FlowHMR SAM 3D Body to compute it "
                 f"(looked for {path})")
-        target = sam3d.device if sam3d.device.type != "cpu" else _support.torch_device("auto")
-        sam3d.activate(target)
         pbar = _support.Progress(len(frames))
         try:
             result = _extract_tokens(sam3d, frames, box_array, camera, hand_stride, pbar.update,

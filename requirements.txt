@@ -8,6 +8,8 @@
 numpy>=1.23,<3          # arrays and dtypes only; no 2.x-only call, 3.0 would break them
 scipy>=1.9,<2           # spatial.transform Rotation/Slerp, ndimage, optimize
 einops>=0.6,<1          # rearrange, used by the vendored network modules
+braceexpand>=0.1.7,<1   # imported at import time by the vendored SAM 3D Body tree
+                        # (third_party/sam-3d-body/sam_3d_body/data/utils/io.py), not called here
 PyYAML>=6,<7            # yaml.safe_load for config.yml
 Pillow>=9,<13           # PIL.Image, reached only on the VGGT image path
 opencv-python>=4.6,<5   # cv2 resize/warp in the perception and metric paths

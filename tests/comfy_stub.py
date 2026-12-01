@@ -13,6 +13,10 @@ module this pack already imports.  That root is found by position - the plugin
 sits in <ComfyUI>/custom_nodes/<plugin> - so a checkout anywhere else gets one
 RuntimeError naming the path it looked for, instead of thirteen ModuleNotFound
 errors from the test modules that import comfy_api themselves.
+
+install() also puts the process in ComfyUI's cpu configuration before anything
+imports comfy.model_management: the suite never needs a GPU, and that module asks
+the device for its VRAM the moment it is imported.
 """
 
 import sys
@@ -51,13 +55,43 @@ def _not_installed(root, api_root):
         "builds exactly that layout.")
 
 
+def _cpu_mode():
+    """Put this process in ComfyUI's cpu configuration, the way --cpu would.
+
+    comfy.cli_args only reads the command line when comfy.options.args_parsing is
+    on, and only main.py turns it on: a plain import parses an empty argv, so
+    appending to sys.argv on its own changes nothing.  This parses a clean
+    ["--cpu"] instead - unittest's own arguments would be refused - and it has to
+    happen before the first nodes/* import, because model_management reads
+    args.cpu while it is being imported and goes straight for the device
+    (total_vram = get_total_memory(get_torch_device())), which is an AssertionError
+    on a build without CUDA.  Unconditional on purpose, no "if no cuda" branch:
+    local and CI have to run the same configuration, or a green local run says
+    nothing about the runner.
+    """
+    if "comfy.cli_args" in sys.modules:
+        return sys.modules["comfy.cli_args"].args
+    import comfy.options
+    was = comfy.options.args_parsing
+    argv = sys.argv
+    comfy.options.enable_args_parsing(True)
+    sys.argv = [argv[0] if argv else "unittest", "--cpu"]
+    try:
+        import comfy.cli_args
+    finally:
+        sys.argv = argv
+        comfy.options.enable_args_parsing(was)
+    return comfy.cli_args.args
+
+
 def install(root):
     api_root = Path(_api_root(root))
     if not (api_root / "comfy_api").is_dir():
         raise _not_installed(root, api_root)
+    if str(api_root) not in sys.path:
+        sys.path.append(str(api_root))
+    _cpu_mode()
     module = sys.modules.get("folder_paths")
     if module is None or not hasattr(module, "get_filename_list"):
         module = sys.modules["folder_paths"] = _stub(root)
-    if str(api_root) not in sys.path:
-        sys.path.append(str(api_root))
     return module

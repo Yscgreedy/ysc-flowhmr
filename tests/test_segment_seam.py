@@ -310,6 +310,41 @@ class RealOverlapTest(unittest.TestCase):
         self.assertNotIn("share", printed)
 
 
+class TrimProvenanceTest(unittest.TestCase):
+    """Motion Trim says which stretch of the shot it cut, and the join reads it."""
+
+    @staticmethod
+    def _trim(motion, start, length=0):
+        return postprocess.FlowHMRMotionTrim.execute(motion, start, length).args[0]
+
+    def test_a_trim_records_the_window_it_cut(self):
+        trimmed = self._trim(_clip(32), 10, 20)
+        self.assertEqual(tuple(trimmed["source_span"]), (10, 30))
+        self.assertEqual(trimmed["rot6d"].shape[1], 20)
+        # A trim of a trim adds its own window to the one it was handed.
+        again = self._trim(trimmed, 4, 8)
+        self.assertEqual(tuple(again["source_span"]), (14, 22))
+
+    def test_a_trim_that_returns_the_clip_whole_records_nothing(self):
+        trimmed = self._trim(_clip(24), 0, 0)
+        self.assertEqual(trimmed["rot6d"].shape[1], 24)
+        self.assertNotIn("source_span", trimmed)
+
+    def test_the_seam_is_read_from_where_the_takes_were_cut(self):
+        motion = _clip(712)
+        first, second = self._trim(motion, 0, 360), self._trim(motion, 352)
+        joined, printed = _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual(joined["rot6d"].shape[1], 712, "frames were dropped or counted twice")
+        self.assertIn("the two takes share 8 frames, not 12", printed)
+
+    def test_trims_of_unrelated_stretches_keep_the_number_asked_for(self):
+        motion = _clip(1100)
+        first, second = self._trim(motion, 0, 360), self._trim(motion, 900, 100)
+        joined, printed = _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual(joined["rot6d"].shape[1], 360 + 100 - 12)
+        self.assertNotIn("share", printed)
+
+
 def _angle_to(first, second):
     """Rotation angle between two 6D rows, in degrees."""
     cosine = ((geometry.rot6d_to_rotation_matrix(first)

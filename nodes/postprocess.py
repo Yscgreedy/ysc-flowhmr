@@ -391,6 +391,11 @@ class FlowHMRMotionTrim(io.ComfyNode):
             # the old axis, so saying nothing is the only honest answer left.
             for key in SEGMENT_KEYS:
                 result.pop(key, None)
+            # Which stretch of the shot this piece is.  Motion Concat reads it to
+            # know how many frames two takes really share, and a trim of a trim
+            # adds its window to the one the input already carried.
+            origin = int(motion.get("source_span", (0, total))[0])
+            result["source_span"] = (origin + int(start), origin + int(end))
         return io.NodeOutput(result)
 
 
@@ -557,14 +562,14 @@ def _join_pair(motion_a, motion_b, blend_frames, align_root, segment_policy, sea
     mode = "smooth" if segment_policy == "auto" else "crossfade"
     overlap = int(seam_blend) if mode == "smooth" else int(blend_frames)
     if mode == "smooth" and overlap > 0:
-        shared = _shared_frames(motion_a, motion_b)
+        shared = _shared_frames(motion_a, motion_b, overlap)
         if shared is not None and shared < overlap:
-            # Two slices of one shot carry the spans they cover, so how much they
-            # have in common is a number to read rather than a widget to trust.  A
-            # seam longer than that crossfades frames that are not the same moment:
-            # the clip comes out short by the difference, and only the jolt says so.
+            # Two slices of one shot say where they were cut, so how much they have
+            # in common is a number to read rather than a widget to trust.  A seam
+            # longer than that crossfades frames that are not the same moment: the
+            # clip comes out short by the difference, and only the jolt says so.
             print(f"Motion Concat: the two takes share {shared} frames, not {overlap}: "
-                  f"seaming {shared}")
+                  + ("joining them end to end" if not shared else f"seaming {shared}"))
             overlap = shared
     do_blend = overlap > 0 and frames_a > overlap and frames_b > overlap
     if mode == "smooth" and overlap > 0 and not do_blend:
@@ -636,21 +641,33 @@ def _join_pair(motion_a, motion_b, blend_frames, align_root, segment_policy, sea
     return result, overlap if do_blend else 0
 
 
-def _shared_frames(first, second):
-    """The frames two takes really share, from the spans they carry, or None.
+def _shared_frames(first, second, requested):
+    """The frames two takes really share, from where they were cut, or None.
 
-    Only a pair that was cut from one shot says anything: the first take's span
-    ends where the second one's begins, and the difference is the seam.  Two takes
-    cut by hand carry no spans -- and two that overlap by everything or by nothing
-    are not a seam -- so those keep the number the caller asked for.
+    A take Motion Trim cut, and a clip Motion Concat already joined, carry the
+    stretch of the shot they cover.  Two of them say how much they have in common:
+    the first one's stop against the second one's start.
+
+    The answer is only taken inside the band the caller asked for, 0 to
+    'requested' frames.  Beyond it the two windows describe unrelated stretches --
+    trims of two different takes, or of a shot that was never one -- and what they
+    say about each other means nothing, so the number asked for stands.
     """
-    spans = _covered_span(first), _covered_span(second)
+    spans = _declared_span(first), _declared_span(second)
     if None in spans:
         return None
     shared = spans[0][1] - spans[1][0]
-    if not 0 < shared < min(first["rot6d"].shape[1], second["rot6d"].shape[1]):
+    if not 0 <= shared <= requested:
         return None
     return int(shared)
+
+
+def _declared_span(motion):
+    """Where a motion sits in the shot: the trim that cut it, or its own span map."""
+    stamp = motion.get("source_span")
+    if stamp is not None:
+        return int(stamp[0]), int(stamp[1])
+    return _covered_span(motion)
 
 
 def _join(first, second, blend_frames, mode="crossfade", kind="value"):

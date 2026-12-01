@@ -90,7 +90,7 @@ def load_vggt(source_dir, checkpoint, device="cpu", compact=True):
 
 
 def _preprocess_frames(frames, image_resolution=IMAGE_RESOLUTION):
-    """VGGT's balanced preprocessing on in-memory frames; the path loader needs PNGs."""
+    """VGGT's balanced preprocessing on in-memory uint8 frames; the path loader needs PNGs."""
     from torchvision import transforms as TF
     from vggt_omega.utils.load_fn import (_balanced_target_shape,
                                           _crop_to_supported_aspect_ratio,
@@ -98,7 +98,7 @@ def _preprocess_frames(frames, image_resolution=IMAGE_RESOLUTION):
 
     to_tensor = TF.ToTensor()
     images, shapes = [], set()
-    arrays = (frames.clamp(0, 1) * 255.0).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+    arrays = frames.permute(0, 2, 3, 1).cpu().numpy()
     for array in arrays:
         image = _crop_to_supported_aspect_ratio(Image.fromarray(array, mode="RGB"))
         width, height = image.size
@@ -167,7 +167,13 @@ def _slerp_expand(rotation, picks, total):
 
 
 def _is_static(rotation, valid=None, tolerance=1e-3):
-    """True when every frame keeps the first rotation to within `tolerance` radians."""
+    """True when every frame keeps the first rotation to within `tolerance` radians.
+
+    'valid' is the mask the conditioning reads.  Once the slerp has filled the
+    frames without a sample of their own that is every frame, and that is the
+    track the model sees: judging only the samples would call a clip static on
+    the strength of frames it no longer conditions on.
+    """
     if rotation.shape[0] < 2:
         return True
     relative = rotation @ rotation[0].transpose(-1, -2)
@@ -212,24 +218,61 @@ def validate_camera(rotation):
     return valid, summary + ": " + "; ".join(reasons[:4]) + (" ..." if len(reasons) > 4 else "")
 
 
+def camera_picks(total, interval=1, budget=MAX_CAMERA_FRAMES):
+    """The frames a camera pass at 'budget' samples: VGGT reads them all at once."""
+    stride = max(int(interval), math.ceil(total / budget))
+    picks = list(range(0, total, stride))
+    if picks[-1] != total - 1:
+        picks.append(total - 1)  # slerp cannot extrapolate past the last sample
+    return picks
+
+
+def camera_budgets(device):
+    """The sample budgets a pass may use on 'device': the ladder only pays off on a card."""
+    return CAMERA_FRAME_BUDGETS if torch.device(device).type == "cuda" else CAMERA_FRAME_BUDGETS[:1]
+
+
 @torch.inference_mode()
-def estimate_camera(camera_model, frames, interval=1, image_resolution=IMAGE_RESOLUTION):
-    """frames: BCHW float 0..1 -> per-frame rotation, intrinsics, validity mask, and the picks."""
+def estimate_camera(camera_model, frames, interval=1, image_resolution=IMAGE_RESOLUTION,
+                    sampled_frames=None, total=None, budget=None):
+    """frames: BCHW uint8 -> per-frame rotation, intrinsics, validity mask, and the picks.
+
+    Two ways in, and the result is indexed by clip frame either way.  The caller
+    that holds the whole clip lets the pass pick: it walks the budget ladder here
+    and samples every rung from the clip.  The caller that holds only some of the
+    frames (the worker writes just the ones a pass reads) names their clip
+    positions, the clip length and the budget they were picked for, and the call
+    runs at that one rung - a clip that does not fit goes back to that caller,
+    which samples the whole clip again one budget down.
+    """
     _, encoding_to_camera = _import_vggt(camera_model.model.cached_source)
-    total = int(frames.shape[0])
+    if sampled_frames is None:
+        given = list(range(int(frames.shape[0])))
+        total = int(frames.shape[0])
+        ladder = camera_budgets(camera_model.device)
+    else:
+        given = [int(value) for value in sampled_frames]
+        if len(given) != int(frames.shape[0]):
+            raise ValueError(f"frame_index names {len(given)} frames, {int(frames.shape[0])} arrived")
+        if total is None or budget is None:
+            raise ValueError("a sampled pass needs the clip length and the budget its frames came from")
+        total = int(total)
+        if not given or given[0] < 0 or given[-1] >= total:
+            raise ValueError(f"frame_index runs {given[0]}..{given[-1]} in a clip of {total} frames")
+        ladder = (int(budget),)
     height, width = int(frames.shape[-2]), int(frames.shape[-1])
-    # VGGT attends over every sampled frame at once, so the cost is quadratic in
-    # the sample count and an 8 GB card cannot hold the full budget.  Walk the
-    # budget down instead of failing, and let the slerp fill the gaps.
-    ladder = CAMERA_FRAME_BUDGETS if camera_model.device.type == "cuda" else CAMERA_FRAME_BUDGETS[:1]
 
     def attempt(budget):
-        stride = max(int(interval), math.ceil(total / budget))
-        picks = list(range(0, total, stride))
-        if picks[-1] != total - 1:
-            picks.append(total - 1)  # slerp cannot extrapolate past the last sample
-        images = _preprocess_frames(frames[picks], image_resolution).to(camera_model.device)
-        return picks, _predict_pose(camera_model, images), (int(images.shape[-2]), int(images.shape[-1]))
+        """One pass at 'budget', reading only the frames this call was handed."""
+        if sampled_frames is None:
+            picks = camera_picks(total, interval, budget)
+            images = _preprocess_frames(frames[picks], image_resolution)
+        else:
+            picks = list(given)
+            images = _preprocess_frames(frames, image_resolution)
+        images = images.to(camera_model.device)
+        return (picks, _predict_pose(camera_model, images),
+                (int(images.shape[-2]), int(images.shape[-1])))
 
     # The sampled batch dies with the attempt: pose encoding reads the pose, not the images.
     budget, (picks, pose, resolution), _ = vram.climb("vggt camera pass", ladder, attempt)
@@ -252,16 +295,23 @@ def estimate_camera(camera_model, frames, interval=1, image_resolution=IMAGE_RES
         expanded_rotation = torch.eye(3, dtype=rotation.dtype).repeat(total, 1, 1)
 
     frame_index = torch.tensor(picks)
-    # A frame is only as good as the sample it was interpolated from.
+    # Which sample each frame was interpolated from.  The slerp above already gave
+    # every frame a rotation, so the mask the conditioning reads is all True -
+    # repeating frame 0 for a failed sample is what used to undo the
+    # interpolation.  What the samples themselves looked like stays in raw_valid
+    # for the report.
     nearest = (torch.searchsorted(frame_index, torch.arange(total), right=True) - 1).clamp(0, len(picks) - 1)
-    valid = sampled_valid[nearest]
-    quality = "ok" if bool(valid.all()) else f"{int((~valid).sum())}/{total} frames failed the rotation check"
+    raw_valid = sampled_valid[nearest]
+    valid = torch.ones(total, dtype=torch.bool) if good else raw_valid
+    quality = "ok" if bool(raw_valid.all()) else (
+        f"{int((~raw_valid).sum())}/{total} frames carry no valid camera sample")
     return {
         "rotation": expanded_rotation,
         "intrinsic": intrinsic.detach().float().cpu()[0],
         "frame_index": frame_index,
         "sampled": rotation,
         "valid": valid,
+        "raw_valid": raw_valid,
         "quality": quality,
         "frames": total,
         "budget": budget,
@@ -297,9 +347,12 @@ def camera_report(camera):
         intrinsic = torch.as_tensor(intrinsic).float()
         parts.append(f"fx={float(intrinsic[0, 0]):.1f} fy={float(intrinsic[1, 1]):.1f}")
     parts.append("static camera" if _is_static(rotation, valid) else "moving camera")
-    invalid = 0 if valid is None else int((~torch.as_tensor(valid).bool()).sum())
-    if invalid:
-        parts.append(f"{invalid} invalid frames replaced by the first")
+    # The frames the slerp had to cover: a failed sample costs its neighbours a
+    # camera move of their own, so how many there were is what the user reads here.
+    raw = camera.get("raw_valid")
+    failed = 0 if raw is None else int((~torch.as_tensor(raw).bool()).sum())
+    if failed:
+        parts.append(f"{failed}/{int(rotation.shape[0])} frames carry no valid camera sample")
     budget = camera.get("budget")
     if budget is not None and int(budget) < MAX_CAMERA_FRAMES:
         parts.append(f"fell back to {int(budget)} samples after out of memory")
@@ -308,11 +361,30 @@ def camera_report(camera):
     return ", ".join(parts)
 
 
+def _fill_nearest(rotation, valid):
+    """Repeat the closest frame that has a rotation, the first one when none has.
+
+    A frame without a sample of its own would hand NaN to the attention block and
+    poison the whole clip; its neighbour is the rotation it was interpolated from,
+    so repeating that costs nothing but the move between the two.
+    """
+    good = torch.nonzero(valid, as_tuple=False).flatten()
+    if good.numel() == 0:
+        return rotation[0:1].expand_as(rotation).clone()
+    frames = torch.arange(rotation.shape[0], device=good.device)
+    right = torch.searchsorted(good, frames, right=True).clamp(0, good.numel() - 1)
+    left = (right - 1).clamp_min(0)
+    # Ties go to the earlier frame, as the sample a frame was filled from does.
+    pick = torch.where(frames - good[left] <= good[right] - frames, left, right)
+    return rotation[good[pick]]
+
+
 def camera_conditioning(camera):
     """FLOWHMR_CAMERA dict -> the (T,9) camera input plus a one-line report.
 
     An invalid frame would hand NaN to the attention block and poison the whole
-    clip, so it repeats the first rotation: that only costs that frame's move.
+    clip, so it repeats the nearest frame that has a rotation: that only costs
+    that frame's move.
     """
     rotation = torch.as_tensor(camera["rotation"]).float()
     valid = camera.get("valid")
@@ -321,8 +393,8 @@ def camera_conditioning(camera):
         valid = torch.as_tensor(valid).bool()
         replaced = int((~valid).sum())
         if replaced:
-            rotation = torch.where(valid.view(-1, 1, 1), rotation, rotation[0])
-    report = f"{rotation.shape[0]} frames, {replaced} invalid replaced by the first"
+            rotation = _fill_nearest(rotation, valid)
+    report = f"{rotation.shape[0]} frames, {replaced} without a sample of their own"
     return camera_feature(rotation), report
 
 

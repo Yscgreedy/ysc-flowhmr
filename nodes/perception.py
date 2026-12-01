@@ -14,7 +14,7 @@ from ..flowhmr_core import sources
 from ..flowhmr_core import static_check
 from ..flowhmr_core import tokens as token_files
 from ..flowhmr_core import tracker as person_tracker
-from ..flowhmr_core import vggt_adapter, yolo
+from ..flowhmr_core import vram, vggt_adapter, yolo
 from ..flowhmr_core.sam3d_adapter import extract_tokens, load_sam3d
 from ..flowhmr_core.worker import WorkerUnavailable, enabled as worker_enabled
 from ..flowhmr_core.worker import interrupted as worker_interrupted
@@ -257,6 +257,31 @@ class SAM3DLoader(io.ComfyNode):
         return io.NodeOutput(_cache.put(key, load_sam3d(source, ckpt, mhr, device=target)))
 
 
+def _clip_pixels(views):
+    """A clip as BCHW uint8: the pixels VGGT's preprocessing starts from."""
+    return torch.from_numpy(np.stack(views)).permute(0, 3, 1, 2)
+
+
+def _camera_in_child(frames, source, path, device, compact, interval, resolution, offload):
+    """The camera pass in the child, one budget down each time its samples do not fit.
+
+    The sampling belongs to this side: a pass that does not fit is handed a coarser
+    set of frames taken from the whole clip, so the fallback reads the same frames
+    the pass would have picked by itself.  A child that thinned the frames it was
+    given would sample a different set, and the numbers would move with the memory.
+    """
+    budgets = vggt_adapter.camera_budgets(device)
+    for budget in budgets:
+        with worker_jobs.vggt(frames, source, path, str(device), compact=compact,
+                              interval=interval, budget=budget, resolution=resolution,
+                              offload=offload) as job:
+            event = worker_run(job, cancel=worker_interrupted)
+            if event["fits"]:
+                # The job's directory goes away when this block ends: read it here.
+                return worker_jobs.vggt_result(event)
+    raise vram.Budget(f"vggt camera pass: none of the sample budgets {budgets} fits")
+
+
 def _camera_array(image, intrinsics, frames):
     """Per-frame 3x3 intrinsics; the image-derived default when nothing is wired."""
     if intrinsics is None:
@@ -285,19 +310,22 @@ def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offl
     flowhmr_core/worker (docs/contracts/worker.md) owns the process: progress
     arrives as protocol events, the tokens and hand boxes cross back as one npz,
     and the resident child keeps the 3.5 GB of weights loaded for the next prompt.
-    This process still holds its own copy - the loader ran - so it is evicted
-    first: two of them do not fit on an 8 GB card.  With no child to be had, the
-    same call runs here on the device it was on, and the reason is printed once.
+    The loader may have left its own copy on the card, so it goes back to the CPU
+    before the child starts: two of them do not fit on an 8 GB card, and staging
+    them there on the way past only costs two 3.5 GB moves.  With no child to be
+    had, the same call runs here on the device it was on, and the reason is
+    printed once.
     """
-    device = sam3d.device
+    device = sam3d.device if sam3d.device.type != "cpu" else _support.torch_device("auto")
     if worker_enabled():
         sam3d.cpu()
         try:
             with worker_jobs.sam3d(sam3d, frames, boxes, camera, hand_stride,
-                                   offload=offload_after) as job:
+                                   offload=offload_after, device=device) as job:
                 event = worker_run(job, worker_jobs.progress(on_progress),
                                    cancel=worker_interrupted)
-            return worker_jobs.sam3d_result(event, sam3d.checkpoint)
+                # The job's directory goes away when this block ends: read it here.
+                return worker_jobs.sam3d_result(event, sam3d.checkpoint)
         except WorkerUnavailable as error:
             _worker_problem("sam3d tokens", error)
     sam3d.activate(device)
@@ -334,8 +362,6 @@ class SAM3DFeatureExtract(io.ComfyNode):
         height, width = frames[0].shape[:2]
         boxes = _support.boxes_to_xyxy(boxes, width, height).numpy()
         camera = _camera_array(image, intrinsics, len(frames))
-        target = sam3d.device if sam3d.device.type != "cpu" else _support.torch_device("auto")
-        sam3d.activate(target)
         pbar = _support.Progress(len(frames))
         try:
             result = _extract_tokens(sam3d, frames, boxes, camera, hand_stride, pbar.update,
@@ -415,8 +441,6 @@ class FlowHMRTokenCache(io.ComfyNode):
             raise FileNotFoundError(
                 f"{stamp} | hit:no | reason:{reason} | wire FlowHMR SAM 3D Body to compute it "
                 f"(looked for {path})")
-        target = sam3d.device if sam3d.device.type != "cpu" else _support.torch_device("auto")
-        sam3d.activate(target)
         pbar = _support.Progress(len(frames))
         try:
             result = _extract_tokens(sam3d, frames, box_array, camera, hand_stride, pbar.update,
@@ -583,20 +607,20 @@ class FlowHMRVGGTCamera(io.ComfyNode):
             if held is not None:
                 held.cpu()          # the child loads its own copy of 4.3 GB
             try:
-                with worker_jobs.vggt(_support.frames_view(image), source, path, str(target),
-                                      compact=compact, interval=interval, resolution=resolution,
-                                      offload=offload_after) as job:
-                    event = worker_run(job, cancel=worker_interrupted)
-                camera = worker_jobs.vggt_result(event)
+                camera = _camera_in_child(_support.frames_view(image), source, path, target,
+                                          compact, interval, resolution, offload_after)
                 return io.NodeOutput(camera, vggt_adapter.camera_report(camera))
             except WorkerUnavailable as error:
                 _worker_problem("vggt camera", error)
         model = _cache.get(key) or _cache.put(
             key, vggt_adapter.load_vggt(source, path, device=target, compact=compact))
         model.activate(target)
-        frames = image.permute(0, 3, 1, 2).float()
+        # The same pixels frames_view hands every other node, and the pass picks
+        # its own samples here: with the clip in hand there is nothing to thin.
+        frames = _clip_pixels(_support.frames_view(image))
         try:
-            camera = vggt_adapter.estimate_camera(model, frames, interval=interval, image_resolution=resolution)
+            camera = vggt_adapter.estimate_camera(model, frames, interval=interval,
+                                                  image_resolution=resolution)
         finally:
             if offload_after:
                 model.cpu()

@@ -155,6 +155,10 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
 
     stride = max(int(hand_stride), 1)
     hand_frames = list(range(0, total, stride)) if hands else []
+    if hand_frames and hand_frames[-1] != total - 1:
+        # Interpolation holds the last sample past its own frame; the tail frame
+        # has hands of its own, so it is worth one more pass.
+        hand_frames.append(total - 1)
     progress = {"done": 0, "total": 0}
 
     def _tick():
@@ -180,7 +184,7 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
                 prepared = next_fut.result()
                 if b_idx + 1 < len(batches):
                     next_fut = pool.submit(_prep_body, batches[b_idx + 1])
-                batch = prepared[0] if len(prepared) == 1 else _merge_people(*prepared)
+                batch = prepared[0] if len(prepared) == 1 else _merge_frames(*prepared)
                 model._initialize_batch(batch)
                 body = model.forward_step(batch, decoder_type="body")
                 geometry = {"affine_trans": batch["affine_trans"].flatten(0, 1).unsqueeze(0)}
@@ -255,13 +259,32 @@ def _weights_bytes(module):
 
 
 def _merge_people(*batches):
-    """Stack single-person batches into one batch along the person axis."""
+    """Stack two single-person batches into one frame: its left and right hand crops."""
     merged = {}
     for key, value in batches[0].items():
         if key == "img_ori":
             merged[key] = [image for batch in batches for image in batch[key]]
         elif torch.is_tensor(value) and value.dim() > 1 and value.shape[:2] == (1, 1):
             merged[key] = torch.cat([batch[key] for batch in batches], dim=1)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _merge_frames(*batches):
+    """Stack per-frame batches along the batch axis, as upstream's lite path does.
+
+    Along the person axis instead would give the second frame its own crop but
+    leave cam_int at (1,3,3): the model reads one intrinsic per batch row
+    (sam3d_body.get_ray_condition), so every frame in the batch would be lifted
+    with the first frame's camera.
+    """
+    merged = {}
+    for key, value in batches[0].items():
+        if key == "img_ori":
+            merged[key] = [image for batch in batches for image in batch[key]]
+        elif torch.is_tensor(value):
+            merged[key] = torch.cat([batch[key] for batch in batches], dim=0)
         else:
             merged[key] = value
     return merged

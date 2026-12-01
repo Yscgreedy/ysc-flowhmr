@@ -19,7 +19,7 @@ import tempfile
 import numpy as np
 import torch
 
-from .. import paths as core_paths, sources
+from .. import paths as core_paths, sources, vggt_adapter
 from . import camera_wire, payload, protocol, runner
 from .child import WorkerUnavailable
 
@@ -27,14 +27,15 @@ WORKER_DIRECTORY = "flowhmr-worker-"
 
 
 @contextlib.contextmanager
-def sam3d(handle, frames, boxes, camera, hand_stride=1, offload=False):
+def sam3d(handle, frames, boxes, camera, hand_stride=1, offload=False, device=None):
     """A token job for one clip, with its frames written out for the child.
 
     'handle' is the loaded SAM 3D Body the node holds: the child needs the same
-    weights and device, not the object.  The caller evicts that copy first -
-    two of them do not fit on an 8 GB card.
+    weights and target device, not the object.  The caller evicts that copy first
+    - two of them do not fit on an 8 GB card - which moves 'handle' to cpu, so
+    it passes the device the child should run on explicitly.
     """
-    spec = _sam3d_spec(handle)
+    spec = _sam3d_spec(handle, device=device)
     arrays = {"frames": np.stack(frames).astype(np.uint8, copy=False),
               "boxes": np.ascontiguousarray(boxes, dtype=np.float32),
               "camera": np.ascontiguousarray(camera, dtype=np.float32)}
@@ -45,15 +46,27 @@ def sam3d(handle, frames, boxes, camera, hand_stride=1, offload=False):
 
 
 @contextlib.contextmanager
-def vggt(frames, source, checkpoint, device, compact=True, interval=1, resolution=None,
-         offload=False):
-    """A camera job for one clip.  The frames cross as uint8: VGGT preprocesses to it."""
-    arrays = {"frames": np.stack(frames).astype(np.uint8, copy=False)}
+def vggt(frames, source, checkpoint, device, compact=True, interval=1, budget=None,
+         resolution=None, offload=False):
+    """A camera job for one clip, carrying only the frames its pass samples.
+
+    VGGT reads all of its samples at once, so a clip is sampled down to 'budget'
+    at 'interval' before anything is written: the full clip at resolution was a
+    gigabyte of disk for pixels the child then inflated to float32 to throw away.
+    'frame_index' says where each written frame sat, and 'total' how long the clip
+    is - a pass that does not fit is re-sampled by the caller from the whole clip,
+    one budget down, never from the frames this job happened to carry.
+    """
+    total = int(len(frames))
+    budget = int(budget or vggt_adapter.MAX_CAMERA_FRAMES)
+    picks = vggt_adapter.camera_picks(total, int(interval), budget)
+    arrays = {"frames": np.stack([frames[index] for index in picks]).astype(np.uint8, copy=False),
+              "frame_index": np.asarray(picks, dtype=np.int64)}
     with _directory(arrays) as job:
         job.update({"stage": runner.VGGT_CAMERA,
                     "model": {"source": str(source), "checkpoint": os.path.abspath(str(checkpoint)),
                               "device": str(device), "compact": bool(compact)},
-                    "interval": int(interval), "offload": bool(offload)})
+                    "total": total, "budget": budget, "offload": bool(offload)})
         if resolution is not None:
             job["resolution"] = int(resolution)
         yield job
@@ -88,6 +101,9 @@ def sam3d_result(event, checkpoint=""):
 
 def vggt_result(event):
     """A finished camera job as the nodes read it: the dict camera_report takes."""
+    if not event.get("fits"):
+        raise ValueError(f"this camera job has no result: no pass at budget "
+                         f"{event.get('budget')} fit")
     return camera_wire.restore(payload.read(event["path"], event["arrays"]),
                                event.get("camera") or {})
 
@@ -104,7 +120,7 @@ def progress(on_progress):
     return handle
 
 
-def _sam3d_spec(handle):
+def _sam3d_spec(handle, device=None):
     """The weights the child loads: the ones this handle holds, and their home.
 
     The tree comes from the package this process actually imported, not from the
@@ -126,8 +142,9 @@ def _sam3d_spec(handle):
         mhr = os.path.join(str(root), "assets", "mhr_model.pt")
     if not os.path.isfile(mhr):
         raise FileNotFoundError(f"assets/mhr_model.pt next to {checkpoint} is required")
+    target = handle.device if device is None else device
     return {"source": str(source), "checkpoint": os.path.abspath(str(checkpoint)),
-            "mhr": os.path.abspath(mhr), "device": str(handle.device)}
+            "mhr": os.path.abspath(mhr), "device": str(target)}
 
 
 def _loaded_tree(package):

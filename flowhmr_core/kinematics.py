@@ -46,12 +46,16 @@ def align(source, target):
 def forward_kinematics(rest, roots, local, parents):
     """local (N,J,3,3) plus root positions (N,3) -> joint positions and world rotations."""
     count = local.shape[1]
+    # The whole chain in one read: a parent index taken from a device tensor inside
+    # this loop is a stream synchronisation, and a 52 joint pose takes 51 of them
+    # per frame.
+    chain = parents.tolist()
     positions = torch.zeros((local.shape[0], count, 3), dtype=local.dtype, device=local.device)
     world = torch.zeros((local.shape[0], count, 3, 3), dtype=local.dtype, device=local.device)
     positions[:, 0] = roots
     world[:, 0] = local[:, 0]
     for joint in range(1, count):
-        parent = int(parents[joint])
+        parent = chain[joint]
         offset = rest[joint] - rest[parent]
         positions[:, joint] = positions[:, parent] + torch.einsum("nij,j->ni", world[:, parent], offset)
         world[:, joint] = world[:, parent] @ local[:, joint]

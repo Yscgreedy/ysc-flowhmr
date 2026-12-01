@@ -436,7 +436,14 @@ def _hysteresis(prob, on=CONTACT_ON, off=CONTACT_OFF):
 
 
 def _morph(contact, gate, min_len, max_gap):
-    """Drop plants shorter than min_len and bridge dropouts the gate still allows."""
+    """Drop plants shorter than min_len and bridge dropouts the gate still allows.
+
+    The gate is what said the foot was on the ground, and the mask is that gate
+    already ANDed with the confidence, so the frames between two plants are the
+    ones either signal rejected.  Only a hole the gate accepts on every frame is a
+    dropout worth closing; one frame it rejects is the foot in the air, and
+    bridging it would pin a swing frame to the ground.
+    """
     batch, frames, channels = contact.shape
     result = torch.zeros_like(contact)
     for item in range(batch):
@@ -445,7 +452,8 @@ def _morph(contact, gate, min_len, max_gap):
                     if end - start >= min_len]
             merged = []
             for start, end in held:
-                if merged and start - merged[-1][1] <= max_gap and bool(gate[item, start:end, channel].all()):
+                if (merged and start - merged[-1][1] <= max_gap
+                        and bool(gate[item, merged[-1][1]:start, channel].all())):
                     merged[-1] = (merged[-1][0], end)
                 else:
                     merged.append((start, end))

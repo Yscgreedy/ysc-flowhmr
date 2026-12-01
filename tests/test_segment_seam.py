@@ -169,6 +169,30 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             segment.plan(600, 0)
 
+    def test_a_stub_tail_belongs_to_the_slice_before_it(self):
+        # 712 frames: the arithmetic third slice starts at 696 and adds four frames
+        # of its own, so it would be decoded with sixteen frames of context.  The
+        # slice before it takes that stretch and moves back to a full window.
+        cuts = segment.plan(712, 360)
+        self.assertEqual(cuts, [(0, 360), (352, 712)])
+        _invariant(self, cuts, 712, 360)
+        self.assertGreaterEqual(cuts[0][1] - cuts[1][0], segment.MIN_OVERLAP)
+
+    def test_a_stub_tail_that_cannot_keep_a_seam_is_left_alone(self):
+        # 719 frames: pulling the start back to a full window would leave a one
+        # frame seam, which is worse than a short last slice.
+        self.assertEqual(segment.plan(719, 360), [(0, 360), (348, 708), (696, 719)])
+
+    def test_a_tail_with_frames_of_its_own_is_not_merged(self):
+        self.assertEqual(segment.plan(900, 360), [(0, 360), (348, 708), (696, 900)])
+
+    def test_a_sweep_of_tails_stays_on_plan(self):
+        for frames in range(700, 761):
+            with self.subTest(frames=frames):
+                cuts = segment.plan(frames, 360)
+                _invariant(self, cuts, frames, 360)
+                self.assertGreater(cuts[-1][1] - cuts[-1][0], segment.MIN_OVERLAP)
+
     def test_explain_names_the_cut(self):
         line = segment.explain(segment.plan(600, 360))
         self.assertIn("2 segment(s)", line)

@@ -30,6 +30,7 @@ import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import comfy_stub
 import torch
@@ -169,6 +170,30 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             segment.plan(600, 0)
 
+    def test_a_stub_tail_belongs_to_the_slice_before_it(self):
+        # 712 frames: the arithmetic third slice starts at 696 and adds four frames
+        # of its own, so it would be decoded with sixteen frames of context.  The
+        # slice before it takes that stretch and moves back to a full window.
+        cuts = segment.plan(712, 360)
+        self.assertEqual(cuts, [(0, 360), (352, 712)])
+        _invariant(self, cuts, 712, 360)
+        self.assertGreaterEqual(cuts[0][1] - cuts[1][0], segment.MIN_OVERLAP)
+
+    def test_a_stub_tail_that_cannot_keep_a_seam_is_left_alone(self):
+        # 719 frames: pulling the start back to a full window would leave a one
+        # frame seam, which is worse than a short last slice.
+        self.assertEqual(segment.plan(719, 360), [(0, 360), (348, 708), (696, 719)])
+
+    def test_a_tail_with_frames_of_its_own_is_not_merged(self):
+        self.assertEqual(segment.plan(900, 360), [(0, 360), (348, 708), (696, 900)])
+
+    def test_a_sweep_of_tails_stays_on_plan(self):
+        for frames in range(700, 761):
+            with self.subTest(frames=frames):
+                cuts = segment.plan(frames, 360)
+                _invariant(self, cuts, frames, 360)
+                self.assertGreater(cuts[-1][1] - cuts[-1][0], segment.MIN_OVERLAP)
+
     def test_explain_names_the_cut(self):
         line = segment.explain(segment.plan(600, 360))
         self.assertIn("2 segment(s)", line)
@@ -239,6 +264,153 @@ class RootSeamTest(unittest.TestCase):
         joined = seam.blend_channel(first["trans"], second["trans"], 1, "root")
         self.assertEqual(joined.shape[1], 7)
         self.assertLess(float((joined[:, 3:4] - first["trans"][:, 3:4]).abs().max()), 1e-6)
+
+
+class RealOverlapTest(unittest.TestCase):
+    """The seam two takes really have, not the one the widget asks for."""
+
+    @staticmethod
+    def _slices(frames=712, max_frame=360):
+        """The takes segment.plan hands out, each carrying the span it was cut from."""
+        motion = _clip(frames)
+        return [dict(_cut(motion, start, stop), segment_bounds=[[start, stop]])
+                for start, stop in segment.plan(frames, max_frame)]
+
+    def test_a_seam_longer_than_the_shared_stretch_is_shortened(self):
+        first, second = self._slices()
+        joined, printed = _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual(joined["rot6d"].shape[1], 712,
+                         "frames were dropped or counted twice at the seam")
+        self.assertIn("the two takes share 8 frames, not 12", printed)
+
+    def test_the_heading_is_aligned_across_the_seam_that_is_there(self):
+        first, second = self._slices()
+        with mock.patch.object(seam, "align_heading", wraps=seam.align_heading) as aligned:
+            _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual(aligned.call_args[0][2], 8,
+                         "the heading pass was handed the widget's number")
+
+    def test_the_spans_are_the_plan_the_shot_was_cut_with(self):
+        first, second = self._slices()
+        joined, _ = _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual([tuple(pair) for pair in joined["segment_bounds"]],
+                         segment.plan(712, 360))
+
+    def test_a_seam_the_takes_can_fill_is_left_alone(self):
+        motion = _clip(600)
+        takes = [dict(_cut(motion, start, stop), segment_bounds=[[start, stop]])
+                 for start, stop in segment.plan(600, 360)]
+        joined, printed = _join(takes[0], takes[1], segment_policy="auto", seam_blend=12)
+        self.assertEqual(joined["rot6d"].shape[1], 600)
+        self.assertNotIn("share", printed)
+
+    def test_takes_that_carry_no_span_keep_the_number_asked_for(self):
+        joined, printed = _join(_clip(9), _clip(7), segment_policy="auto", seam_blend=4)
+        self.assertEqual(joined["rot6d"].shape[1], 12)
+        self.assertNotIn("share", printed)
+
+
+class TrimProvenanceTest(unittest.TestCase):
+    """Motion Trim says which stretch of the shot it cut, and the join reads it."""
+
+    @staticmethod
+    def _trim(motion, start, length=0):
+        return postprocess.FlowHMRMotionTrim.execute(motion, start, length).args[0]
+
+    def test_a_trim_records_the_window_it_cut(self):
+        trimmed = self._trim(_clip(32), 10, 20)
+        self.assertEqual(tuple(trimmed["source_span"]), (10, 30))
+        self.assertEqual(trimmed["rot6d"].shape[1], 20)
+        # A trim of a trim adds its own window to the one it was handed.
+        again = self._trim(trimmed, 4, 8)
+        self.assertEqual(tuple(again["source_span"]), (14, 22))
+
+    def test_a_trim_that_returns_the_clip_whole_records_nothing(self):
+        trimmed = self._trim(_clip(24), 0, 0)
+        self.assertEqual(trimmed["rot6d"].shape[1], 24)
+        self.assertNotIn("source_span", trimmed)
+
+    def test_the_seam_is_read_from_where_the_takes_were_cut(self):
+        motion = _clip(712)
+        first, second = self._trim(motion, 0, 360), self._trim(motion, 352)
+        joined, printed = _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual(joined["rot6d"].shape[1], 712, "frames were dropped or counted twice")
+        self.assertIn("the two takes share 8 frames, not 12", printed)
+
+    def test_trims_of_unrelated_stretches_keep_the_number_asked_for(self):
+        motion = _clip(1100)
+        first, second = self._trim(motion, 0, 360), self._trim(motion, 900, 100)
+        joined, printed = _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual(joined["rot6d"].shape[1], 360 + 100 - 12)
+        self.assertNotIn("share", printed)
+        self.assertNotIn("source_span", joined)
+
+    def test_a_three_take_join_reads_the_accumulated_span(self):
+        motion = _clip(150)
+        first = self._trim(motion, 0, 60)
+        second = self._trim(motion, 48, 60)   # shares 12 with first -> covers (0, 108)
+        third = self._trim(motion, 100, 50)   # shares 8 with second -> covers (0, 150)
+        joined = postprocess.FlowHMRMotionConcat.execute(
+            first, second, segments=3, motion_c=third, segment_policy="auto", seam_blend=12,
+        ).args[0]
+        self.assertEqual(joined["rot6d"].shape[1], 150)
+        self.assertEqual(tuple(joined["source_span"]), (0, 150))
+
+
+def _angle_to(first, second):
+    """Rotation angle between two 6D rows, in degrees."""
+    cosine = ((geometry.rot6d_to_rotation_matrix(first)
+               * geometry.rot6d_to_rotation_matrix(second)).sum(dim=(-1, -2)) - 1.0) / 2.0
+    return torch.acos(cosine.clamp(-1.0, 1.0)) * 180.0 / torch.pi
+
+
+class HeadingSeamTest(unittest.TestCase):
+    """Two decodes of one moment disagree on which way the body faces, too."""
+
+    def _turn(self, motion, degrees):
+        return motionops.transform_motion(motion, 1.0, degrees)
+
+    def test_the_following_segment_is_turned_onto_the_first(self):
+        first = _clip(9)
+        second = self._turn(_clip(7), 40.0)
+        joined = seam.blend(first, second, 4)
+        straight = geometry.rotation_matrix_to_rot6d(torch.eye(3)).reshape(1, 6)
+        worst = float(_angle_to(joined["rot6d"][:, 8:, 0], straight).max())
+        self.assertLess(worst, 0.1, f"the joined clip still faces {worst:.1f} deg off after the seam")
+
+    def test_the_path_turns_with_the_heading(self):
+        first = _clip(9)
+        second = self._turn(_clip(7), 40.0)
+        joined = seam.blend(first, second, 4)
+        step = (joined["trans"][:, 9] - joined["trans"][:, 8])[0]
+        self.assertGreater(float(step[0]), 0.0)
+        self.assertLess(abs(float(step[2])), 0.1 * abs(float(step[0])),
+                        f"the path still walks {float(step[2]) / float(step[0]):.2f} sideways per step")
+
+    def test_two_segments_that_agree_are_left_alone(self):
+        first, second = _clip(9), _clip(7)
+        self.assertIs(seam.align_heading(first, second, 4), second)
+
+    def test_the_ground_track_follows_the_plane_of_the_first_segment(self):
+        first = _clip(9)
+        second = _clip(7)
+        second["ground"] = second["ground"] + 0.05
+        aligned = seam.align_heading(first, self._turn(second, 30.0), 4)
+        self.assertAlmostEqual(float(aligned["ground"].abs().max()), 0.0, places=6)
+
+    def test_the_node_turns_the_following_segment_too(self):
+        first = _clip(9)
+        second = self._turn(_clip(7), 40.0)
+        joined, _ = _join(first, second, segment_policy="auto", seam_blend=4)
+        straight = geometry.rotation_matrix_to_rot6d(torch.eye(3)).reshape(1, 6)
+        worst = float(_angle_to(joined["rot6d"][:, 8:, 0], straight).max())
+        self.assertLess(worst, 0.1, f"Motion Concat left the seam facing {worst:.1f} deg off")
+
+    def test_a_seam_that_does_not_fit_is_not_turned(self):
+        first, second = _clip(3), self._turn(_clip(5), 40.0)
+        joined, printed = _join(first, second, segment_policy="auto", seam_blend=12)
+        self.assertEqual(joined["rot6d"].shape[1], 8)
+        self.assertIn("needs both segments longer", printed)
 
 
 class ChannelSeamTest(unittest.TestCase):

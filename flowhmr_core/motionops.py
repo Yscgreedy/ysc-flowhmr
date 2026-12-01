@@ -80,6 +80,18 @@ def _sigma_radius(sigma_frames, frames):
     return frames - 1 if sigma_frames >= (frames - 1) / 4 else int(sigma_frames * 4 + 0.5)
 
 
+def smoothstep(count, fade):
+    """count weights that ramp in and out over fade frames and sit at one between.
+
+    A span shorter than the two ramps has no flat middle and never reaches one: it
+    spends its whole length turning, which is the honest answer for a plant too
+    short to hold a pose.
+    """
+    step = torch.arange(1, count + 1, dtype=torch.float64)
+    phase = (torch.minimum(step, count + 1 - step) / (fade + 1)).clamp(max=1.0)
+    return phase * phase * (3 - 2 * phase)
+
+
 def smooth_motion(motion, sigma_frames, finger_sigma_frames=None, keep=None):
     """Gaussian smoothing on rotations (quaternion space) and world translation.
 
@@ -280,30 +292,44 @@ def body_height(motion, body):
 
 
 def transform_motion(motion, scale=1.0, yaw_degrees=0.0, offset=(0.0, 0.0, 0.0)):
-    """Uniform scale, heading yaw, and world offset applied to the root path."""
+    """Uniform scale, heading yaw, and world offset applied to the whole motion.
+
+    The yaw turns the body and the ground it walks on: rotating the root joint
+    alone leaves a clip facing one way and travelling another, which is a skate
+    with the whole clip in it.  Every world track the motion carries -- the root
+    path and the pelvis track -- is turned about the origin with the heading, and
+    the offset is added afterwards, so a scaled and turned clip lands where offset
+    says and not on a rotated offset.
+    """
     result = dict(motion)
     rot6d = motion["rot6d"]
+    yaw = None
     if yaw_degrees:
-        yaw_t = torch.as_tensor(Rotation.from_euler("y", yaw_degrees, degrees=True).as_matrix(),
-                                dtype=torch.float32, device=rot6d.device)
+        yaw = torch.as_tensor(Rotation.from_euler("y", yaw_degrees, degrees=True).as_matrix(),
+                              dtype=torch.float32, device=rot6d.device)
         mats = rot6d_to_rotation_matrix(rot6d.reshape(-1, 6)).reshape(rot6d.shape[0], rot6d.shape[1], -1, 3, 3)
         # The yaw pre-multiplies the root only; child joints stay body relative.
-        mats = torch.cat([(yaw_t @ mats[:, :, 0]).unsqueeze(2), mats[:, :, 1:]], dim=2)
+        mats = torch.cat([(yaw @ mats[:, :, 0]).unsqueeze(2), mats[:, :, 1:]], dim=2)
         rot6d = rotation_matrix_to_rot6d(mats).to(rot6d.dtype)
         result["rot6d"] = rot6d
         result["root_rot6d"] = rot6d[:, :, 0]
         result["body_rot6d"] = rot6d[:, :, 1:]
+
+    def place(value):
+        """One world track: turned with the heading, scaled, then moved by the offset."""
+        turned = value if yaw is None else torch.einsum("ij,...j->...i", yaw.to(value.dtype), value)
+        return turned * scale + torch.as_tensor(offset, dtype=value.dtype, device=value.device)
+
     translation = motion.get("trans")
     if translation is not None:
-        delta = torch.tensor(offset, dtype=translation.dtype, device=translation.device)
-        result["trans"] = translation * scale + delta
+        result["trans"] = place(translation)
+    # The ground track is a height per frame, so a turn about the vertical axis
+    # leaves it alone and only the scale and the vertical offset reach it.
     track = motion.get(GROUND_KEY)
     if track is not None:
         result[GROUND_KEY] = track * scale + float(offset[1])
-    for key in ("pelvis_world",):
-        if key in motion:
-            value = motion[key] * scale + torch.tensor(offset, dtype=motion[key].dtype, device=motion[key].device)
-            result[key] = value
+    if "pelvis_world" in motion:
+        result["pelvis_world"] = place(motion["pelvis_world"])
     return result
 
 
@@ -332,12 +358,7 @@ def resample_motion(motion, frames, fps=None):
 
     mats = rot6d_to_rotation_matrix(rot6d.reshape(-1, 6)).reshape(rot6d.shape[0], source, -1, 3, 3)
     quat = _matrix_to_quat(mats)
-    qa, qb = quat[:, low], quat[:, high]
-    dot = (qa * qb).sum(dim=-1, keepdim=True)
-    qb = torch.where(dot < 0, -qb, qb)
-    blended = qa * (1 - weight) + qb * weight
-    blended = blended / blended.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-    new_mats = _quat_to_matrix(blended)
+    new_mats = _quat_to_matrix(_slerp(quat[:, low], quat[:, high], weight))
 
     result = dict(motion)
     new_rot = rotation_matrix_to_rot6d(new_mats).to(rot6d.dtype)
@@ -387,7 +408,9 @@ def foot_lock(motion, joints, threshold=0.5, strength=0.6):
     with a mean around 0.76, so a low threshold counts almost every frame as
     contact and flattens vertical motion.  A frame only counts as planted when
     the contact channel is above the threshold and the lowest foot is within
-    5 cm of the clip floor, which keeps jumps and steps intact.
+    5 cm of the clip floor, which keeps jumps and steps intact.  The hold is a
+    recursion along the frames, so it runs per item: a batch of takes does not
+    share one mask.
     """
     contacts = motion.get("foot_contacts")
     translation = motion.get("trans")
@@ -400,9 +423,11 @@ def foot_lock(motion, joints, threshold=0.5, strength=0.6):
         return motion
     height = translation[..., 1].clone()
     for frame in range(1, height.shape[1]):
-        if planted[:, frame] > 0 and planted[:, frame - 1] > 0:
-            target = height[:, frame - 1]
-            height[:, frame] = height[:, frame] * (1 - strength) + target * strength
+        # One mask per item: a batch item whose foot is in the air keeps its own
+        # height instead of deciding the whole frame.
+        held = (planted[:, frame] > 0) & (planted[:, frame - 1] > 0)
+        height[:, frame] = torch.where(held, height[:, frame] * (1 - strength)
+                                       + height[:, frame - 1] * strength, height[:, frame])
     result = dict(motion)
     delta = torch.zeros_like(translation)
     delta[..., 1] = height - translation[..., 1]
@@ -463,6 +488,29 @@ def blend_rot6d(first, second, alpha):
     blended = quat_a * (1 - alpha) + quat_b * alpha
     blended = blended / blended.norm(dim=-1, keepdim=True).clamp_min(1e-8)
     return rotation_matrix_to_rot6d(_quat_to_matrix(blended)).to(first.dtype)
+
+
+def _slerp(qa, qb, weight):
+    """Shortest-arc interpolation between two quaternion stacks, at a constant rate.
+
+    A normalised straight blend lands on the same rotations at the ends and reaches
+    the middle at the same time (the arc is symmetric), but it turns fastest in the
+    middle: a quarter of the way across a 170 degree step is 35.8 degrees instead of
+    42.5, so a resampled clip speeds up and slows down inside every step.  The
+    weights are the sine of the remaining angle, which is the constant-rate answer.
+
+    A pair that is nearly the same rotation has a sine of nearly zero; there the
+    straight blend is exact and the division is skipped rather than guarded by a
+    denominator that would carry the whole result.
+    """
+    dot = (qa * qb).sum(dim=-1, keepdim=True)
+    qb = torch.where(dot < 0, -qb, qb)
+    angle = torch.acos(dot.clamp(-1.0, 1.0))
+    sine = torch.sin(angle)
+    arc = (torch.sin((1 - weight) * angle) * qa
+           + torch.sin(weight * angle) * qb) / sine.clamp_min(1e-6)
+    blended = torch.where(sine > 1e-6, arc, qa * (1 - weight) + qb * weight)
+    return blended / blended.norm(dim=-1, keepdim=True).clamp_min(1e-8)
 
 
 def _matrix_to_quat(mats):

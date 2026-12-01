@@ -122,6 +122,15 @@ absent.  A reader that indexes `optional` or `derived` directly is wrong; it mus
 | `segment_index` | optional | int | index of the last span in `segment_bounds`; 0 when nobody cut the clip |
 | `segment_bounds` | optional | list of `[start, stop)` int pairs | the spans in the motion's own frame axis; Concat records them, Resample and Trim drop them |
 
+A cut piece also carries `source_span`, and it is deliberately not a row above: no
+pass indexes it, so the table's rule for indexed keys does not reach it.  `Motion
+Trim` writes it on a clip it actually cut - the `(start, end)` window in the shot's
+frame axis, added to the window the input already carried - and `Motion Concat`
+reads it with `motion.get(...)` to know how many frames two takes really share, so a
+`seam_blend` longer than that seam blends the frames that are there instead of four
+that are not.  A trim that hands the clip back whole writes nothing, and no exporter
+stores it: it is where the piece was cut from, not part of the motion's truth.
+
 52 is root, the 21 body joints and the 30 finger joints: `motionops.FINGER_START` = 22
 is where the fingers start, and the filter / limits passes split the same axis there.
 `smpl.JOINT_NAMES` is the order.  The npz `poses` field is the same `(T, 52, 3)`.

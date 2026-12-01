@@ -4,7 +4,8 @@ FlowHMR Motion Concat joins the segments of one shot.  Each was decoded on its
 own, so the first frames of one and the last frames of the other are the same
 moment seen twice - and the two decodes disagree: each put the root where it
 thought the ground was, and neither saw the frames on the other side.
-blend() returns one motion of length a + b - overlap: the shared stretch is
+blend() returns one motion of length a + b - overlap: the following segment is
+first turned onto the heading of the one before it, the shared stretch is
 crossfaded, the root path gets one affine correction so it does not step at
 either end of the seam, and rotations are interpolated on the quaternion sphere
 instead of in the 6D components, which would shrink the bone mid-seam.
@@ -16,7 +17,7 @@ carried over unchanged: a seam removes duplicated frames, it does not retime.
 import torch
 
 from . import motionops
-from .geometry import rot6d_to_rotation_matrix
+from .geometry import rotation_matrix_to_rot6d, rot6d_to_rotation_matrix
 
 POLICIES = ("off", "auto")
 MODES = ("smooth", "crossfade")
@@ -26,11 +27,13 @@ ROTATION_KEYS = ("rot6d", "root_rot6d", "body_rot6d")
 def blend(motion_a, motion_b, overlap_frames, mode="smooth"):
     """Join two motions that share their seam frames: one motion, overlap frames shorter.
 
-    The channel rules are the node's: a channel is joined when it is a tensor
-    with a time axis of its own, a one frame channel is carried over untouched,
-    and the derived views are dropped because after a join they describe
-    neither segment.  root_rot6d and body_rot6d are rebuilt from rot6d.
+    The following segment is turned onto the first one's heading before anything
+    is joined (align_heading).  The channel rules are the node's: a channel is
+    joined when it is a tensor with a time axis of its own, a one frame channel is
+    carried over untouched, and the derived views are dropped because after a join
+    they describe neither segment.  root_rot6d and body_rot6d are rebuilt from rot6d.
     """
+    motion_b = align_heading(motion_a, motion_b, overlap_frames)
     result = {}
     for key, value in motion_a.items():
         other = motion_b.get(key)
@@ -46,6 +49,79 @@ def blend(motion_a, motion_b, overlap_frames, mode="smooth"):
     for key in motionops.DERIVED_KEYS:
         result.pop(key, None)
     return result
+
+
+def align_heading(first, second, overlap_frames):
+    """Turn the following segment onto the heading the one before it ended on.
+
+    Two decodes of the same frames disagree about which way the body faces as well
+    as where it stands: each drew its root frame from its own frames alone.  The
+    difference is one constant yaw, measured on the middle frame of the shared
+    stretch, where both segments are looking at the same instant.  Left in it, the
+    join turns the body inside the fade and keeps the new heading for the rest of
+    the take, and the root correction cannot take it out -- that moves the path,
+    not the body.
+
+    The turn is about the second segment's own first frame: this is a heading, not
+    a placement, and pinning the two paths together is the root correction's job.
+    The ground track goes with it by the constant its own plane is off by, because
+    the same floor seen twice has the same defect in height.
+
+    Returns the second motion unchanged -- the same dict -- when the two agree.
+    """
+    frames = int(overlap_frames)
+    first_frames = int(first["rot6d"].shape[1])
+    second_frames = int(second["rot6d"].shape[1])
+    if not 0 < frames < min(first_frames, second_frames):
+        return second
+    # The same instant, read at the middle of what both segments cover.
+    middle = (first_frames - frames + frames // 2, frames // 2)
+    delta = (_heading(first["rot6d"][:, middle[0]:middle[0] + 1, 0])
+             - _heading(second["rot6d"][:, middle[1]:middle[1] + 1, 0]))
+    delta = torch.atan2(torch.sin(delta), torch.cos(delta))
+    if not bool(delta.abs().max() > 1e-6):
+        return second
+
+    result = dict(second)
+    dtype = second["rot6d"].dtype
+    cosine, sine = torch.cos(delta[:, 0]).to(dtype), torch.sin(delta[:, 0]).to(dtype)
+    zero, one = torch.zeros_like(cosine), torch.ones_like(cosine)
+    # A turn about +Y, one matrix per batch item.
+    yaw = torch.stack((cosine, zero, sine, zero, one, zero, -sine, zero, cosine),
+                      dim=-1).reshape(-1, 3, 3)
+    matrices = rot6d_to_rotation_matrix(second["rot6d"])
+    turned = torch.cat([(yaw @ matrices[:, :, 0]).unsqueeze(2), matrices[:, :, 1:]], dim=2)
+    rot6d = rotation_matrix_to_rot6d(turned).to(dtype)
+    result["rot6d"] = rot6d
+    result["root_rot6d"] = rot6d[:, :, 0]
+    result["body_rot6d"] = rot6d[:, :, 1:]
+
+    trans = second.get("trans")
+    if trans is not None and trans.shape[1] > 1:
+        result["trans"] = _turn_path(trans, delta[:, 0])
+    track = second.get(motionops.GROUND_KEY)
+    first_track = first.get(motionops.GROUND_KEY)
+    if track is not None and first_track is not None and track.shape[1] == second_frames:
+        plane = first_track[:, middle[0]] - track[:, middle[1]]
+        result[motionops.GROUND_KEY] = track + plane[:, None].to(track.dtype)
+    return result
+
+
+def _heading(rotations):
+    """World yaw of a stack of root rotations about +Y, in radians."""
+    matrices = rot6d_to_rotation_matrix(rotations)
+    return torch.atan2(matrices[..., 0, 2], matrices[..., 2, 2])
+
+
+def _turn_path(path, angle):
+    """A world track turned about the vertical axis through its own first frame."""
+    pivot = path[:, :1, [0, 2]]
+    offset = path[..., [0, 2]] - pivot
+    cosine, sine = torch.cos(angle).unsqueeze(-1), torch.sin(angle).unsqueeze(-1)
+    turned = path.clone()
+    turned[..., 0] = cosine * offset[..., 0] + sine * offset[..., 1] + pivot[..., 0]
+    turned[..., 2] = -sine * offset[..., 0] + cosine * offset[..., 1] + pivot[..., 1]
+    return turned
 
 
 def blend_channel(first, second, overlap_frames, kind="value", mode="smooth"):

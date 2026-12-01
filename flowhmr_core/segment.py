@@ -23,7 +23,10 @@ def plan(frames, max_frame, overlap=DEFAULT_OVERLAP):
     starts are equally spaced and nothing is decoded twice except the seam.
     A last slice no longer than the shared stretch adds no frame the slice
     before it does not already cover - the one before it already runs to the
-    end - so it is merged back into it instead of decoded again.
+    end - so it is merged back into it instead of decoded again.  One that adds
+    a few frames but not a seam's worth is a stub too: it decodes the end of the
+    clip with a dozen frames of context, and the slice before it takes that
+    stretch and moves back to a whole window instead.
     """
     frames = int(frames)
     max_frame = int(max_frame)
@@ -38,6 +41,17 @@ def plan(frames, max_frame, overlap=DEFAULT_OVERLAP):
     cuts = [(start, min(start + max_frame, frames)) for start in range(0, frames, stride)]
     while len(cuts) > 1 and cuts[-1][1] - cuts[-1][0] <= shared:
         cuts.pop()
+    # The stub's stretch goes to the slice before it, which moves its own start
+    # back to the last window its length allows.  It may only do that while it
+    # still clears the slice before it by MIN_OVERLAP: a seam too short to fade
+    # across costs more than a short last slice does.
+    while len(cuts) > 2 and frames - cuts[-2][1] < shared:
+        start, stop = cuts[-1]
+        pulled = max(cuts[-2][0], stop - max_frame)
+        if pulled >= start or cuts[-3][1] - pulled < MIN_OVERLAP:
+            break
+        cuts.pop()
+        cuts[-1] = (pulled, stop)
     return cuts
 
 

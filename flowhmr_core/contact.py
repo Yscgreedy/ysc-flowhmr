@@ -16,7 +16,7 @@ from scipy.ndimage import gaussian_filter1d
 from . import kinematics as K
 from .geometry import rot6d_to_rotation_matrix, rotation_matrix_to_rot6d
 from .lbs_function import blend_shapes
-from .motionops import DERIVED_KEYS, TRANS_HINT, blend_rot6d, require_keys
+from .motionops import DERIVED_KEYS, TRANS_HINT, blend_rot6d, require_keys, smoothstep
 
 # foot_contacts order is left ankle / left toe / right ankle / right toe.
 FOOT_POINTS = (7, 10, 8, 11)
@@ -26,19 +26,20 @@ SPEED_LIMIT = 0.7            # m/s a planted point may still drift
 VERTICAL_LIMIT = 0.8         # m/s a planted point may still rise or drop
 SOLE_SPREAD_LIMIT = 0.12     # m of height difference between one foot's ankle and toe
 FLOOR_CLEARANCE = 0.10       # m above the estimated ground a planted foot may sit
-FLOOR_SLOW_STEP = 0.005      # m/frame, the "slow" samples the ground is estimated from
+FLOOR_SLOW_SPEED = 0.15      # m/s a sample may move and still show where the ground is
 FOOT_WEIGHT = 0.5            # LBS weight a vertex needs before it counts as foot skin
-FLOOR_WINDOW = 15            # frames of fallback when a frame has no slow sample at all
+FLOOR_WINDOW_SECONDS = 0.5   # s of fallback when a frame has no slow sample at all
 CONTACT_ON = 0.6             # hysteresis entry, from get_foot_detect
 CONTACT_OFF = 0.4            # hysteresis release
-MIN_SEGMENT = 2              # shortest plant worth keeping, in frames
-MAX_GAP = 3                  # largest dropout between two plants that gets bridged
+MIN_SEGMENT_SECONDS = 1.0 / 15.0  # shortest plant worth keeping
+MAX_GAP_SECONDS = 0.1        # largest dropout between two plants that gets bridged
 RELEASE = 0.65               # confidence a segment's peak needs to count as a plant
 TV_LAMBDA = 0.02             # total-variation weight of the ground track
 TV_ITERATIONS = 60
 SLIP_REFERENCE_FPS = 30.0    # slip is scaled to this rate so clips stay comparable
 SHIFT_LIMIT = 0.12           # m of horizontal root correction, the RGBMocap cap
 SHIFT_SIGMA_SECONDS = 0.06   # Gaussian that turns the per-frame anchor offset into a path
+FADE_SECONDS = 0.10          # s of smoothstep a plant is entered and left over
 
 
 def contact_probability(joints, foot_contacts=None, fps=30.0, floor=None):
@@ -80,7 +81,8 @@ def contact_probability(joints, foot_contacts=None, fps=30.0, floor=None):
     gate = (speed < SPEED_LIMIT) & (rise.abs() * float(fps) < VERTICAL_LIMIT) \
         & ((height.max(dim=-1).values - low) < SOLE_SPREAD_LIMIT) & near
     gate = gate.repeat_interleave(2, dim=-1)
-    return prob, _morph(_hysteresis(prob) & gate, gate, MIN_SEGMENT, MAX_GAP)
+    return prob, _morph(_hysteresis(prob) & gate, gate, _frames(MIN_SEGMENT_SECONDS, fps),
+                        _frames(MAX_GAP_SECONDS, fps))
 
 
 def sole_ground(body, motion, contact, chunk=48):
@@ -110,15 +112,16 @@ def sole_ground(body, motion, contact, chunk=48):
         heights.append(verts[..., 1])
     lowest = torch.cat(heights, dim=1).double().amin(dim=-1).unsqueeze(-1)
     planted = contact.reshape(contact.shape[0], frames, 4).any(dim=-1).unsqueeze(-1)
-    return _series_track(lowest, planted.expand_as(lowest)).squeeze(-1)
+    window = _frames(FLOOR_WINDOW_SECONDS, float(motion.get("fps", 30.0)))
+    return _series_track(lowest, planted.expand_as(lowest), window).squeeze(-1)
 
 
-def _series_track(heights, slow):
+def _series_track(heights, slow, window):
     """Follow a support plane through time from per-frame candidates and samples."""
     batch, frames = heights.shape[:2]
     track = torch.empty((batch, frames), dtype=torch.float64, device=heights.device)
     for item in range(batch):
-        track[item] = _floor_track(heights[item], slow[item])
+        track[item] = _floor_track(heights[item], slow[item], window)
     padded = F.pad(track.unsqueeze(1), (1, 1), mode="replicate")
     track = F.avg_pool1d(padded, kernel_size=3, stride=1).squeeze(1)
     for item in range(batch):
@@ -126,7 +129,7 @@ def _series_track(heights, slow):
     return track
 
 
-def floor_series(joints, contact=None):
+def floor_series(joints, contact=None, fps=30.0):
     """Per frame ground height, tracked as a smooth step function of time.
 
     Only frames where a foot point barely moves can see the ground, so those are
@@ -135,6 +138,9 @@ def floor_series(joints, contact=None):
     the surrounding window, the neighbourhood mean removes single frame spikes
     and the total-variation pass turns the track into the few plateaus a real
     floor has, without a global median assuming the ground never moves.
+
+    "Barely moves" and "the surrounding window" are seconds, not frames: the same
+    clip at 60 fps has twice as many frames of them and must read the same ground.
     """
     batch, frames = joints.shape[:2]
     points = joints.double()[..., list(FOOT_POINTS), :]
@@ -143,10 +149,10 @@ def floor_series(joints, contact=None):
     step[:, 1:] = points[:, 1:] - points[:, :-1]
     if frames > 1:
         step[:, 0] = step[:, 1]
-    slow = step[..., [0, 2]].norm(dim=-1) < FLOOR_SLOW_STEP
+    slow = step[..., [0, 2]].norm(dim=-1) < FLOOR_SLOW_SPEED / float(fps)
     if contact is not None:
         slow = slow & contact
-    return _series_track(heights, slow)
+    return _series_track(heights, slow, _frames(FLOOR_WINDOW_SECONDS, fps))
 
 
 def fix_skate(trans, joints, targets, active, fps=30.0):
@@ -254,7 +260,7 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
     joints = body.joints(rot6d, shapes, motion["trans"]).double()
 
     if floor_mode == "auto":
-        floor = floor_series(joints, None)
+        floor = floor_series(joints, None, fps)
     else:
         floor = torch.full((batch, frames), float(floor_height), dtype=torch.float64, device=device)
     prob, contact = contact_probability(joints, motion.get("foot_contacts"), fps, floor)
@@ -309,15 +315,23 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
     fixed = rotation_matrix_to_rot6d(solved.reshape(batch, frames, 52, 3, 3)).to(dtype)
     if 0.0 < float(strength) < 1.0:
         fixed = blend_rot6d(rot6d, fixed, float(strength))
-    # One leg at a time: a leg that was never solved keeps the input bits exactly,
-    # instead of the round trip through matrices it would otherwise cost.
+    # A plant is entered and left over a smoothstep instead of being switched on
+    # in one frame: at the ends of a step the solved leg and the predicted one are
+    # a leg's width apart, and switching there is a one frame jolt.  The middle of
+    # a plant stays a hard lock, so a plant long enough to have one keeps the pose
+    # the solver produced, bit for bit; one leg at a time, because a leg that was
+    # never solved keeps the input bits instead of a round trip through matrices.
+    weight = _fade(active, max(1, round(FADE_SECONDS * fps)))
     for foot, chain in enumerate(K.LEGS):
         if not bool(solved_frames.any()) or not bool(active[..., foot].any()):
             continue
+        ramp = weight[..., foot, None]
         for joint in chain:
-            published[..., joint, :] = torch.where(active[..., foot, None], fixed[..., joint, :],
-                                                   rot6d[..., joint, :])
-    trans_out[..., 1] = trans_out[..., 1] - (drop - bias)
+            published[..., joint, :] = _mix(rot6d[..., joint, :], fixed[..., joint, :], ramp)
+    # Strength is the one number that says how much of the solve lands on the
+    # clip, and the root it sinks is part of the solve: at zero the motion has to
+    # come back as it went in, a negative pelvis_drop included.
+    trans_out[..., 1] = trans_out[..., 1] - (drop - bias) * float(strength)
 
     result = dict(motion)
     result["rot6d"] = published.to(dtype)
@@ -370,7 +384,7 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
         "bone_error_max_mm": round(bone, 6),
         "knee_flex_max_deg": round(flex, 3),
         "unreachable_frames": unreachable,
-        "pelvis_drop_max_mm": round(float((drop - bias).max()) * 1000.0, 3),
+        "pelvis_drop_max_mm": round(float((drop - bias).max()) * 1000.0 * float(strength), 3),
         "deskate_shift_max_mm": round(float((trans_out - trans)[..., [0, 2]].norm(dim=-1).max()) * 1000.0, 3),
         "root_accel_before": round(_root_accel(trans, fps), 4),
         "root_accel_after": round(_root_accel(trans_out, fps), 4),
@@ -436,7 +450,14 @@ def _hysteresis(prob, on=CONTACT_ON, off=CONTACT_OFF):
 
 
 def _morph(contact, gate, min_len, max_gap):
-    """Drop plants shorter than min_len and bridge dropouts the gate still allows."""
+    """Drop plants shorter than min_len and bridge dropouts the gate still allows.
+
+    The gate is what said the foot was on the ground, and the mask is that gate
+    already ANDed with the confidence, so the frames between two plants are the
+    ones either signal rejected.  Only a hole the gate accepts on every frame is a
+    dropout worth closing; one frame it rejects is the foot in the air, and
+    bridging it would pin a swing frame to the ground.
+    """
     batch, frames, channels = contact.shape
     result = torch.zeros_like(contact)
     for item in range(batch):
@@ -445,13 +466,35 @@ def _morph(contact, gate, min_len, max_gap):
                     if end - start >= min_len]
             merged = []
             for start, end in held:
-                if merged and start - merged[-1][1] <= max_gap and bool(gate[item, start:end, channel].all()):
+                if (merged and start - merged[-1][1] <= max_gap
+                        and bool(gate[item, merged[-1][1]:start, channel].all())):
                     merged[-1] = (merged[-1][0], end)
                 else:
                     merged.append((start, end))
             for start, end in merged:
                 result[item, start:end, channel] = True
     return result
+
+
+def _fade(active, fade):
+    """(B,T,F) weight per plant: a smoothstep at both ends, one in between, zero outside."""
+    weight = torch.zeros(active.shape, dtype=torch.float64, device=active.device)
+    for item in range(active.shape[0]):
+        for foot in range(active.shape[-1]):
+            for start, end in _runs(active[item, :, foot]):
+                weight[item, start:end, foot] = smoothstep(end - start, fade)
+    return weight
+
+
+def _mix(predicted, solved, weight):
+    """Solved inside a plant, predicted outside it, a shortest-arc blend across the ramp."""
+    mixed = blend_rot6d(predicted, solved, weight.to(predicted.dtype))
+    return torch.where(weight >= 1.0, solved, torch.where(weight <= 0.0, predicted, mixed))
+
+
+def _frames(seconds, fps):
+    """A constant written in seconds, in frames, and never shorter than one."""
+    return max(1, int(round(float(seconds) * float(fps))))
 
 
 def _runs(flags):
@@ -469,7 +512,7 @@ def _runs(flags):
     return runs
 
 
-def _floor_track(heights, slow):
+def _floor_track(heights, slow, window_frames):
     """Ground candidate per frame from the slow samples of one clip."""
     frames = heights.shape[0]
     track = torch.empty(frames, dtype=heights.dtype, device=heights.device)
@@ -477,7 +520,7 @@ def _floor_track(heights, slow):
         if bool(slow[frame].any()):
             track[frame] = torch.quantile(heights[frame][slow[frame]], 0.2)
             continue
-        window = slice(max(0, frame - FLOOR_WINDOW), min(frames, frame + 1))
+        window = slice(max(0, frame - window_frames), min(frames, frame + 1))
         block = slow[window]
         if bool(block.any()):
             track[frame] = torch.quantile(heights[window][block], 0.2)
@@ -555,8 +598,8 @@ def _root_accel(trans, fps):
     """Mean root acceleration from the three point stencil, the metrics definition."""
     if trans.shape[1] < 3:
         return 0.0
-    jerk = trans[:, 2:] - 2.0 * trans[:, 1:-1] + trans[:, :-2]
-    return float(jerk.norm(dim=-1).mean()) * float(fps) ** 2
+    accel = trans[:, 2:] - 2.0 * trans[:, 1:-1] + trans[:, :-2]
+    return float(accel.norm(dim=-1).mean()) * float(fps) ** 2
 
 
 def _travel(trans):

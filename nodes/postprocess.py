@@ -24,24 +24,35 @@ SEGMENT_KEYS = ("take_id", "segment_index", "segment_bounds")
 
 
 def _segment_bounds(motion):
-    """The [start, stop) spans of a motion's segments, in its own frame axis.
+    """The [start, stop) spans of a motion's segments, in the shot's frame axis.
 
     A motion nobody has cut is one segment.  A motion that came out of Motion
     Concat carries the spans it recorded, and those are the same (start, stop)
     integers flowhmr_core/segment.py plans slices with: plan hands out
     (0, 240), (228, 468), ... and, once the shared frames are counted once, they
-    are still those numbers in the joined clip.
+    are still those numbers in the joined clip.  A take that has not been joined
+    yet carries the one span it was cut from, which starts where it was cut, so
+    what a motion covers is its first span's start to its last span's stop and
+    that stretch is exactly as long as the frames it holds.
     """
     frames = int(motion["rot6d"].shape[1])
     recorded = motion.get("segment_bounds")
     if not recorded:
         return [[0, frames]]
     spans = [[int(start), int(stop)] for start, stop in recorded]
-    for start, stop in spans:
-        if not 0 <= start < stop <= frames:
-            raise ValueError(f"segment_bounds {start}..{stop} does not fit {frames} frames: "
-                             "the clip was retimed or trimmed after it was cut")
+    if spans[0][0] < 0 or spans[-1][1] - spans[0][0] != frames \
+            or any(stop <= start for start, stop in spans):
+        raise ValueError(f"segment_bounds {spans[0][0]}..{spans[-1][1]} does not fit {frames} frames: "
+                         "the clip was retimed or trimmed after it was cut")
     return spans
+
+
+def _covered_span(motion):
+    """The stretch of the shot a motion covers, (start, stop), or None when it says nothing."""
+    if not motion.get("segment_bounds"):
+        return None
+    spans = _segment_bounds(motion)
+    return spans[0][0], spans[-1][1]
 
 
 def _slice(motion, start, stop):
@@ -380,6 +391,11 @@ class FlowHMRMotionTrim(io.ComfyNode):
             # the old axis, so saying nothing is the only honest answer left.
             for key in SEGMENT_KEYS:
                 result.pop(key, None)
+            # Which stretch of the shot this piece is.  Motion Concat reads it to
+            # know how many frames two takes really share, and a trim of a trim
+            # adds its window to the one the input already carried.
+            origin = int(motion.get("source_span", (0, total))[0])
+            result["source_span"] = (origin + int(start), origin + int(end))
         return io.NodeOutput(result)
 
 
@@ -445,6 +461,7 @@ class FlowHMRMotionConcat(io.ComfyNode):
         # its own spans are already absolute.
         result = chain[0]
         spans = _segment_bounds(result)
+        origin = spans[0][0]
         for index in range(1, count):
             following = chain[index]
             before = int(result["rot6d"].shape[1])
@@ -452,9 +469,12 @@ class FlowHMRMotionConcat(io.ComfyNode):
                                         segment_policy, seam_blend, TAKE_INPUTS[index])
             # The seam holds the frames both takes already share, so the next
             # take starts that many frames before the one it follows ended.  A
-            # span map built this way is segment.plan's own intervals.
-            shift = before - shared
-            spans += [[shift + start, shift + stop] for start, stop in _segment_bounds(following)]
+            # span map built this way is segment.plan's own intervals, and a take
+            # that already carries its own span only needs the two axes put one
+            # on the other.
+            following_spans = _segment_bounds(following)
+            shift = origin + before - shared - following_spans[0][0]
+            spans += [[shift + start, shift + stop] for start, stop in following_spans]
         result["segment_bounds"] = spans
         result["segment_index"] = len(spans) - 1
         result["take_id"] = int(take_id) if int(take_id) >= 0 else int(motion_a.get("take_id", 0))
@@ -502,6 +522,7 @@ class FlowHMRMotionSegments(io.ComfyNode):
         frames = int(motion["rot6d"].shape[1])
         recorded = motion.get("segment_bounds")
         spans = _segment_bounds(motion)
+        origin = spans[0][0]
         lines = [
             f"seam table | take {int(motion.get('take_id', 0))} | {len(spans)} segment(s), "
             f"{frames} frames, {frames / fps:.3f} s @ {fps:g} fps | spans "
@@ -510,7 +531,7 @@ class FlowHMRMotionSegments(io.ComfyNode):
         ]
         marker = "in-segment" if recorded else "whole clip, nothing recorded"
         for index, (start, stop) in enumerate(spans):
-            values, _ = metrics.summarize(_slice(motion, start, stop), body, fps)
+            values, _ = metrics.summarize(_slice(motion, start - origin, stop - origin), body, fps)
             lines.append(_segment_row(str(index), values, marker))
         if recorded:
             values, _ = metrics.summarize(motion, body, fps)
@@ -540,6 +561,16 @@ def _join_pair(motion_a, motion_b, blend_frames, align_root, segment_policy, sea
     frames_b = motion_b["rot6d"].shape[1]
     mode = "smooth" if segment_policy == "auto" else "crossfade"
     overlap = int(seam_blend) if mode == "smooth" else int(blend_frames)
+    if mode == "smooth" and overlap > 0:
+        shared = _shared_frames(motion_a, motion_b, overlap)
+        if shared is not None and shared < overlap:
+            # Two slices of one shot say where they were cut, so how much they have
+            # in common is a number to read rather than a widget to trust.  A seam
+            # longer than that crossfades frames that are not the same moment: the
+            # clip comes out short by the difference, and only the jolt says so.
+            print(f"Motion Concat: the two takes share {shared} frames, not {overlap}: "
+                  + ("joining them end to end" if not shared else f"seaming {shared}"))
+            overlap = shared
     do_blend = overlap > 0 and frames_a > overlap and frames_b > overlap
     if mode == "smooth" and overlap > 0 and not do_blend:
         print(f"Motion Concat: a {overlap} frame seam needs both segments longer than it, "
@@ -553,6 +584,9 @@ def _join_pair(motion_a, motion_b, blend_frames, align_root, segment_policy, sea
         offset_xz = trans_a[:, ref_idx:ref_idx + 1, [0, 2]] - trans_b[:, 0:1, [0, 2]]
         trans_b[..., [0, 2]] = trans_b[..., [0, 2]] + offset_xz.to(trans_b.dtype)
         motion_b["trans"] = trans_b
+
+    if do_blend and mode == "smooth":
+        motion_b = seam.align_heading(motion_a, motion_b, overlap)
 
     result = {}
     for key, value in motion_a.items():
@@ -587,6 +621,14 @@ def _join_pair(motion_a, motion_b, blend_frames, align_root, segment_policy, sea
     # ones that describe this join, so a stale copy must not survive the fold.
     for key in SEGMENT_KEYS:
         result.pop(key, None)
+    used = overlap if do_blend else 0
+    span_a, span_b = _declared_span(motion_a), _declared_span(motion_b)
+    if span_a is not None and span_b is not None and span_a[1] - span_b[0] == used:
+        # Keep the joined stretch so a third take or chained Concat reads the
+        # accumulated end frame instead of motion_a's stale source_span.
+        result["source_span"] = (span_a[0], span_b[1])
+    else:
+        result.pop("source_span", None)
     result["fps"] = motion_a.get("fps", 30.0)
     # The (B, T) ground track is walked only through motion_a's keys, so it
     # arrives at motion_a's length or not at all.  The dict looks the same
@@ -605,6 +647,35 @@ def _join_pair(motion_a, motion_b, blend_frames, align_root, segment_policy, sea
         print(f"Motion Concat: seamed {overlap} frames, {frames_a} + {frames_b} -> {rot6d.shape[1]}, "
               f"root paths {float(apart.max()) * 100.0:.1f} cm apart before the correction")
     return result, overlap if do_blend else 0
+
+
+def _shared_frames(first, second, requested):
+    """The frames two takes really share, from where they were cut, or None.
+
+    A take Motion Trim cut, and a clip Motion Concat already joined, carry the
+    stretch of the shot they cover.  Two of them say how much they have in common:
+    the first one's stop against the second one's start.
+
+    The answer is only taken inside the band the caller asked for, 0 to
+    'requested' frames.  Beyond it the two windows describe unrelated stretches --
+    trims of two different takes, or of a shot that was never one -- and what they
+    say about each other means nothing, so the number asked for stands.
+    """
+    spans = _declared_span(first), _declared_span(second)
+    if None in spans:
+        return None
+    shared = spans[0][1] - spans[1][0]
+    if not 0 <= shared <= requested:
+        return None
+    return int(shared)
+
+
+def _declared_span(motion):
+    """Where a motion sits in the shot: the trim that cut it, or its own span map."""
+    stamp = motion.get("source_span")
+    if stamp is not None:
+        return int(stamp[0]), int(stamp[1])
+    return _covered_span(motion)
 
 
 def _join(first, second, blend_frames, mode="crossfade", kind="value"):

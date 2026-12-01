@@ -57,7 +57,7 @@ LS_SMOOTH = 0.02
 LS_RATE = 0.03
 LS_ITERATIONS = 200
 LS_RIDGE = 1e-8
-# Frames of dropout a level may bridge, the same order as contact.MAX_GAP.
+# Frames of dropout a level may bridge, the same order as contact.MAX_GAP_SECONDS.
 LEVEL_GAP = 2
 
 
@@ -78,13 +78,14 @@ def root_least_squares(trans, contact, fps, *, smooth=LS_SMOOTH, plant_weight=1.
     over the frame axis, so a 2000 frame clip costs the same per iteration as a 48
     frame one and no stage of it loops per frame.
 
-    'max_rate' is the band the correction may live in: a frame whose step is
-    faster than max_rate / fps is not drift and is left alone, so a drift of a
-    few centimetres per second is removed exactly while a body's own sway or a
-    walk -- both far faster -- keeps every bit of its motion.  Clamping the step
-    instead of gating it is the one thing not to do here: a clamp turns a walk
-    into a constant backwards drag, and a long clip would arrive metres short.
-    None or 0 removes the gate.  Vertical is never touched: a sink is not a slide.
+    'max_rate' is the band the correction may live in: a step up to max_rate / fps
+    is drift and is removed exactly, and past it the weight falls off smoothly to
+    nothing at twice the band, so a drift a shade too fast is damped rather than
+    dropped while a body's own sway or a walk -- both far faster -- keeps every
+    bit of its motion.  Neither a clamp nor a cut will do here: a clamp turns a
+    walk into a constant backwards drag, and a cut leaves a step in the path that
+    is bigger than the correction it removed.  None or 0 removes the band.
+    Vertical is never touched: a sink is not a slide.
 
     A clip with no frame pair planted, or shorter than two frames, comes back as a
     clone, and the input tensor is never modified.
@@ -105,11 +106,22 @@ def root_least_squares(trans, contact, fps, *, smooth=LS_SMOOTH, plant_weight=1.
     if max_rate is not None and float(max_rate) > 0.0:
         band = float(max_rate) / float(fps)
         step = offset[:, 1:] - offset[:, :-1]
-        step = torch.where(step.norm(dim=-1, keepdim=True) <= band, step, torch.zeros_like(step))
-        offset = torch.cat([offset[:, :1], offset[:, :1] + step.cumsum(dim=1)], dim=1)
+        offset = torch.cat([offset[:, :1], offset[:, :1] + (step * _band_weight(step, band)).cumsum(dim=1)],
+                           dim=1)
     result = trans.clone()
     result[..., [0, 2]] = (horizontal + offset).to(trans.dtype)
     return result
+
+
+def _band_weight(step, band):
+    """How much of a correction step the band keeps: all of it, none past twice the band.
+
+    The shoulder is a smoothstep, so the weight and its first difference are
+    continuous at both ends and the path has no corner where the fade starts or
+    stops.
+    """
+    over = (step.norm(dim=-1, keepdim=True) / band - 1.0).clamp(0.0, 1.0)
+    return 1.0 - over * over * (3.0 - 2.0 * over)
 
 
 def rolling_anchor(joints, contact, trans, fps, *, slack=ROLLING_SLACK, rate=ROLLING_RATE,
@@ -193,7 +205,7 @@ def rolling_anchor(joints, contact, trans, fps, *, slack=ROLLING_SLACK, rate=ROL
     return torch.where(active.unsqueeze(-1), rolled, ankles), active
 
 
-def multi_level_contacts(joints, contact, fps, *, gap=LEVEL_GAP):
+def multi_level_contacts(joints, contact, fps, *, gap=LEVEL_GAP, floor=None):
     """Grade every foot frame as sole / ankle / toe, then merge the channels by priority.
 
     A foot has two contact points and they disagree at the ends of a step: the
@@ -216,11 +228,16 @@ def multi_level_contacts(joints, contact, fps, *, gap=LEVEL_GAP):
     dropout, not a foot in the air), plus a hole of up to 'gap' frames inside a
     run.  That is contact.py's morphological bridge, done per level rather than
     per channel, so a one frame dropout cannot cut a plant in two.
+
+    'floor' is the plane those frames are graded against, and it is the one the
+    caller gated the mask on: a fixed floor_height has to stay fixed here too, or
+    the geometry names a drop a second time against a plane nobody is standing on.
     """
     batch, frames = joints.shape[:2]
     points = joints.double()[..., list(C.FOOT_POINTS), :].reshape(batch, frames, 2, 2, 3)
     height = points[..., 1]
-    floor = C.floor_series(joints, None)
+    if floor is None:
+        floor = C.floor_series(joints, None, fps)
     step = torch.zeros_like(points)
     step[:, 1:] = points[:, 1:] - points[:, :-1]
     if frames > 1:
@@ -284,14 +301,14 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
     joints = body.joints(rot6d, shapes, motion["trans"]).double()
 
     if floor_mode == "auto":
-        floor = C.floor_series(joints, None)
+        floor = C.floor_series(joints, None, fps)
     else:
         floor = torch.full((batch, frames), float(floor_height), dtype=torch.float64, device=device)
     prob, mask = C.contact_probability(joints, motion.get("foot_contacts"), fps, floor)
     mask = C.prune_segments(mask, prob, release)
     levels = None
     if "levels" in stages:
-        levels, mask = multi_level_contacts(joints, mask, fps, gap=gap)
+        levels, mask = multi_level_contacts(joints, mask, fps, gap=gap, floor=floor)
     slip_before = C._slip_cm(joints, mask, fps)
     shifted = trans
     if "root" in stages:
@@ -357,13 +374,14 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
     fixed = rotation_matrix_to_rot6d(solved.reshape(batch, frames, 52, 3, 3)).to(dtype)
     if 0.0 < float(strength) < 1.0:
         fixed = blend_rot6d(rot6d, fixed, float(strength))
+    weight = C._fade(active, max(1, round(C.FADE_SECONDS * fps)))
     for foot, chain in enumerate(K.LEGS):
         if not bool(solved_frames.any()) or not bool(active[..., foot].any()):
             continue
+        ramp = weight[..., foot, None]
         for joint in chain:
-            published[..., joint, :] = torch.where(active[..., foot, None], fixed[..., joint, :],
-                                                   rot6d[..., joint, :])
-    trans_out[..., 1] = trans_out[..., 1] - (drop - bias)
+            published[..., joint, :] = C._mix(rot6d[..., joint, :], fixed[..., joint, :], ramp)
+    trans_out[..., 1] = trans_out[..., 1] - (drop - bias) * float(strength)
 
     result = dict(motion)
     result["rot6d"] = published.to(dtype)
@@ -413,7 +431,7 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
         "bone_error_max_mm": round(bone, 6),
         "knee_flex_max_deg": round(flex, 3),
         "unreachable_frames": unreachable,
-        "pelvis_drop_max_mm": round(float((drop - bias).max()) * 1000.0, 3),
+        "pelvis_drop_max_mm": round(float((drop - bias).max()) * 1000.0 * float(strength), 3),
         "deskate_shift_max_mm": round(float((trans_out - shifted)[..., [0, 2]].norm(dim=-1).max()) * 1000.0, 3),
         "root_accel_before": round(C._root_accel(trans, fps), 4),
         "root_accel_after": round(C._root_accel(trans_out, fps), 4),

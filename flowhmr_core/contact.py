@@ -26,13 +26,13 @@ SPEED_LIMIT = 0.7            # m/s a planted point may still drift
 VERTICAL_LIMIT = 0.8         # m/s a planted point may still rise or drop
 SOLE_SPREAD_LIMIT = 0.12     # m of height difference between one foot's ankle and toe
 FLOOR_CLEARANCE = 0.10       # m above the estimated ground a planted foot may sit
-FLOOR_SLOW_STEP = 0.005      # m/frame, the "slow" samples the ground is estimated from
+FLOOR_SLOW_SPEED = 0.15      # m/s a sample may move and still show where the ground is
 FOOT_WEIGHT = 0.5            # LBS weight a vertex needs before it counts as foot skin
-FLOOR_WINDOW = 15            # frames of fallback when a frame has no slow sample at all
+FLOOR_WINDOW_SECONDS = 0.5   # s of fallback when a frame has no slow sample at all
 CONTACT_ON = 0.6             # hysteresis entry, from get_foot_detect
 CONTACT_OFF = 0.4            # hysteresis release
-MIN_SEGMENT = 2              # shortest plant worth keeping, in frames
-MAX_GAP = 3                  # largest dropout between two plants that gets bridged
+MIN_SEGMENT_SECONDS = 1.0 / 15.0  # shortest plant worth keeping
+MAX_GAP_SECONDS = 0.1        # largest dropout between two plants that gets bridged
 RELEASE = 0.65               # confidence a segment's peak needs to count as a plant
 TV_LAMBDA = 0.02             # total-variation weight of the ground track
 TV_ITERATIONS = 60
@@ -81,7 +81,8 @@ def contact_probability(joints, foot_contacts=None, fps=30.0, floor=None):
     gate = (speed < SPEED_LIMIT) & (rise.abs() * float(fps) < VERTICAL_LIMIT) \
         & ((height.max(dim=-1).values - low) < SOLE_SPREAD_LIMIT) & near
     gate = gate.repeat_interleave(2, dim=-1)
-    return prob, _morph(_hysteresis(prob) & gate, gate, MIN_SEGMENT, MAX_GAP)
+    return prob, _morph(_hysteresis(prob) & gate, gate, _frames(MIN_SEGMENT_SECONDS, fps),
+                        _frames(MAX_GAP_SECONDS, fps))
 
 
 def sole_ground(body, motion, contact, chunk=48):
@@ -111,15 +112,16 @@ def sole_ground(body, motion, contact, chunk=48):
         heights.append(verts[..., 1])
     lowest = torch.cat(heights, dim=1).double().amin(dim=-1).unsqueeze(-1)
     planted = contact.reshape(contact.shape[0], frames, 4).any(dim=-1).unsqueeze(-1)
-    return _series_track(lowest, planted.expand_as(lowest)).squeeze(-1)
+    window = _frames(FLOOR_WINDOW_SECONDS, float(motion.get("fps", 30.0)))
+    return _series_track(lowest, planted.expand_as(lowest), window).squeeze(-1)
 
 
-def _series_track(heights, slow):
+def _series_track(heights, slow, window):
     """Follow a support plane through time from per-frame candidates and samples."""
     batch, frames = heights.shape[:2]
     track = torch.empty((batch, frames), dtype=torch.float64, device=heights.device)
     for item in range(batch):
-        track[item] = _floor_track(heights[item], slow[item])
+        track[item] = _floor_track(heights[item], slow[item], window)
     padded = F.pad(track.unsqueeze(1), (1, 1), mode="replicate")
     track = F.avg_pool1d(padded, kernel_size=3, stride=1).squeeze(1)
     for item in range(batch):
@@ -127,7 +129,7 @@ def _series_track(heights, slow):
     return track
 
 
-def floor_series(joints, contact=None):
+def floor_series(joints, contact=None, fps=30.0):
     """Per frame ground height, tracked as a smooth step function of time.
 
     Only frames where a foot point barely moves can see the ground, so those are
@@ -136,6 +138,9 @@ def floor_series(joints, contact=None):
     the surrounding window, the neighbourhood mean removes single frame spikes
     and the total-variation pass turns the track into the few plateaus a real
     floor has, without a global median assuming the ground never moves.
+
+    "Barely moves" and "the surrounding window" are seconds, not frames: the same
+    clip at 60 fps has twice as many frames of them and must read the same ground.
     """
     batch, frames = joints.shape[:2]
     points = joints.double()[..., list(FOOT_POINTS), :]
@@ -144,10 +149,10 @@ def floor_series(joints, contact=None):
     step[:, 1:] = points[:, 1:] - points[:, :-1]
     if frames > 1:
         step[:, 0] = step[:, 1]
-    slow = step[..., [0, 2]].norm(dim=-1) < FLOOR_SLOW_STEP
+    slow = step[..., [0, 2]].norm(dim=-1) < FLOOR_SLOW_SPEED / float(fps)
     if contact is not None:
         slow = slow & contact
-    return _series_track(heights, slow)
+    return _series_track(heights, slow, _frames(FLOOR_WINDOW_SECONDS, fps))
 
 
 def fix_skate(trans, joints, targets, active, fps=30.0):
@@ -255,7 +260,7 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
     joints = body.joints(rot6d, shapes, motion["trans"]).double()
 
     if floor_mode == "auto":
-        floor = floor_series(joints, None)
+        floor = floor_series(joints, None, fps)
     else:
         floor = torch.full((batch, frames), float(floor_height), dtype=torch.float64, device=device)
     prob, contact = contact_probability(joints, motion.get("foot_contacts"), fps, floor)
@@ -487,6 +492,11 @@ def _mix(predicted, solved, weight):
     return torch.where(weight >= 1.0, solved, torch.where(weight <= 0.0, predicted, mixed))
 
 
+def _frames(seconds, fps):
+    """A constant written in seconds, in frames, and never shorter than one."""
+    return max(1, int(round(float(seconds) * float(fps))))
+
+
 def _runs(flags):
     """(start, end) of every True run, end exclusive."""
     values = flags.detach().cpu().tolist()
@@ -502,7 +512,7 @@ def _runs(flags):
     return runs
 
 
-def _floor_track(heights, slow):
+def _floor_track(heights, slow, window_frames):
     """Ground candidate per frame from the slow samples of one clip."""
     frames = heights.shape[0]
     track = torch.empty(frames, dtype=heights.dtype, device=heights.device)
@@ -510,7 +520,7 @@ def _floor_track(heights, slow):
         if bool(slow[frame].any()):
             track[frame] = torch.quantile(heights[frame][slow[frame]], 0.2)
             continue
-        window = slice(max(0, frame - FLOOR_WINDOW), min(frames, frame + 1))
+        window = slice(max(0, frame - window_frames), min(frames, frame + 1))
         block = slow[window]
         if bool(block.any()):
             track[frame] = torch.quantile(heights[window][block], 0.2)

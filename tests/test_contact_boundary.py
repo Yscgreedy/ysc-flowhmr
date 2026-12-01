@@ -164,6 +164,29 @@ class IkBitsTest(unittest.TestCase):
                                places=3)
 
 
+class RateTest(unittest.TestCase):
+    """The contact thresholds are written in seconds, so a rate does not move them."""
+
+    def test_the_seconds_are_the_frames_thirty_fps_used_to_get(self):
+        self.assertEqual(contact._frames(contact.MIN_SEGMENT_SECONDS, 30.0), 2)
+        self.assertEqual(contact._frames(contact.MAX_GAP_SECONDS, 30.0), 3)
+        self.assertEqual(contact._frames(contact.FLOOR_WINDOW_SECONDS, 30.0), 15)
+        self.assertAlmostEqual(contact.FLOOR_SLOW_SPEED / 30.0, 0.005, places=12)
+
+    def test_a_hundred_milliseconds_of_dropout_is_bridged_at_any_rate(self):
+        frames, start = 40, 12
+        for fps in (24.0, 30.0, 60.0):
+            with self.subTest(fps=fps):
+                hole = max(1, round(0.1 * fps))
+                joints = torch.zeros(1, frames, 52, 3, dtype=torch.float64)
+                contacts = torch.ones(1, frames, 4)
+                contacts[:, start:start + hole] = 0.0
+                _, mask = contact.contact_probability(joints, contacts, fps)
+                feet = mask.reshape(1, frames, 2, 2).any(dim=-1)
+                self.assertTrue(bool(feet[0, start:start + hole].all()),
+                                f"a {hole} frame dropout at {fps} fps was left open")
+
+
 class FadeTest(unittest.TestCase):
     """A plant is entered and left over a smoothstep instead of in one frame."""
 

@@ -57,7 +57,7 @@ LS_SMOOTH = 0.02
 LS_RATE = 0.03
 LS_ITERATIONS = 200
 LS_RIDGE = 1e-8
-# Frames of dropout a level may bridge, the same order as contact.MAX_GAP.
+# Frames of dropout a level may bridge, the same order as contact.MAX_GAP_SECONDS.
 LEVEL_GAP = 2
 
 
@@ -237,7 +237,7 @@ def multi_level_contacts(joints, contact, fps, *, gap=LEVEL_GAP, floor=None):
     points = joints.double()[..., list(C.FOOT_POINTS), :].reshape(batch, frames, 2, 2, 3)
     height = points[..., 1]
     if floor is None:
-        floor = C.floor_series(joints, None)
+        floor = C.floor_series(joints, None, fps)
     step = torch.zeros_like(points)
     step[:, 1:] = points[:, 1:] - points[:, :-1]
     if frames > 1:
@@ -301,7 +301,7 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
     joints = body.joints(rot6d, shapes, motion["trans"]).double()
 
     if floor_mode == "auto":
-        floor = C.floor_series(joints, None)
+        floor = C.floor_series(joints, None, fps)
     else:
         floor = torch.full((batch, frames), float(floor_height), dtype=torch.float64, device=device)
     prob, mask = C.contact_probability(joints, motion.get("foot_contacts"), fps, floor)

@@ -347,11 +347,12 @@ def camera_report(camera):
         intrinsic = torch.as_tensor(intrinsic).float()
         parts.append(f"fx={float(intrinsic[0, 0]):.1f} fy={float(intrinsic[1, 1]):.1f}")
     parts.append("static camera" if _is_static(rotation, valid) else "moving camera")
-    # The frames without a sample of their own are covered by the slerp, so the
-    # count worth reading is the one the estimate wrote down as its quality.
-    quality = str(camera.get("quality") or "")
-    if quality and quality != "ok":
-        parts.append(quality)
+    # The frames the slerp had to cover: a failed sample costs its neighbours a
+    # camera move of their own, so how many there were is what the user reads here.
+    raw = camera.get("raw_valid")
+    failed = 0 if raw is None else int((~torch.as_tensor(raw).bool()).sum())
+    if failed:
+        parts.append(f"{failed}/{int(rotation.shape[0])} frames carry no valid camera sample")
     budget = camera.get("budget")
     if budget is not None and int(budget) < MAX_CAMERA_FRAMES:
         parts.append(f"fell back to {int(budget)} samples after out of memory")

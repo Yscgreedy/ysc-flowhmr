@@ -14,6 +14,7 @@ import importlib
 import importlib.util
 import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -115,6 +116,15 @@ class Ladder(unittest.TestCase):
         output = self._run({64: None, 48: camera, 32: camera, 16: camera})
         self.assertEqual([budget for budget, _ in self.written], [64, 48])
         self.assertEqual(int(output.args[0]["frames"]), self.total)
+
+    def test_the_failed_sample_count_crosses_the_wire(self):
+        """raw_valid is the only place the count lives: without it the worker path is blind."""
+        camera = camera_dict(frames=8, failed=3)   # frame 3 is the sample that failed
+        with tempfile.TemporaryDirectory() as directory:
+            path, shapes = payload.write(directory, "result", camera_wire.write(camera))
+            restored = camera_wire.restore(payload.read(path, shapes), camera_wire.meta(camera))
+        self.assertTrue(torch.equal(restored["raw_valid"], camera["raw_valid"]))
+        self.assertIn("1/8 frames carry no valid camera sample", vggt_adapter.camera_report(restored))
 
     def test_the_frames_without_a_sample_still_show_up_in_the_report(self):
         """raw_valid crosses the wire, so the default path can say what it cost."""

@@ -12,7 +12,9 @@ import numpy as np
 import torch
 
 TENSORS = ("rotation", "intrinsic", "sampled")
-COUNTS = ("frame_index", "valid")
+# 'raw_valid' is the sample mask before the slerp filled the frames in: the report
+# reads it to say how many frames a failed sample cost, so it travels too.
+COUNTS = ("frame_index", "valid", "raw_valid")
 
 
 def _array(value, dtype=np.float32):
@@ -25,6 +27,7 @@ def write(camera):
     arrays = {name: _array(camera[name]) for name in TENSORS}
     arrays["frame_index"] = _array(camera["frame_index"], np.int64)
     arrays["valid"] = _array(camera["valid"], bool)
+    arrays["raw_valid"] = _array(camera["raw_valid"], bool)
     return arrays
 
 

@@ -104,12 +104,12 @@ def vggt_camera(job, emit, cancel):
     model, load = _vggt(job["model"])
     emit(protocol.PROGRESS, step=0, total=1, message="vggt camera",
          loaded=load["loaded"], load_s=load["seconds"])
-    # The frames cross as the uint8 pixels VGGT preprocesses to anyway, so this
-    # reconstruction is the same array the in-process call would have built.
-    frames = torch.from_numpy(arrays["frames"]).permute(0, 3, 1, 2).float().div_(255.0)
+    # The frames are the uint8 pixels VGGT preprocesses to anyway, and only the ones
+    # the pass samples; 'frame_index' says where each of them sat in the clip.
+    frames = torch.from_numpy(arrays["frames"]).permute(0, 3, 1, 2)
     camera = vggt_adapter.estimate_camera(
-        model, frames, interval=int(job.get("interval", 1)),
-        image_resolution=int(job.get("resolution", vggt_adapter.IMAGE_RESOLUTION)))
+        model, frames, image_resolution=int(job.get("resolution", vggt_adapter.IMAGE_RESOLUTION)),
+        frame_index=arrays["frame_index"].tolist())
     cancel.check()
     path, shapes = payload.write(job["output"]["dir"], "result", camera_wire.write(camera))
     if job.get("offload"):

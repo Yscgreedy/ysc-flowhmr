@@ -90,7 +90,7 @@ def load_vggt(source_dir, checkpoint, device="cpu", compact=True):
 
 
 def _preprocess_frames(frames, image_resolution=IMAGE_RESOLUTION):
-    """VGGT's balanced preprocessing on in-memory frames; the path loader needs PNGs."""
+    """VGGT's balanced preprocessing on in-memory uint8 frames; the path loader needs PNGs."""
     from torchvision import transforms as TF
     from vggt_omega.utils.load_fn import (_balanced_target_shape,
                                           _crop_to_supported_aspect_ratio,
@@ -98,7 +98,7 @@ def _preprocess_frames(frames, image_resolution=IMAGE_RESOLUTION):
 
     to_tensor = TF.ToTensor()
     images, shapes = [], set()
-    arrays = (frames.clamp(0, 1) * 255.0).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+    arrays = frames.permute(0, 2, 3, 1).cpu().numpy()
     for array in arrays:
         image = _crop_to_supported_aspect_ratio(Image.fromarray(array, mode="RGB"))
         width, height = image.size
@@ -212,11 +212,30 @@ def validate_camera(rotation):
     return valid, summary + ": " + "; ".join(reasons[:4]) + (" ..." if len(reasons) > 4 else "")
 
 
+def camera_picks(total, interval=1, budget=MAX_CAMERA_FRAMES):
+    """The frames a camera pass at 'budget' samples: VGGT reads them all at once."""
+    stride = max(int(interval), math.ceil(total / budget))
+    picks = list(range(0, total, stride))
+    if picks[-1] != total - 1:
+        picks.append(total - 1)  # slerp cannot extrapolate past the last sample
+    return picks
+
+
 @torch.inference_mode()
-def estimate_camera(camera_model, frames, interval=1, image_resolution=IMAGE_RESOLUTION):
-    """frames: BCHW float 0..1 -> per-frame rotation, intrinsics, validity mask, and the picks."""
+def estimate_camera(camera_model, frames, interval=1, image_resolution=IMAGE_RESOLUTION,
+                    frame_index=None):
+    """frames: BCHW uint8 -> per-frame rotation, intrinsics, validity mask, and the picks.
+
+    'frame_index' is the clip position of each frame when the caller sampled the
+    clip already - the worker writes only the frames this pass reads - and the
+    result is indexed by clip frame either way.
+    """
     _, encoding_to_camera = _import_vggt(camera_model.model.cached_source)
-    total = int(frames.shape[0])
+    given = (list(range(int(frames.shape[0]))) if frame_index is None
+             else [int(value) for value in frame_index])
+    if len(given) != int(frames.shape[0]):
+        raise ValueError(f"frame_index names {len(given)} frames, {int(frames.shape[0])} arrived")
+    total = given[-1] + 1  # camera_picks always ends on the clip's last frame
     height, width = int(frames.shape[-2]), int(frames.shape[-1])
     # VGGT attends over every sampled frame at once, so the cost is quadratic in
     # the sample count and an 8 GB card cannot hold the full budget.  Walk the
@@ -224,12 +243,19 @@ def estimate_camera(camera_model, frames, interval=1, image_resolution=IMAGE_RES
     ladder = CAMERA_FRAME_BUDGETS if camera_model.device.type == "cuda" else CAMERA_FRAME_BUDGETS[:1]
 
     def attempt(budget):
-        stride = max(int(interval), math.ceil(total / budget))
-        picks = list(range(0, total, stride))
-        if picks[-1] != total - 1:
-            picks.append(total - 1)  # slerp cannot extrapolate past the last sample
-        images = _preprocess_frames(frames[picks], image_resolution).to(camera_model.device)
-        return picks, _predict_pose(camera_model, images), (int(images.shape[-2]), int(images.shape[-1]))
+        """One pass at 'budget', reading only frames this call was handed."""
+        if frame_index is None:
+            step = max(int(interval), math.ceil(total / budget))
+        else:
+            # The frames arrived already spaced; only their number can shrink,
+            # because the ones a fresh pick would choose are not in this process.
+            step = 1 if budget >= MAX_CAMERA_FRAMES else math.ceil(len(given) / budget)
+        rows = list(range(0, len(given), step))
+        if rows[-1] != len(given) - 1:
+            rows.append(len(given) - 1)  # slerp cannot extrapolate past the last sample
+        images = _preprocess_frames(frames[rows], image_resolution).to(camera_model.device)
+        return ([given[row] for row in rows], _predict_pose(camera_model, images),
+                (int(images.shape[-2]), int(images.shape[-1])))
 
     # The sampled batch dies with the attempt: pose encoding reads the pose, not the images.
     budget, (picks, pose, resolution), _ = vram.climb("vggt camera pass", ladder, attempt)

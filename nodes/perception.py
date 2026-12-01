@@ -592,9 +592,14 @@ class FlowHMRVGGTCamera(io.ComfyNode):
         model = _cache.get(key) or _cache.put(
             key, vggt_adapter.load_vggt(source, path, device=target, compact=compact))
         model.activate(target)
-        frames = image.permute(0, 3, 1, 2).float()
+        # The same frames the worker would have written, and the same pixels
+        # frames_view hands every other node: the pass reads uint8 either way.
+        views = _support.frames_view(image)
+        picks = vggt_adapter.camera_picks(len(views), interval)
+        frames = torch.from_numpy(np.stack([views[index] for index in picks])).permute(0, 3, 1, 2)
         try:
-            camera = vggt_adapter.estimate_camera(model, frames, interval=interval, image_resolution=resolution)
+            camera = vggt_adapter.estimate_camera(model, frames, frame_index=picks,
+                                                  image_resolution=resolution)
         finally:
             if offload_after:
                 model.cpu()

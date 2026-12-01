@@ -1,6 +1,15 @@
 # Two jobs: the suite on every combination that runs without weights, and the gate
 # on one Linux box.  Nothing here needs a model file, a GPU or Blender - the gate
 # groups that do report `skip`, and skip is not fail.
+#
+# What the suite does need is a ComfyUI install.  tests/schema_view.py and
+# tests/test_schema_parity.py import comfy_api, every module that imports nodes/*
+# reaches it through them, and tests/comfy_stub.py finds it by walking up from the
+# plugin to <ComfyUI>/custom_nodes/<plugin>/../.. - a shape a bare checkout does not
+# have.  So both jobs build that shape: a pinned ComfyUI checkout in the runner's
+# temp directory (outside the workspace, or copying the workspace in would recurse),
+# this repository copied in under custom_nodes/ysc-flowhmr, and the suite run from
+# inside that directory.
 
 name: ci
 
@@ -14,6 +23,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The ComfyUI the suite runs against: the release the author runs (0.46.0).
+  COMFYUI_REPO: https://github.com/comfyanonymous/ComfyUI.git
+  COMFYUI_COMMIT: ef507153a6b96c22e0ba98ceec824682c61d70fb
+
 jobs:
   tests:
     name: tests (${{ matrix.os }}, py${{ matrix.python }})
@@ -23,31 +37,120 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.10", "3.13"]
+    defaults:
+      run:
+        # windows-latest defaults to pwsh, which has no cp/mkdir/tar to speak of.
+        shell: bash
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-      - name: torch, cpu build
-        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: ComfyUI at the pinned commit, outside the workspace
+        run: |
+          git init --quiet "$RUNNER_TEMP/ComfyUI"
+          git -C "$RUNNER_TEMP/ComfyUI" remote add origin "$COMFYUI_REPO"
+          git -C "$RUNNER_TEMP/ComfyUI" fetch --quiet --depth 1 origin "$COMFYUI_COMMIT"
+          git -C "$RUNNER_TEMP/ComfyUI" checkout --quiet FETCH_HEAD
+          git -C "$RUNNER_TEMP/ComfyUI" log -1 --format='ComfyUI at %h %s'
+          # tar and friends in Git Bash want the POSIX spelling of a Windows path;
+          # on Linux the paths already are POSIX, hence the cygpath probe.
+          comfy="$RUNNER_TEMP/ComfyUI"
+          work="$GITHUB_WORKSPACE"
+          if command -v cygpath >/dev/null 2>&1; then
+            comfy="$(cygpath -u "$comfy")"
+            work="$(cygpath -u "$work")"
+          fi
+          echo "COMFY_POSIX=$comfy" >> "$GITHUB_ENV"
+          echo "WORKSPACE_POSIX=$work" >> "$GITHUB_ENV"
+
+      - name: torch and torchvision, cpu build
+        # Before ComfyUI's requirements, and from the cpu index: those requirements
+        # name bare `torch` and `torchvision`, and installed the other way round pip
+        # would satisfy them from the default index with the cuda wheels.
+        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+
+      - name: ComfyUI requirements
+        run: python -m pip install -r "$RUNNER_TEMP/ComfyUI/requirements.txt"
+
+      - name: copy this plugin into custom_nodes
+        run: |
+          # The checkout as a tree, minus .git and __pycache__.  Not `git archive`:
+          # that honours .gitattributes, which marks tests/ and .github/ with
+          # export-ignore, and the suite this job runs lives in tests/.
+          dest="$COMFY_POSIX/custom_nodes/ysc-flowhmr"
+          mkdir -p "$dest"
+          tar -C "$WORKSPACE_POSIX" --exclude='./.git' --exclude='*/__pycache__' \
+              -cf - . | tar -x -C "$dest"
+          test -f "$dest/tests/gate.py"
+
       - name: plugin requirements
+        working-directory: ${{ runner.temp }}/ComfyUI/custom_nodes/ysc-flowhmr
         run: python -m pip install -r requirements.txt
-      - name: unittest
+
+      - name: unittest, from inside custom_nodes/ysc-flowhmr
+        working-directory: ${{ runner.temp }}/ComfyUI/custom_nodes/ysc-flowhmr
         run: python -m unittest discover -s tests
 
   gate:
     name: gate
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           cache: pip
-      - name: torch, cpu build
-        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: ComfyUI at the pinned commit, outside the workspace
+        run: |
+          git init --quiet "$RUNNER_TEMP/ComfyUI"
+          git -C "$RUNNER_TEMP/ComfyUI" remote add origin "$COMFYUI_REPO"
+          git -C "$RUNNER_TEMP/ComfyUI" fetch --quiet --depth 1 origin "$COMFYUI_COMMIT"
+          git -C "$RUNNER_TEMP/ComfyUI" checkout --quiet FETCH_HEAD
+          git -C "$RUNNER_TEMP/ComfyUI" log -1 --format='ComfyUI at %h %s'
+          # tar and friends in Git Bash want the POSIX spelling of a Windows path;
+          # on Linux the paths already are POSIX, hence the cygpath probe.
+          comfy="$RUNNER_TEMP/ComfyUI"
+          work="$GITHUB_WORKSPACE"
+          if command -v cygpath >/dev/null 2>&1; then
+            comfy="$(cygpath -u "$comfy")"
+            work="$(cygpath -u "$work")"
+          fi
+          echo "COMFY_POSIX=$comfy" >> "$GITHUB_ENV"
+          echo "WORKSPACE_POSIX=$work" >> "$GITHUB_ENV"
+
+      - name: torch and torchvision, cpu build
+        # Before ComfyUI's requirements, and from the cpu index: those requirements
+        # name bare `torch` and `torchvision`, and installed the other way round pip
+        # would satisfy them from the default index with the cuda wheels.
+        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+
+      - name: ComfyUI requirements
+        run: python -m pip install -r "$RUNNER_TEMP/ComfyUI/requirements.txt"
+
+      - name: copy this plugin into custom_nodes
+        run: |
+          # The checkout as a tree, minus .git and __pycache__.  Not `git archive`:
+          # that honours .gitattributes, which marks tests/ and .github/ with
+          # export-ignore, and the suite this job runs lives in tests/.
+          dest="$COMFY_POSIX/custom_nodes/ysc-flowhmr"
+          mkdir -p "$dest"
+          tar -C "$WORKSPACE_POSIX" --exclude='./.git' --exclude='*/__pycache__' \
+              -cf - . | tar -x -C "$dest"
+          test -f "$dest/tests/gate.py"
+
       - name: plugin requirements
+        working-directory: ${{ runner.temp }}/ComfyUI/custom_nodes/ysc-flowhmr
         run: python -m pip install -r requirements.txt
-      - name: gate --all
+
+      - name: gate --all, from inside custom_nodes/ysc-flowhmr
+        working-directory: ${{ runner.temp }}/ComfyUI/custom_nodes/ysc-flowhmr
         run: python tests/gate.py --all

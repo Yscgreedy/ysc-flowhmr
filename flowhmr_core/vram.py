@@ -117,12 +117,6 @@ def _gib(nbytes):
     return f"{int(nbytes) / GIB:.2f} GiB"
 
 
-def _free(device):
-    """How much is free after one cache drop, for a message and not a decision."""
-    soft_empty_cache()
-    return info(device)["free"]
-
-
 def require(nbytes, what, device=None):
     """reserve(), or a Budget that names the number and the two ways out.
 
@@ -132,8 +126,10 @@ def require(nbytes, what, device=None):
     """
     if reserve(nbytes, device):
         return True
+    # reserve() already dropped the cache when its first look was short, so this
+    # read is the number the message quotes; a drop here would empty it twice.
     room = info(device)
-    raise Budget(f"{what} needs {_gib(nbytes)} on {room['device']} and {_gib(_free(device))} "
+    raise Budget(f"{what} needs {_gib(nbytes)} on {room['device']} and {_gib(room['free'])} "
                  f"is free after a cache drop: unload a model (FlowHMR Model Unload) "
                  f"or pick a smaller precision")
 
@@ -158,7 +154,7 @@ def climb(what, levels, run, measure=None, device=None):
     for index, level in enumerate(levels):
         need = None if measure is None else measure(level)
         if need is not None and not reserve(need, device):
-            notes.append(f"at {level}: {_gib(need)} does not fit, {_gib(_free(device))} free")
+            notes.append(f"at {level}: {_gib(need)} does not fit, {_gib(info(device)['free'])} free")
         else:
             try:
                 result = run(level)

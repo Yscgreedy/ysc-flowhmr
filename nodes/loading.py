@@ -7,11 +7,18 @@ from comfy_api.latest import io
 from ..flowhmr_core import paths as core_paths, vram
 from ..flowhmr_core.motion_pipeline import load_model
 from ..flowhmr_core.smpl import load_body
+from ..flowhmr_core.worker import runner as worker_runner
+from ..flowhmr_core.worker import shutdown as worker_shutdown
 from . import _cache, _support
 
 CATEGORY = "YSC/FlowHMR/Loaders"
 PRECISIONS = ("float32", "bfloat16")
 BODY_VARIANTS = ("auto", "neutral", "male", "female")
+
+# The scopes whose weights can sit in a resident worker child, and the stage that
+# holds them (worker/stages.py).  The names come from runner, where the parent's
+# job builders read them too, so a renamed stage cannot leave a scope behind.
+WORKER_STAGES = {"sam3d": worker_runner.SAM3D_TOKENS, "vggt": worker_runner.VGGT_CAMERA}
 
 MODEL = io.Custom("FLOWHMR_MODEL")
 BODY = io.Custom("FLOWHMR_BODY")
@@ -173,9 +180,36 @@ class FlowHMRModelUnload(io.ComfyNode):
     @classmethod
     def execute(cls, scope, trigger=None) -> io.NodeOutput:
         removed = _cache.drop(None if scope == "all" else scope)
+        stopped = _stop_workers(scope)
         _support.free_memory()
-        return io.NodeOutput(f"released {len(removed)} entries: " + ", ".join(
-            "|".join(str(part) for part in key) for key in removed))
+        return io.NodeOutput(_released(removed, stopped))
+
+
+def _stop_workers(scope):
+    """Close the resident child that holds this scope's weights; returns its stages.
+
+    A child keeps SAM 3D Body or VGGT loaded between prompts and only lets go once
+    it has been idle for IDLE_SECONDS, so dropping this process's cache alone leaves
+    3.5 to 7.8 GB on the card for five more minutes.  shutdown() is also the way out
+    of a latched ready failure: the next prompt tries a child again.
+    """
+    if scope == "all":
+        worker_shutdown()
+        return sorted(WORKER_STAGES.values())
+    stage = WORKER_STAGES.get(scope)
+    if stage is None:
+        return []
+    worker_shutdown(stage)
+    return [stage]
+
+
+def _released(removed, stopped):
+    """The unload node's line: the cache entries it dropped, then the children."""
+    entries = ", ".join("|".join(str(part) for part in key) for key in removed)
+    text = f"released {len(removed)} entries: {entries}" if removed else "released no cached models"
+    if stopped:
+        text += "; closed worker stages: " + ", ".join(stopped)
+    return text
 
 
 def _admit(path, precision, device):

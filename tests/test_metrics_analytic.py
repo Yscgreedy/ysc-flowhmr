@@ -8,8 +8,11 @@ expectation instead of quietly moving every "improvement 30%" claim:
 
 * slip is planted foot travel per frame at 30 fps, so a foot sliding at v m/s
   reads 100*v/30 cm whatever the sampling rate;
-* jitter, jerk and root_accel are finite differences of the joint tracks, and the
-  third difference of a cubic, the second of a parabola, are exact on every frame;
+* jitter, accel_mean and root_accel are finite differences of the joint tracks,
+  and the third difference of a cubic, the second of a parabola, are exact on
+  every frame;
+* the swing gate is a speed, so one physical slide is read the same at any
+  sampling rate instead of being thrown away above 1.5 m/s at 30 fps only;
 * body tilt is the angle between the hip-shoulder axis and world +Y;
 * penetration is the distance from the support plane to the lowest skinned foot
   vertex, so a body sunk by d reads 100*d cm.
@@ -64,7 +67,7 @@ if "ysc_flowhmr.nodes" not in sys.modules:
 
 metrics = importlib.import_module("ysc_flowhmr.flowhmr_core.metrics")
 smpl = importlib.import_module("ysc_flowhmr.flowhmr_core.smpl")
-geometry = importlib.import_module("ysc_flowhmr.flowhmr_core.geometry")
+
 try:
     node_metrics = importlib.import_module("ysc_flowhmr.nodes.metrics")
 except ImportError:  # a core-only checkout, where the node layer has no dependencies
@@ -141,10 +144,12 @@ def tilted(degrees, frames=7):
 
 
 class Case(unittest.TestCase):
-    """5% is the tolerance this suite is specified with; the arithmetic here is
-    exact up to float32, so a wider miss than that is a changed definition."""
+    """0.1% is the tolerance this suite is specified with.  The stage runs in
+    float64 on float32 joints, so the closed forms come back within a few parts
+    per million; a wider band than this would hide a factor of two, a /10 scale
+    or a unit that changed from m/s^2 to m/s^3."""
 
-    tolerance = 0.05
+    tolerance = 1e-3
 
     def close(self, value, expected, tolerance=None):
         span = abs(expected) * (self.tolerance if tolerance is None else tolerance)
@@ -166,7 +171,7 @@ class Slip(Case):
         for fps in (24.0, 30.0, 60.0):
             with self.subTest(fps=fps):
                 joints = slide(speed, fps)
-                contact = metrics.contact_mask(joints, planted())
+                contact = metrics.contact_mask(joints, planted(), fps=fps)
                 self.assertTrue(bool(contact.all()), "a planted slide must stay planted")
                 slip = metrics.slip_cm(joints, contact, fps)
                 self.close(slip["p95"], 100.0 * speed / 30.0)
@@ -176,9 +181,27 @@ class Slip(Case):
     def test_a_planted_foot_that_never_moves_reads_zero(self):
         """Zero travel on every planted pair: all samples are 0, so p95 is 0."""
         joints = slide(0.0, FPS)
-        slip = metrics.slip_cm(joints, metrics.contact_mask(joints, planted()), FPS)
+        slip = metrics.slip_cm(joints, metrics.contact_mask(joints, planted(), fps=FPS), FPS)
         self.near_zero(slip["p95"])
         self.near_zero(slip["max"])
+
+    def test_every_planted_pair_is_one_sample(self):
+        """Four foot points over T-1 frame pairs, every one planted: 4*(T-1)."""
+        joints = slide(0.0, FPS)
+        slip = metrics.slip_cm(joints, metrics.contact_mask(joints, planted(), fps=FPS), FPS)
+        self.assertEqual(slip["pairs"], 4 * (FRAMES - 1))
+
+    def test_no_planted_pair_is_not_a_zero(self):
+        """Only pairs planted at both ends are samples, so a clip with none has
+        no reading at all.  Every value is NaN - the float spelling of "not
+        measured" - and the sample count says how many there were, instead of a
+        0.0 that reads like a clean clip."""
+        joints = slide(0.0, FPS)
+        contact = torch.zeros(1, FRAMES, 4, dtype=torch.bool)
+        slip = metrics.slip_cm(joints, contact, FPS)
+        self.assertEqual(slip["pairs"], 0)
+        for key in ("p95", "mean", "max"):
+            self.assertTrue(math.isnan(slip[key]))
 
     def test_a_step_is_not_a_slide(self):
         """Only pairs planted at both ends count.  The foot is parked for nine
@@ -190,67 +213,117 @@ class Slip(Case):
         joints[0, 13:, FOOT, 0] = 0.6
         contacts = planted()
         contacts[0, 10:13] = 0.0
-        slip = metrics.slip_cm(joints, metrics.contact_mask(joints, contacts), FPS)
+        slip = metrics.slip_cm(joints, metrics.contact_mask(joints, contacts, fps=FPS), FPS)
         self.near_zero(slip["p95"])
         self.near_zero(slip["max"])
 
-    def test_a_slide_faster_than_the_swing_gate_is_dropped(self):
-        """Known bias, written down in docs/metrics.md: contact_mask calls a foot
-        moving more than swing_speed (5 cm) in one frame airborne.  At 30 fps that
-        is 1.5 m/s, so a 2 m/s slide reads 0 cm instead of 6.67 cm.  The row is
-        blind to slip above the gate, not merely insensitive."""
-        joints = slide(2.0, FPS)
-        contact = metrics.contact_mask(joints, planted())
-        self.assertFalse(bool(contact.any()))
-        self.near_zero(metrics.slip_cm(joints, contact, FPS)["p95"])
+    def test_the_swing_gate_is_a_speed_not_a_step(self):
+        """contact_mask calls a foot moving faster than 1.5 m/s airborne.  Two
+        metres per second covers 6.7 cm per frame at 30 fps but only 3.3 cm at 60,
+        so a 5 cm per-frame gate read the same physical slide as planted at 60 fps
+        and as swing at 30.  The gate is the speed, so both rates drop it."""
+        for fps in (30.0, 60.0):
+            with self.subTest(fps=fps):
+                joints = slide(2.0, fps)
+                contact = metrics.contact_mask(joints, planted(), fps=fps)
+                self.assertFalse(bool(contact.any()))
+                self.assertTrue(math.isnan(metrics.slip_cm(joints, contact, fps)["p95"]))
+
+    def test_a_slide_below_the_gate_stays_planted_at_every_rate(self):
+        """1 m/s is under the 1.5 m/s gate however the clip is sampled: 4.2 cm
+        per frame at 24 fps, 1.7 cm at 60, both planted."""
+        for fps in (24.0, 30.0, 60.0):
+            with self.subTest(fps=fps):
+                joints = slide(1.0, fps)
+                self.assertTrue(bool(metrics.contact_mask(joints, planted(), fps=fps).all()))
+
+    def test_one_noisy_frame_does_not_redefine_the_floor(self):
+        """The height gate measures against the fifth percentile of the per-frame
+        foot minima, not their minimum: one frame 6 cm below the rest floor used
+        to put every other frame outside the tolerance band and collapse the mask
+        to that single frame."""
+        joints = slide(0.0, FPS)
+        joints[0, 5, FOOT, 1] = -0.28
+        contact = metrics.contact_mask(joints, planted(), fps=FPS)
+        self.assertGreater(float(contact.float().mean()), 0.95)
 
 
 class Smoothness(Case):
-    """jitter / jerk / root_accel: finite differences of the joint tracks."""
+    """jitter / accel_mean / root_accel / finger_jitter: finite differences."""
 
     def test_a_cubic_track_has_an_exact_third_difference(self):
         """p(t) = c*t^3/6.  The stencil p(t+3)-3p(t+2)+3p(t+1)-p(t) is the third
-        forward difference with step h = 1/fps, and for a cubic that is exactly
-        c*h^3 on every frame.  jitter is the norm times fps^3/10, so the mean is
-        c*h^3*fps^3/10 = c/10 at any sampling rate."""
+        forward difference with step h = 1/fps, and for a cubic it is exactly
+        c*h^3 on every frame.  jitter is the norm times fps^3, so the mean is
+        c*h^3*fps^3 = c m/s^3 at any sampling rate: no /10, the unit is m/s^3."""
         rate = 2.0
         for fps, frames in ((30.0, 31), (120.0, 121)):
             with self.subTest(fps=fps):
                 seconds = torch.arange(frames, dtype=torch.float64) / fps
                 values = metrics.smoothness(track(frames, rate * seconds ** 3 / 6.0), fps)
-                self.close(values["jitter"], rate / 10.0)
+                self.close(values["jitter"], rate)
 
     def test_a_parabola_track_has_an_exact_second_difference(self):
         """p(t) = a*t^2/2.  The second difference with step h is exactly a*h^2, so
-        jerk (mean over all joints) and root_accel (root joint alone) both read
-        a*h^2*fps^2 = a."""
+        accel_mean (mean over the body joints) and root_accel (root joint alone)
+        both read a*h^2*fps^2 = a m/s^2."""
         accel = 1.5
         seconds = torch.arange(FRAMES, dtype=torch.float64) / FPS
         values = metrics.smoothness(track(FRAMES, accel * seconds ** 2 / 2.0), FPS)
-        self.close(values["jerk"], accel)
+        self.close(values["accel_mean"], accel)
         self.close(values["root_accel"], accel)
 
     def test_only_the_root_accelerating_separates_the_two_rows(self):
-        """Same parabola, root joint only: root_accel is still a, while jerk
-        averages one moving joint over the 52 in the skeleton, so it reads a/52."""
+        """Same parabola, root joint only: root_accel is still a, while
+        accel_mean averages the one moving joint over the 22 body joints, so it
+        reads a/22."""
         accel = 1.5
         seconds = torch.arange(FRAMES, dtype=torch.float64) / FPS
         joints = torch.zeros(1, FRAMES, JOINTS, 3)
         joints[0, :, 0, 0] = (accel * seconds ** 2 / 2.0).float()
         values = metrics.smoothness(joints, FPS)
         self.close(values["root_accel"], accel)
-        self.close(values["jerk"], accel / JOINTS)
+        self.close(values["accel_mean"], accel / metrics.BODY_JOINTS)
+
+    def test_the_hands_do_not_dilute_the_body(self):
+        """The 30 hand joints are 57% of the skeleton, and in a decoded clip they
+        barely move: averaged in, a shaking torso reads 22/52 of itself.  The body
+        rows average the 22 body joints, and the hands keep a row of their own."""
+        rate = 2.0
+        seconds = torch.arange(FRAMES, dtype=torch.float64) / FPS
+        track_of = torch.zeros(1, FRAMES, JOINTS, 3)
+        track_of[0, :, :metrics.BODY_JOINTS, 0] = (rate * seconds ** 3 / 6.0).float()[:, None]
+        values = metrics.smoothness(track_of, FPS)
+        self.close(values["jitter"], rate)
+        self.near_zero(values["finger_jitter"])
+        hands = torch.zeros(1, FRAMES, JOINTS, 3)
+        hands[0, :, metrics.BODY_JOINTS:, 0] = (rate * seconds ** 3 / 6.0).float()[:, None]
+        values = metrics.smoothness(hands, FPS)
+        self.near_zero(values["jitter"])
+        self.close(values["finger_jitter"], rate)
 
     def test_a_still_clip_is_smooth(self):
         values = metrics.smoothness(torch.zeros(1, FRAMES, JOINTS, 3), FPS)
-        for key in ("jitter", "jerk", "root_accel"):
+        for key in ("jitter", "accel_mean", "root_accel", "finger_jitter"):
             self.near_zero(values[key])
 
+    def test_three_frames_still_report_the_second_difference(self):
+        """Three frames are enough for the second difference: accel_mean and
+        root_accel read the parabola, and only the third difference has no sample
+        yet.  One shared threshold zeroed all four rows at T=3."""
+        accel = 1.5
+        seconds = torch.arange(3, dtype=torch.float64) / FPS
+        values = metrics.smoothness(track(3, accel * seconds ** 2 / 2.0), FPS)
+        self.close(values["accel_mean"], accel)
+        self.close(values["root_accel"], accel)
+        self.near_zero(values["jitter"])
+
     def test_too_few_frames_report_zero(self):
-        """The four point stencil needs four frames.  Below that there is no
-        reading, and the row says 0 rather than inventing one."""
-        values = metrics.smoothness(torch.zeros(1, 3, JOINTS, 3), FPS)
-        self.assertEqual(values, {"jitter": 0.0, "jerk": 0.0, "root_accel": 0.0})
+        """A second difference needs three frames and a third needs four.  Below
+        that the row says 0 rather than inventing a reading."""
+        values = metrics.smoothness(torch.zeros(1, 2, JOINTS, 3), FPS)
+        self.assertEqual(values, {"jitter": 0.0, "accel_mean": 0.0,
+                                  "root_accel": 0.0, "finger_jitter": 0.0})
 
 
 class Tilt(Case):
@@ -349,29 +422,6 @@ class Skinned(Case):
         self.close(values["float_cm"], 100.0 * lift)
         self.assertEqual(values["penetration_frames"], 0)
 
-    def test_the_rest_pose_has_no_bone_error(self):
-        """Bone lengths are read from the same shaped rest skeleton that is posed,
-        and the rest pose is that skeleton: only float32 rounding is left."""
-        self.assertLess(metrics.bone_error(BODY, motion(5))["max_mm"], 1e-2)
-
-    def test_rigid_motion_cannot_stretch_a_bone(self):
-        """Random rotations and a random translation are rigid: every bone keeps
-        its length, so the error stays at the rounding floor."""
-        generator = torch.Generator().manual_seed(11)
-        quat = torch.randn(1, 9, JOINTS, 4, generator=generator)
-        quat = quat / quat.norm(dim=-1, keepdim=True)
-        rot6d = geometry.rotation_matrix_to_rot6d(geometry.quaternion_to_rotation_matrix(quat))
-        trans = torch.randn(1, 9, 3, generator=generator) * 0.3
-        values = metrics.bone_error(BODY, motion(9, trans=trans, rot6d=rot6d))
-        self.assertLess(values["max_mm"], 1e-2)
-
-    def test_bone_error_is_blind_to_the_shape_vector(self):
-        """Known limit, written down in docs/metrics.md: the rest side is shaped
-        with the same betas as the posed side, so a wrong shape vector cancels.
-        Betas of one still read as no error, which is why the row cannot be used
-        to judge a body scale."""
-        self.assertLess(metrics.bone_error(BODY, motion(5, shapes=torch.ones(1, 16)))["max_mm"], 1e-2)
-
     def test_the_rest_pose_carries_the_neutral_offset(self):
         """The neutral rest skeleton puts the shoulders slightly behind the hips,
         so the absolute tilt starts at ~4.2 degrees instead of 0 and only deltas
@@ -387,10 +437,10 @@ class Summary(Case):
 
     NUMERIC_KEYS = {
         "frames", "seconds", "batch", "fps", "floor_mode", "floor_m", "float_cm",
-        "contact_ratio", "slip_p95_cm", "slip_mean_cm", "slip_max_cm",
+        "contact_ratio", "slip_p95_cm", "slip_mean_cm", "slip_max_cm", "slip_pairs",
         "penetration_max_cm", "penetration_frames_over_1cm", "penetration_frames",
-        "jitter", "jerk", "root_accel", "body_tilt_median_deg", "body_tilt_p95_deg",
-        "bone_error_mean_mm", "bone_error_max_mm",
+        "jitter", "accel_mean", "root_accel", "finger_jitter",
+        "body_tilt_median_deg", "body_tilt_p95_deg",
     }
 
     def test_every_reported_key_is_still_there(self):

@@ -2,20 +2,25 @@
 
 Every function here only reads the motion dict, so a metrics node can sit on any
 branch of a graph without changing what it reports.  Units follow what the
-optimization passes are judged by: centimetres for foot contact artefacts,
-millimetres for skeleton damage and degrees for world tilt.
+optimization passes are judged by: centimetres for foot contact artefacts, the
+metres per second of the finite differences above them, and degrees for world
+tilt.
 """
+
+import math
 
 import cv2
 import numpy as np
 import torch
 
-from .lbs_function import blend_shapes
-
 # foot_contacts order is left ankle / left toe / right ankle / right toe.
 FOOT_POINTS = (7, 10, 8, 11)
 SHOULDER_JOINTS = (16, 17)
 HIP_JOINTS = (1, 2)
+# SMPL-H puts the 22 body joints first and the 30 hand joints after them.  A mean
+# over all 52 spends 30 of them on hands that barely move in a decoded clip, so a
+# shaking torso reads 22/52 of itself; the hands keep a row of their own.
+BODY_JOINTS = 22
 # Vertex ids are cheap, but a full skinned mesh per frame is not: bound the peak
 # by skinning a window of frames at a time and keeping only the foot minimum.
 VERTEX_CHUNK = 96
@@ -25,6 +30,9 @@ VERTEX_CHUNK = 96
 # the mask, the one depth that does not cancel the metric scale being measured:
 # a body whose betas make it 9% larger projects 9% larger.
 REFERENCE_HEIGHT_M = 1.70
+# Closer than this a projected triangle crosses the camera plane: it projects
+# through the origin and fills the frame with a fan that is not the silhouette.
+NEAR_PLANE_M = 0.05
 
 # (key, label, unit, marker) for the report.  "<" marks a number to push down;
 # body tilt has no marker: leaning is not wrong by itself, it is the reading that
@@ -34,12 +42,11 @@ ROWS = (
     ("penetration_max_cm", "penetration", "cm", "<"),
     ("float_cm", "clip float", "cm", ""),
     ("jitter", "jitter", "m/s^3", "<"),
-    ("jerk", "jerk", "m/s^2", "<"),
+    ("accel_mean", "accel mean", "m/s^2", "<"),
     ("root_accel", "root accel", "m/s^2", "<"),
+    ("finger_jitter", "finger jitter", "m/s^3", ""),
     ("body_tilt_median_deg", "body tilt median", "deg", ""),
     ("body_tilt_p95_deg", "body tilt p95", "deg", ""),
-    ("bone_error_mean_mm", "bone error mean", "mm", "<"),
-    ("bone_error_max_mm", "bone error max", "mm", "<"),
 )
 
 # What the rows above have been checked against, carried in every result so a
@@ -52,7 +59,7 @@ ROWS = (
 CALIBRATION = {
     "status": "analytic-only",
     "dataset": None,
-    "date": "2026-11-29",
+    "date": "2026-12-01",
     "source": "docs/metrics.md",
     "notes": "closed forms on synthetic motion; no external tool comparison yet",
 }
@@ -68,7 +75,7 @@ def _median(values):
     return float(torch.quantile(values.flatten().to(torch.float64), 0.5))
 
 
-def contact_mask(joints, foot_contacts, threshold=0.5, floor_tol=0.05, swing_speed=0.05):
+def contact_mask(joints, foot_contacts, threshold=0.5, floor_tol=0.05, swing_speed=1.5, fps=30.0):
     """(B,T,4) bool: which foot point is planted on the ground.
 
     The contact channels are probabilities, and on real FlowHMR exports they sit
@@ -77,34 +84,42 @@ def contact_mask(joints, foot_contacts, threshold=0.5, floor_tol=0.05, swing_spe
 
     * height: the foot's lowest point is within floor_tol of the clip floor.  The
       test is per foot because the ankle joint sits ~6 cm above the toe joint in
-      SMPL-H; compared point by point, every ankle slot would be rejected.
-    * swing_speed: the foot moves at most this many metres per frame.  A swing
-      leg covers 20-50 cm per frame, so a loose 5 cm ceiling removes it.  This
-      only excludes swing: slip is measured separately and is far below it.
+      SMPL-H; compared point by point, every ankle slot would be rejected.  The
+      floor is the fifth percentile of those per-frame minima, the reading
+      penetration takes of its support plane: one noisy frame must not define the
+      ground under every other frame.
+    * swing_speed: the foot moves at most this many metres per second, which is
+      swing_speed/fps metres per frame.  A swing leg covers 20-50 cm per frame at
+      30 fps, so a 1.5 m/s ceiling removes it.  A speed and not a per-frame
+      distance is what keeps the gate the same for one clip sampled at 24 or 60
+      fps; it only excludes swing, because slip is measured separately and is far
+      below it.
 
-    Without contacts the only remaining signal is that a planted point moves far
-    slower than the clip median.
+    Without contacts the only remaining signal is the same speed gate, applied to
+    each foot point on its own.
+
+    fps is the sampling rate the gate converts with.  A caller that does not pass
+    it gets the 30 fps reference the gate used to be written against.
     """
     feet = joints[..., list(FOOT_POINTS), :]
-    if foot_contacts is None:
-        if feet.shape[1] < 2:
-            # no frame pair, so nothing can be shown to be still.
-            return torch.zeros(*feet.shape[:3], dtype=torch.bool, device=joints.device)
-        step = (feet[:, 1:, :, [0, 2]] - feet[:, :-1, :, [0, 2]]).norm(dim=-1)
-        # A gate, not a report value, but it takes the same median reading as the
-        # report: one convention per module.  Switching it moved no contact mask
-        # and no reported row on the 28 real exports and the synthetic fixtures.
-        planted = step <= 0.05 * _median(step)
-        # entry t answers "did the point move between t-1 and t"; frame 0 borrows frame 1.
-        return torch.cat([planted[:, :1], planted], dim=1)
-    low = feet[..., 1].unflatten(-1, (2, 2)).amin(dim=-1)
-    still = torch.ones_like(low, dtype=torch.bool)
+    step = None
     if feet.shape[1] > 1:
         step = (feet[:, 1:, :, [0, 2]] - feet[:, :-1, :, [0, 2]]).norm(dim=-1)
-        still = torch.cat([step[:, :1], step], dim=1).unflatten(-1, (2, 2)).amax(dim=-1) <= swing_speed
-    grounded = low <= low.amin(dim=(1, 2), keepdim=True) + floor_tol
+        # entry t answers "did the point move between t-1 and t"; frame 0 borrows frame 1.
+        step = torch.cat([step[:, :1], step], dim=1)
+    swing = float(swing_speed) / float(fps)
+    if foot_contacts is None:
+        if step is None:
+            # no frame pair, so nothing can be shown to be still.
+            return torch.zeros(*feet.shape[:3], dtype=torch.bool, device=joints.device)
+        return step <= swing
+    low = feet[..., 1].unflatten(-1, (2, 2)).amin(dim=-1)
+    still = torch.ones_like(low, dtype=torch.bool)
+    if step is not None:
+        still = (step <= swing).unflatten(-1, (2, 2)).amax(dim=-1)
+    floor = torch.quantile(low.float().reshape(low.shape[0], -1), 0.05, dim=1)
     planted = foot_contacts.to(joints.device) > threshold
-    return planted & (grounded & still).repeat_interleave(2, dim=-1)
+    return planted & ((low <= floor[:, None, None] + floor_tol) & still).repeat_interleave(2, dim=-1)
 
 
 def slip_cm(joints, contact, fps):
@@ -113,17 +128,23 @@ def slip_cm(joints, contact, fps):
     Only pairs are counted: a foot that lifts and lands elsewhere did not slide,
     it stepped.  Travel is scaled to a 30 fps reference so a clip sampled
     elsewhere stays comparable; at 30 fps it is the raw per-frame slip.
+
+    No planted pair means the clip was not measured, not that it has no slip: the
+    row is NaN, which is how a float says "no reading", and "pairs" says how many
+    samples there were.  The report prints "-" for it and the reference delta
+    carries the NaN through, so nothing downstream reads a clean zero.
     """
     feet = joints[..., list(FOOT_POINTS), :][..., [0, 2]]
     step = (feet[:, 1:] - feet[:, :-1]).norm(dim=-1) * (100.0 * float(fps) / 30.0)
     held = (contact[:, 1:] & contact[:, :-1]).reshape(-1)
     values = step.reshape(-1)[held].float()
     if values.numel() == 0:
-        return {"p95": 0.0, "mean": 0.0, "max": 0.0}
+        return {"p95": math.nan, "mean": math.nan, "max": math.nan, "pairs": 0}
     return {
         "p95": round(float(torch.quantile(values, 0.95)), 4),
         "mean": round(float(values.mean()), 4),
         "max": round(float(values.max()), 4),
+        "pairs": int(values.numel()),
     }
 
 
@@ -131,13 +152,13 @@ def penetration(body, motion, floor=None):
     """Deepest skinned foot vertex below the support plane, in cm.
 
     floor=None derives the plane from the clip: the fifth percentile of the
-    per-frame foot minimum.  A real export is often not floor aligned, and
-    pinning the plane to 0 would then report every frame as 10 cm underground.
-    The percentile instead of the plain minimum keeps one noisy frame from
-    redefining the ground, so a genuine dip still shows.  A float pins the plane,
-    which is what an absolute check needs; a (batch, frames) tensor is the
-    per-frame ground track Foot Contact IK writes, which is what a clip whose
-    support plane moves should be measured against.
+    per-frame foot minimum, per clip in the batch.  A real export is often not
+    floor aligned, and pinning the plane to 0 would then report every frame as
+    10 cm underground.  The percentile instead of the plain minimum keeps one
+    noisy frame from redefining the ground, so a genuine dip still shows.  A float
+    pins the plane, which is what an absolute check needs; a (batch, frames)
+    tensor is the per-frame ground track Foot Contact IK writes, which is what a
+    clip whose support plane moves should be measured against.
 
     Only vertices dominated by the foot joints are skinned: hands resting on the
     ground and self intersections are real but out of scope here, and the full
@@ -158,7 +179,9 @@ def penetration(body, motion, floor=None):
         lowest.append(verts[..., 1].amin(dim=-1))
     lowest = torch.cat(lowest, dim=1)
     if floor is None:
-        floor = torch.quantile(lowest.float().reshape(-1), 0.05)
+        # One plane per clip in the batch: pooling them would put one clip's
+        # ground under another clip's feet.
+        floor = torch.quantile(lowest.float(), 0.05, dim=1)[:, None]
     elif torch.is_tensor(floor):
         floor = floor.to(device=lowest.device, dtype=lowest.dtype).reshape(lowest.shape)
     depth = (floor - lowest).clamp_min(0.0).reshape(-1)
@@ -176,23 +199,34 @@ def penetration(body, motion, floor=None):
 def smoothness(joints, fps):
     """Pose roughness per frame, in metric units of the finite differences.
 
-    jitter keeps upstream evaluation/metrics.compute_jitter's four point stencil
-    and its /10 scale so numbers stay comparable with published FlowHMR runs.
-    jerk is the three point stencil (second difference, m/s^2) and root_accel is
-    the same stencil on the root joint alone: they separate body shake from a
-    walking root.
+    jitter is the third difference in m/s^3, accel_mean the second in m/s^2, and
+    root_accel is the second difference on the root joint alone: they separate
+    body shake from a walking root.  Both averages run over the 22 body joints,
+    because the 30 hand joints are 57% of the skeleton and a still hand would
+    otherwise read as a smooth body; the hands keep a diagnostic row of their own.
+
+    A second difference needs three frames and a third needs four, so a 3 frame
+    clip still reports the two accelerations instead of zeroing every row.
+
+    jitter is the bare third difference: it is not the /10-scaled
+    evaluation/metrics.compute_jitter of the upstream code, and the two numbers
+    are no longer the same quantity (docs/metrics.md section 4).
     """
-    if joints.shape[1] < 4:
-        return {"jitter": 0.0, "jerk": 0.0, "root_accel": 0.0}
     pose = joints.double()
-    jitter = (pose[:, 3:] - 3 * pose[:, 2:-1] + 3 * pose[:, 1:-2] - pose[:, :-3])
-    jerk = pose[:, 2:] - 2 * pose[:, 1:-1] + pose[:, :-2]
-    root = jerk[:, :, 0]
-    return {
-        "jitter": round(float(jitter.norm(dim=-1).mean()) * float(fps) ** 3 / 10.0, 6),
-        "jerk": round(float(jerk.norm(dim=-1).mean()) * float(fps) ** 2, 6),
-        "root_accel": round(float(root.norm(dim=-1).mean()) * float(fps) ** 2, 6),
-    }
+    values = {"jitter": 0.0, "accel_mean": 0.0, "root_accel": 0.0, "finger_jitter": 0.0}
+    if pose.shape[1] >= 3:
+        second = pose[:, 2:] - 2 * pose[:, 1:-1] + pose[:, :-2]
+        values["accel_mean"] = round(
+            float(second[:, :, :BODY_JOINTS].norm(dim=-1).mean()) * float(fps) ** 2, 6)
+        values["root_accel"] = round(
+            float(second[:, :, 0].norm(dim=-1).mean()) * float(fps) ** 2, 6)
+    if pose.shape[1] >= 4:
+        third = pose[:, 3:] - 3 * pose[:, 2:-1] + 3 * pose[:, 1:-2] - pose[:, :-3]
+        values["jitter"] = round(
+            float(third[:, :, :BODY_JOINTS].norm(dim=-1).mean()) * float(fps) ** 3, 6)
+        values["finger_jitter"] = round(
+            float(third[:, :, BODY_JOINTS:].norm(dim=-1).mean()) * float(fps) ** 3, 6)
+    return values
 
 
 def body_tilt(joints):
@@ -213,47 +247,24 @@ def body_tilt(joints):
     }
 
 
-def bone_error(body, motion):
-    """Per bone length error against the shaped rest skeleton, in mm.
-
-    Rotations cannot stretch a bone, so any error above the float noise floor
-    means an upstream stage (IK, retarget, blend) damaged the skeleton.  The
-    rest side is the same shaped skeleton the forward pass poses, which makes
-    this a self consistency check and blind to a wrong shape vector.
-    """
-    # Reshape by the shape batch: a (1,1,16) vector broadcasts over a larger
-    # batch, and splitting it per motion batch would read the wrong betas.
-    betas = motion["shapes"].reshape(motion["shapes"].shape[0], -1).to(body.j_template.dtype)
-    rest = (body.j_template[None] + blend_shapes(betas, body.j_shapedirs)).double()
-    posed = body.joints(motion["rot6d"], motion["shapes"], motion.get("trans")).double()
-    parents = body.parents[1:]
-    posed_lengths = (posed[..., 1:, :] - posed[..., parents, :]).norm(dim=-1)
-    rest_lengths = (rest[..., 1:, :] - rest[..., parents, :]).norm(dim=-1)
-    error = (posed_lengths - rest_lengths.unsqueeze(1)).abs() * 1000.0
-    return {
-        "mean_mm": round(float(error.mean()), 6),
-        "max_mm": round(float(error.max()), 6),
-    }
-
-
 def summarize(motion, body, fps=30.0, floor=None, reference=None):
     """Return (metrics, report) for one motion, optionally against a reference.
 
     Every reported number is calibrated to a phase 1 change: slip and
-    penetration move in cm, skeleton damage in mm, and with a reference each
-    row also carries its signed delta so a pass that helps one row and hurts
-    another is visible instead of averaged away.  floor=None measures against
-    the clip's own support plane; the report always prints which plane it used.
+    penetration move in cm, the finite differences in m/s^2 and m/s^3, and with a
+    reference each row also carries its signed delta so a pass that helps one row
+    and hurts another is visible instead of averaged away.  floor=None measures
+    against the clip's own support plane; the report always prints which plane it
+    used.  A row nobody measured is NaN, and its delta prints "-".
     """
     fps = float(fps)
     rot6d = motion["rot6d"]
     joints = body.joints(rot6d, motion["shapes"], motion.get("trans"))
-    contact = contact_mask(joints, motion.get("foot_contacts"))
+    contact = contact_mask(joints, motion.get("foot_contacts"), fps=fps)
     slip = slip_cm(joints, contact, fps)
     depth = penetration(body, motion, floor)
     rough = smoothness(joints, fps)
     tilt = body_tilt(joints)
-    bones = bone_error(body, motion)
 
     if floor is None:
         floor_mode = "auto"
@@ -273,24 +284,29 @@ def summarize(motion, body, fps=30.0, floor=None, reference=None):
         "slip_p95_cm": slip["p95"],
         "slip_mean_cm": slip["mean"],
         "slip_max_cm": slip["max"],
+        "slip_pairs": slip["pairs"],
         "penetration_max_cm": depth["max_cm"],
         "penetration_frames_over_1cm": depth["frames_over_1cm"],
         "penetration_frames": depth["count"],
         "jitter": rough["jitter"],
-        "jerk": rough["jerk"],
+        "accel_mean": rough["accel_mean"],
         "root_accel": rough["root_accel"],
+        "finger_jitter": rough["finger_jitter"],
         "body_tilt_median_deg": tilt["median_deg"],
         "body_tilt_p95_deg": tilt["p95_deg"],
-        "bone_error_mean_mm": bones["mean_mm"],
-        "bone_error_max_mm": bones["max_mm"],
         # Copy, so a caller editing the result cannot change the next report.
         "calibration": dict(CALIBRATION),
     }
     if reference is not None:
-        # Same plane for both, otherwise the delta compares two different grounds.
-        baselines, _ = summarize(reference, body, fps, depth["floor"])
+        # Same plane for both, otherwise the delta compares two different grounds:
+        # a per-frame track has to go through as it came, not flattened to a median.
+        baselines, _ = summarize(reference, body, fps, floor)
         metrics["relative"] = {}
         for key, _label, _unit, _marker in ROWS:
+            if math.isnan(metrics[key]) or math.isnan(baselines[key]):
+                # A row neither side measured has a delta of "-", not a number.
+                metrics["relative"][key] = {"delta": None, "percent": None}
+                continue
             delta = round(metrics[key] - baselines[key], 6)
             percent = None if not baselines[key] else round(delta / abs(baselines[key]) * 100.0, 2)
             metrics["relative"][key] = {"delta": delta, "percent": percent}
@@ -311,21 +327,23 @@ def reprojection(body, motion, intrinsic=None, rotation=None, masks=None, boxes=
     scaling it to fit would cancel the size itself, so the depth comes from the
     reference height and only its position is aligned.
     """
+    # One silhouette against one mask track: every slab of the motion is sliced to
+    # the first clip, not just rot6d, or a (2,T) motion skins against a (1,T) pass.
     rot6d = motion["rot6d"][0:1]
+    shapes = motion["shapes"][0:1]
+    trans = motion.get("trans")
+    trans = None if trans is None else trans[0:1]
     total = int(rot6d.shape[1])
     picks = None
     if max_frames is not None and total > int(max_frames):
         picks = np.linspace(0, total - 1, max(int(max_frames), 1)).round().astype(int)
         rot6d = rot6d[:, picks]
-        trans = motion.get("trans")
         if trans is not None and trans.shape[1] > 1:
             trans = trans[:, picks]
-    else:
-        trans = motion.get("trans")
 
     # The body model chunks the skinning pass; the silhouette needs float64 only
     # for the projection, so the stack is converted once.
-    verts = body.vertices(rot6d, motion["shapes"], trans)[0]
+    verts = body.vertices(rot6d, shapes, trans)[0]
     verts = verts.double().cpu().numpy()
     frames = verts.shape[0]
     if masks is not None:
@@ -385,9 +403,12 @@ def reprojection(body, motion, intrinsic=None, rotation=None, masks=None, boxes=
     canvas = np.empty((height_px, width_px), np.uint8)
     series = np.full(frames, np.nan, dtype=np.float64)
     for frame in range(frames):
+        # A face with a vertex closer than the near plane projects through the
+        # camera origin: its fan is not the silhouette, it is the whole frame.
+        front = camera_space[frame][faces][..., 2].min(axis=1) > NEAR_PLANE_M
         poly = np.clip(np.round(points[frame]), -1e4, 1e4).astype(np.int32)
         canvas[:] = 0
-        cv2.fillPoly(canvas, poly[faces], 1)
+        cv2.fillPoly(canvas, poly[faces[front]], 1)
         silhouette = canvas.astype(bool)
         if masks is not None:
             target = masks[frame].astype(bool)
@@ -473,6 +494,8 @@ def _bbox(points):
 
 def _number(value):
     """Three significant digits, scientific only where the fixed form is noise."""
+    if math.isnan(value):
+        return "-"
     if value == 0:
         return "0"
     if abs(value) < 1e-3:
@@ -491,16 +514,21 @@ def _report(metrics):
         note = ""
         if key == "penetration_max_cm":
             note = (f"  ({metrics['penetration_frames_over_1cm']} of "
-                    f"{metrics['frames']} frames deeper than 1 cm)")
+                    f"{metrics['frames'] * metrics['batch']} frames deeper than 1 cm)")
         elif key == "float_cm":
             note = "  (median lowest foot above the plane; negative = sinking)"
+        elif key == "slip_p95_cm":
+            pairs = metrics["slip_pairs"]
+            note = (f"  ({pairs} planted frame pairs)" if pairs
+                    else "  (no frame pair planted at both ends: not measured)")
         lines.append(f"  {label:<20} {_number(metrics[key]):>10} {unit:<6} {marker}{note}")
     relative = metrics.get("relative")
     if relative:
         lines.append("  relative to reference:")
         for key, label, unit, marker in ROWS:
             item = relative[key]
+            delta = "-" if item["delta"] is None else f"{item['delta']:+.3g}"
             percent = "" if item["percent"] is None else f" {item['percent']:+.1f}%"
             lines.append(f"  {label:<20} {_number(metrics[key]):>10} {unit:<6} "
-                         f"delta {item['delta']:+.3g}{percent} {marker}")
+                         f"delta {delta}{percent} {marker}")
     return "\n".join(line.rstrip() for line in lines)

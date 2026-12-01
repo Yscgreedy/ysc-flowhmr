@@ -91,17 +91,20 @@ NO_BODY = "neutral SMPL-H model not found: set FLOWHMR_MODELS_ROOT to the models
 # is a second opinion, not a second copy.  It also does not round: the
 # production rows are rounded for the report and the harness carries that
 # rounding as its own allowance instead of hiding it inside the comparison.
+import math
+
 import numpy as np
 
 FOOT_JOINTS = (7, 10, 8, 11)        # section 2: left ankle, left toe, right ankle, right toe
 SHOULDER_JOINTS = (16, 17)          # section 7
 HIP_JOINTS = (1, 2)                 # section 7
+BODY_JOINTS = 22                    # section 4: the body joints, ahead of the 30 hand joints
 CONTACT_PROBABILITY = 0.5           # section 1
 CONTACT_HEIGHT_M = 0.05             # section 1
-CONTACT_TRAVEL_M = 0.05             # section 1
+CONTACT_FLOOR_PERCENT = 5.0         # section 1: the ground is a percentile, not the minimum
+CONTACT_SPEED_MPS = 1.5             # section 1: the swing gate, in metres per second
 FOOT_WEIGHT_MASS = 0.5              # section 3: a vertex the four foot joints dominate
 REFERENCE_FPS = 30.0                # section 2: the frame the slip is scaled to
-NOISE_FLOOR_MM = 1e-3               # section 8: float32 rounding, three orders under damage
 
 # Conventions the document leaves open.  The first value is the textbook
 # reading and what the reference uses by default; the second is what the
@@ -133,38 +136,37 @@ def percentile(values, percent):
     return float(np.percentile(np.asarray(values, dtype=np.float64), percent, method="linear"))
 
 
-def planted_mask(joints, probabilities, first_frame="still"):
+def planted_mask(joints, probabilities, fps, first_frame="still"):
     """(batch, frames, 4) bool, section 1.
 
-    A foot point is planted where the predicted probability clears 0.5, the foot
-    is within 5 cm of the clip's lowest foot point, and no point of that foot
-    moved more than 5 cm since the previous frame.  Frame 0 has no previous
-    frame: the reference leaves it planted (nothing is known to have moved), the
-    production code borrows the 0 -> 1 step from the future.
+    A foot point is planted where the predicted probability clears 0.5, its foot
+    is within 5 cm of the clip's ground - the fifth percentile of the per-frame
+    foot minima, so one noisy frame cannot move the ground - and neither point of
+    that foot moved faster than 1.5 m/s since the previous frame.  Frame 0 has no
+    previous frame: the reference leaves it planted (nothing is known to have
+    moved), the production code borrows the 0 -> 1 step from the future.
+
+    Without probabilities the same speed gate is the only evidence there is, and
+    it is applied to each of the four points on its own.
     """
     joints = np.asarray(joints, dtype=np.float64)
     feet = joints[:, :, list(FOOT_JOINTS), :]
     batch, frames = feet.shape[:2]
+    step = np.zeros((batch, frames, 4), dtype=np.float64)
+    if frames > 1:
+        step[:, 1:] = np.linalg.norm(np.diff(feet[..., [0, 2]], axis=1), axis=-1)
+    still = step <= CONTACT_SPEED_MPS / float(fps)
+    if frames > 1 and first_frame == "borrow":
+        still[:, 0] = still[:, 1]
     if probabilities is None:
-        if frames < 2:
-            return np.zeros((batch, frames, 4), dtype=bool)
-        step = np.linalg.norm(np.diff(feet, axis=1), axis=-1)
-        still = step <= 0.05 * np.median(step)
-        first = still[:, :1]
-        still = np.concatenate([first, still], axis=1)
         return still
 
     probability = np.asarray(probabilities, dtype=np.float64) > CONTACT_PROBABILITY
     pair_low = feet[..., 1].reshape(batch, frames, 2, 2).min(axis=-1)
-    grounded = pair_low <= pair_low.min(axis=(1, 2), keepdims=True) + CONTACT_HEIGHT_M
-    still = np.ones((batch, frames, 2), dtype=bool)
-    if frames > 1:
-        step = np.linalg.norm(np.diff(feet[:, :, :, [0, 2]], axis=1), axis=-1)
-        moved = step.reshape(batch, frames - 1, 2, 2).max(axis=-1) <= CONTACT_TRAVEL_M
-        still[:, 1:] = moved
-        still[:, 0] = moved[:, 0] if first_frame == "borrow" else True
-    foot = np.repeat(grounded & still, 2, axis=-1)
-    return probability & foot
+    floor = np.percentile(pair_low.reshape(batch, -1), CONTACT_FLOOR_PERCENT, axis=1)
+    grounded = pair_low <= floor[:, None, None] + CONTACT_HEIGHT_M
+    foot_still = still.reshape(batch, frames, 2, 2).all(axis=-1)
+    return probability & np.repeat(grounded & foot_still, 2, axis=-1)
 
 
 def slip(joints, probabilities, fps, first_frame="still"):
@@ -172,16 +174,17 @@ def slip(joints, probabilities, fps, first_frame="still"):
 
     v m/s at F fps moves the foot v/F per frame; the 100*fps/30 factor turns that
     into 100*v/30 cm whatever F is - but only when fps is the true rate (see the
-    erratum in docs/metrics.md section 10.1).
+    erratum in docs/metrics.md section 10.1).  A clip with no pair planted at both
+    ends has no sample: every value is None, not a zero that reads as clean.
     """
     joints = np.asarray(joints, dtype=np.float64)
     feet = joints[:, :, list(FOOT_JOINTS), :][..., [0, 2]]
-    contact = planted_mask(joints, probabilities, first_frame)
+    contact = planted_mask(joints, probabilities, fps, first_frame)
     step = np.linalg.norm(np.diff(feet, axis=1), axis=-1) * (100.0 * float(fps) / REFERENCE_FPS)
     held = (contact[:, 1:] & contact[:, :-1]).reshape(-1)
     values = step.reshape(-1)[held]
     if values.size == 0:
-        return {"p95": 0.0, "mean": 0.0, "max": 0.0}
+        return {"p95": math.nan, "mean": math.nan, "max": math.nan}
     return {"p95": percentile(values, 95.0), "mean": float(values.mean()),
             "max": float(values.max())}
 
@@ -190,17 +193,21 @@ def penetration(lowest, floor=None, convention="average"):
     """Section 3: how far the lowest foot point sits under the support plane.
 
     lowest is (batch, frames) metres.  With no plane given, the document derives
-    one from the clip as the 5th percentile of those values; the depth is the
-    clamped distance below it, and float_cm is the median signed distance.
+    one per clip in the batch as the 5th percentile of its own frames - pooling
+    the batch would put one clip's ground under another clip's feet; the depth is
+    the clamped distance below it, and float_cm is the median signed distance.
     """
     lowest = np.asarray(lowest, dtype=np.float64)
-    plane = percentile(lowest.ravel(), 5.0) if floor is None else float(floor)
+    if floor is None:
+        plane = np.percentile(lowest, 5.0, axis=1)[:, None]
+    else:
+        plane = np.asarray(floor, dtype=np.float64).reshape(lowest.shape)
     depth = np.clip(plane - lowest, 0.0, None)
     return {
         "penetration_max_cm": float(depth.max()) * 100.0,
         "frames_over_1cm": int((depth > 0.01).sum()),
         "count": int((depth > 0.0).sum()),
-        "floor": plane,
+        "floor": median(plane, convention),
         "float_cm": median(lowest - plane, convention) * 100.0,
     }
 
@@ -208,20 +215,27 @@ def penetration(lowest, floor=None, convention="average"):
 def smoothness(joints, fps):
     """Sections 4-6: the finite differences of the joint tracks.
 
-    jitter is the third forward difference (np.diff applied three times), jerk
-    the second, root_accel the second on joint 0 alone.  The norms are averaged
-    over every joint and frame; jitter carries the documented 1/10 scale.
+    jitter is the third forward difference (np.diff applied three times) averaged
+    over the 22 body joints, in m/s^3 with no scale factor; finger_jitter is the
+    same over the 30 hand joints.  accel_mean is the second difference over the
+    body joints and root_accel the second on joint 0 alone, in m/s^2.  A second
+    difference needs three frames, a third needs four.
     """
     pose = np.asarray(joints, dtype=np.float64)
-    if pose.shape[1] < 4:
-        return {"jitter": 0.0, "jerk": 0.0, "root_accel": 0.0}
-    third = np.diff(pose, n=3, axis=1)
-    second = np.diff(pose, n=2, axis=1)
-    return {
-        "jitter": float(np.linalg.norm(third, axis=-1).mean()) * float(fps) ** 3 / 10.0,
-        "jerk": float(np.linalg.norm(second, axis=-1).mean()) * float(fps) ** 2,
-        "root_accel": float(np.linalg.norm(second[:, :, 0, :], axis=-1).mean()) * float(fps) ** 2,
-    }
+    values = {"jitter": 0.0, "accel_mean": 0.0, "root_accel": 0.0, "finger_jitter": 0.0}
+    if pose.shape[1] >= 3:
+        second = np.diff(pose, n=2, axis=1)
+        values["accel_mean"] = (float(np.linalg.norm(second[:, :, :BODY_JOINTS], axis=-1).mean())
+                                * float(fps) ** 2)
+        values["root_accel"] = (float(np.linalg.norm(second[:, :, 0, :], axis=-1).mean())
+                                * float(fps) ** 2)
+    if pose.shape[1] >= 4:
+        third = np.diff(pose, n=3, axis=1)
+        values["jitter"] = (float(np.linalg.norm(third[:, :, :BODY_JOINTS], axis=-1).mean())
+                            * float(fps) ** 3)
+        values["finger_jitter"] = (float(np.linalg.norm(third[:, :, BODY_JOINTS:], axis=-1).mean())
+                                   * float(fps) ** 3)
+    return values
 
 
 def body_tilt(joints, convention="average"):
@@ -233,27 +247,6 @@ def body_tilt(joints, convention="average"):
     return {"median_deg": median(tilt, convention), "p95_deg": percentile(tilt, 95.0)}
 
 
-def bone_error(rest_joints, posed_joints, parents):
-    """Section 8: bone length now against the same bone in the shaped rest skeleton.
-
-    rest_joints is (batch, joints, 3), posed_joints (batch, frames, joints, 3).
-    """
-    rest = np.asarray(rest_joints, dtype=np.float64)
-    posed = np.asarray(posed_joints, dtype=np.float64)
-    parents = np.asarray(parents)[1:]
-    children = np.arange(1, rest.shape[-2])
-    rest_length = np.linalg.norm(rest[:, children] - rest[:, parents], axis=-1)
-    posed_length = np.linalg.norm(posed[:, :, children] - posed[:, :, parents], axis=-1)
-    error = np.abs(posed_length - rest_length[..., None, :]) * 1000.0
-    return {"mean_mm": float(error.mean()), "max_mm": float(error.max())}
-
-
-def shaped_rest_joints(template, shape_directions, betas):
-    """Section 8: j_template + sum over the betas of the shape directions."""
-    template = np.asarray(template, dtype=np.float64)
-    directions = np.asarray(shape_directions, dtype=np.float64)
-    betas = np.asarray(betas, dtype=np.float64).reshape(-1, directions.shape[-1])
-    return template[None] + np.einsum("bL,jkL->bjk", betas, directions)
 # </reference>
 
 
@@ -263,20 +256,18 @@ METRICS = (
     ("penetration_max_cm", 4),
     ("float_cm", 4),
     ("jitter", 6),
-    ("jerk", 6),
+    ("accel_mean", 6),
     ("root_accel", 6),
+    ("finger_jitter", 6),
     ("body_tilt_median_deg", 4),
     ("body_tilt_p95_deg", 4),
-    ("bone_error_mean_mm", 6),
-    ("bone_error_max_mm", 6),
 )
 
 AGREES = "agrees"
 ROUNDED = "agrees (rounding)"      # the gap is inside the half-unit the report rounds away
-PRECISION = "agrees (precision)"   # bone_error below the float32 floor, so both are noise
 AMBIGUITY = "definition ambiguity"
 ERROR = "arithmetic error"
-AGREEMENT = (AGREES, ROUNDED, PRECISION)
+AGREEMENT = (AGREES, ROUNDED)
 
 
 def rounding_allowance(metric, decimals):
@@ -285,10 +276,7 @@ def rounding_allowance(metric, decimals):
     A row is rounded before it is reported, so a gap smaller than that half unit
     is the rounding, not a difference in the arithmetic.
     """
-    allowance = 0.5 * 10.0 ** (-decimals)
-    if metric.startswith("bone_error"):
-        allowance = max(allowance, NOISE_FLOOR_MM)
-    return allowance
+    return 0.5 * 10.0 ** (-decimals)
 
 
 # How far float32 arithmetic inside production can move a row.  Tilt is computed
@@ -302,10 +290,9 @@ FLOAT32_SLOP = {
     "penetration_max_cm": 1e-4,
     "slip_p95_cm": 1e-6,
     "jitter": 1e-12,
-    "jerk": 1e-12,
+    "accel_mean": 1e-12,
     "root_accel": 1e-12,
-    "bone_error_mean_mm": 0.0,
-    "bone_error_max_mm": 0.0,
+    "finger_jitter": 1e-12,
 }
 
 
@@ -338,9 +325,6 @@ class MotionCase:
         vertices = BODY.vertices(motion["rot6d"], motion["shapes"], motion.get("trans")).detach().numpy()
         foot = (BODY.lbs_weights[:, list(FOOT_JOINTS)].sum(dim=-1) > FOOT_WEIGHT_MASS).numpy()
         self.lowest = vertices[..., 1][..., foot].min(axis=-1)
-        self.rest = shaped_rest_joints(BODY.j_template.numpy(), BODY.j_shapedirs.numpy(),
-                                       motion["shapes"].numpy())
-        self.parents = BODY.parents.numpy()
         self._reference = {}
 
     def reference(self, conventions):
@@ -352,18 +336,16 @@ class MotionCase:
         depth = penetration(self.lowest, None, conventions["median"])
         rough = smoothness(self.joints, self.fps)
         tilt = body_tilt(self.joints, conventions["median"])
-        bones = bone_error(self.rest, self.joints, self.parents)
         self._reference[key] = {
             "slip_p95_cm": slip_values["p95"],
             "penetration_max_cm": depth["penetration_max_cm"],
             "float_cm": depth["float_cm"],
             "jitter": rough["jitter"],
-            "jerk": rough["jerk"],
+            "accel_mean": rough["accel_mean"],
             "root_accel": rough["root_accel"],
+            "finger_jitter": rough["finger_jitter"],
             "body_tilt_median_deg": tilt["median_deg"],
             "body_tilt_p95_deg": tilt["p95_deg"],
-            "bone_error_mean_mm": bones["mean_mm"],
-            "bone_error_max_mm": bones["max_mm"],
         }
         return self._reference[key]
 
@@ -387,16 +369,28 @@ def compare_case(case):
     base = case.reference(DEFAULT_CONVENTIONS)
     rows = []
     for metric, decimals in METRICS:
-        production = float(case.production[metric])
-        reference = float(base[metric])
-        relative = relative_difference(production, reference)
+        production = case.production[metric]
+        reference = base[metric]
         row = {"case": case.name, "metric": metric, "production": production,
-               "reference": reference, "relative": relative, "cause": "", "matched": None}
+               "reference": reference, "relative": 0.0, "cause": "", "matched": None}
+        production, reference = float(production), float(reference)
+        if math.isnan(production) or math.isnan(reference):
+            # "nothing was measured" on both sides is agreement; on one side only
+            # it is a definition difference, because the two disagree about
+            # whether a reading exists at all.
+            both = math.isnan(production) and math.isnan(reference)
+            row["verdict"] = AGREES if both else ERROR
+            row["relative"] = 0.0 if both else math.inf
+            rows.append(row)
+            continue
+        row["production"], row["reference"] = production, reference
+        relative = relative_difference(production, reference)
+        row["relative"] = relative
         difference = abs(production - reference)
         if relative <= 0.01:
             row["verdict"] = AGREES
         elif difference <= rounding_allowance(metric, decimals):
-            row["verdict"] = PRECISION if metric.startswith("bone_error") else ROUNDED
+            row["verdict"] = ROUNDED
         else:
             changed, alternate = diagnose(case, metric, decimals)
             if changed is None:
@@ -441,6 +435,25 @@ def synthetic_cases():
         "foot_contacts": torch.rand(1, 24, 4, generator=generator),
     }
     cases.append(MotionCase("synthetic shake", shaken, 30.0))
+
+    # No probability channel: the ground-plane speed gate is the only evidence.
+    silent = {key: value for key, value in rest.items() if key != "foot_contacts"}
+    cases.append(MotionCase("synthetic no foot contacts", silent, 30.0))
+
+    # Two clips in one batch, the second 3 cm lower: one pooled ground would sit
+    # between them and report the higher clip as floating 1.5 cm.
+    pair = torch.stack([travel[0], travel[0] + torch.tensor([0.0, -0.03, 0.0])])
+    batched = {"rot6d": identity.repeat(2, 24, 52, 1), "shapes": torch.zeros(2, 16),
+               "trans": pair, "foot_contacts": torch.ones(2, 24, 4)}
+    cases.append(MotionCase("synthetic two clips", batched, 30.0))
+
+    # Three frames: the second difference exists, the third does not.
+    seconds = torch.arange(3, dtype=torch.float64) / 24.0
+    arc = torch.zeros(1, 3, 3)
+    arc[0, :, 1] = (1.5 * seconds ** 2 / 2.0).float()
+    three = {"rot6d": identity.repeat(1, 3, 52, 1), "shapes": torch.zeros(1, 16),
+             "trans": arc, "foot_contacts": torch.ones(1, 3, 4)}
+    cases.append(MotionCase("synthetic three frames", three, 24.0))
     return cases
 
 
@@ -484,13 +497,18 @@ def worst_per_metric(rows):
     return [(metric, worst[metric]) for metric, _decimals in METRICS if metric in worst]
 
 
+def _cell(value):
+    """One table cell: six significant digits, or a dash where nothing was measured."""
+    return "-" if value is None else f"{float(value):12.6g}"
+
+
 def format_report(rows):
     lines = ["metric                 production     reference      rel      case                     verdict"]
     for metric, row in worst_per_metric(rows):
-        lines.append(f"{metric:22s} {row['production']:12.6g} {row['reference']:12.6g} "
+        lines.append(f"{metric:22s} {_cell(row['production']):>12} {_cell(row['reference']):>12} "
                      f"{row['relative'] * 100:7.3f}%  {row['case']:24s} {row['verdict']}")
     counts = {name: sum(1 for row in rows if row["verdict"] == name)
-              for name in (AGREES, ROUNDED, PRECISION, AMBIGUITY, ERROR)}
+              for name in (AGREES, ROUNDED, AMBIGUITY, ERROR)}
     lines.append("")
     lines.append(f"rows compared: {len(rows)}  " + "  ".join(f"{name}: {count}"
                                                           for name, count in counts.items()))
@@ -507,8 +525,8 @@ def format_report(rows):
         lines.append("rows outside the 1% tolerance:")
         for row in misses:
             matched = "" if row["matched"] is None else f" -> {row['matched']:.6g} with the other convention"
-            lines.append(f"  {row['case']:24s} {row['metric']:22s} production {row['production']:12.6g} "
-                         f"reference {row['reference']:12.6g}{matched}")
+            lines.append(f"  {row['case']:24s} {row['metric']:22s} production {_cell(row['production'])} "
+                         f"reference {_cell(row['reference'])}{matched}")
             lines.append(f"  {'':24s} {row['verdict']}: {row['cause'] or 'no convention explains it'}")
     return "\n".join(lines)
 
@@ -534,7 +552,7 @@ class Independence(unittest.TestCase):
                 self.assertNotEqual(node.value.id, "metrics")
 
     def test_the_reference_covers_every_row(self):
-        for name in ("slip", "penetration", "smoothness", "body_tilt", "bone_error"):
+        for name in ("slip", "penetration", "smoothness", "body_tilt"):
             with self.subTest(name=name):
                 self.assertTrue(callable(globals()[name]))
         self.assertEqual([metric for metric, _decimals in METRICS], [row[0] for row in metrics.ROWS])
@@ -610,6 +628,143 @@ class EvenMedian(unittest.TestCase):
 
 
 @unittest.skipUnless(BODY is not None, NO_BODY)
+class ContactMask(unittest.TestCase):
+    """The mask itself, element by element.
+
+    summarize only reports what the mask ends up meaning for slip, so two masks
+    that differ on swing frames no slip pair counts would still "agree".  The
+    definition lives in the mask, so the mask is compared.
+    """
+
+    def test_the_probability_path_agrees_frame_by_frame(self):
+        for case in synthetic_cases():
+            if case.probabilities is None:
+                continue
+            with self.subTest(case=case.name):
+                production = metrics.contact_mask(torch.from_numpy(case.joints),
+                                                  torch.from_numpy(case.probabilities), fps=case.fps)
+                reference = planted_mask(case.joints, case.probabilities, case.fps, "borrow")
+                self.assertTrue(np.array_equal(production.numpy(), reference))
+
+    def test_the_no_probability_path_agrees_frame_by_frame(self):
+        for case in synthetic_cases():
+            if case.probabilities is not None:
+                continue
+            with self.subTest(case=case.name):
+                production = metrics.contact_mask(torch.from_numpy(case.joints), None, fps=case.fps)
+                reference = planted_mask(case.joints, None, case.fps, "borrow")
+                self.assertTrue(np.array_equal(production.numpy(), reference))
+
+
+@unittest.skipUnless(BODY is not None, NO_BODY)
+class Batching(unittest.TestCase):
+    """A motion can carry more than one clip, and every row is per clip."""
+
+    def case(self):
+        return next(case for case in synthetic_cases() if case.name == "synthetic two clips")
+
+    def test_the_ground_is_derived_per_clip(self):
+        """Two clips in one batch, the second 3 cm lower.  A pooled fifth
+        percentile sits on the lower clip's floor, so the higher clip reads as
+        floating 1.5 cm; each clip measures against its own ground and both read
+        zero float and zero penetration."""
+        values = self.case().production
+        self.assertEqual(values["batch"], 2)
+        self.assertAlmostEqual(values["float_cm"], 0.0, places=3)
+        self.assertAlmostEqual(values["penetration_max_cm"], 0.0, places=3)
+        self.assertEqual(values["penetration_frames"], 0)
+
+    def test_the_penetration_denominator_counts_every_clip(self):
+        """The report says how many frames are deeper than 1 cm.  With a batch
+        the denominator is frames x batch, or the count is out of fewer frames
+        than were measured."""
+        case = self.case()
+        report = metrics.summarize(case.motion, BODY, case.fps)[1]
+        self.assertIn(f"0 of {case.motion['rot6d'].shape[1] * 2} frames", report)
+
+
+@unittest.skipUnless(BODY is not None, NO_BODY)
+class MovingFloor(unittest.TestCase):
+    """floor_mode="motion": the reference clip is measured on the same track."""
+
+    def test_the_reference_is_measured_on_the_same_per_frame_ground(self):
+        """Foot Contact IK writes a per-frame ground track and summarize hands it
+        to the reference clip as it is.  Flattening it to one median first leaves
+        the reference on a different ground, and every penetration delta then
+        compares two grounds.  The check is the definition of the delta itself:
+        measured against the same track here, it has to come out identical.
+
+        The track steps up 20 cm halfway through, which is what a clip walking
+        onto a step looks like: a median of it sits on neither level."""
+        identity = torch.tensor([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+        frames = 12
+        arc = torch.zeros(1, frames, 3)
+        arc[0, :, 1] = torch.linspace(0.0, 0.03, frames)
+        clip = {"rot6d": identity.repeat(1, frames, 52, 1), "shapes": torch.zeros(1, 16), "trans": arc}
+        other = {"rot6d": identity.repeat(1, frames, 52, 1), "shapes": torch.zeros(1, 16),
+                 "trans": arc + 0.01}
+        track = torch.cat([torch.zeros(6), torch.full((6,), 0.2)])[None]
+        values, _ = metrics.summarize(clip, BODY, 30.0, track, other)
+        base, _ = metrics.summarize(other, BODY, 30.0, track)
+        self.assertEqual(values["floor_mode"], "motion")
+        for key, _label, _unit, _marker in metrics.ROWS:
+            if math.isnan(values[key]):
+                continue
+            with self.subTest(key=key):
+                self.assertEqual(values["relative"][key]["delta"], round(values[key] - base[key], 6))
+
+
+@unittest.skipUnless(BODY is not None, NO_BODY)
+class ShortClip(unittest.TestCase):
+    """Three frames are enough for the second difference, not for the third."""
+
+    def test_the_acceleration_rows_survive_a_three_frame_clip(self):
+        case = next(case for case in synthetic_cases() if case.name == "synthetic three frames")
+        self.assertGreater(case.production["accel_mean"], 0.0)
+        self.assertGreater(case.production["root_accel"], 0.0)
+        self.assertEqual(case.production["jitter"], 0.0)
+        self.assertAlmostEqual(case.reference(DEFAULT_CONVENTIONS)["accel_mean"],
+                               case.production["accel_mean"], places=6)
+
+
+@unittest.skipUnless(BODY is not None, NO_BODY)
+class Reprojection(unittest.TestCase):
+    """The reprojection reads one silhouette and drops what crosses the camera."""
+
+    INTRINSIC = np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])
+
+    def mask(self, frames):
+        mask = np.zeros((frames, 480, 640), dtype=bool)
+        mask[:, 120:400, 220:420] = True
+        return mask
+
+    def clip(self, batch, frames, lift=(0.0, 0.0, 0.0)):
+        identity = torch.tensor([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+        return {"rot6d": identity.repeat(batch, frames, 52, 1),
+                "shapes": torch.zeros(batch, 16),
+                "trans": torch.zeros(batch, frames, 3) + torch.tensor(lift)}
+
+    def test_a_batch_reprojects_its_first_clip(self):
+        """A (2, T) clip used to reach the body pass with (1, T) rotations and
+        (2, 16) betas: the projection has to slice every slab of the motion, not
+        just rot6d."""
+        masks = self.mask(8)
+        one = metrics.reprojection(BODY, self.clip(1, 8), self.INTRINSIC, masks=masks)
+        two = metrics.reprojection(BODY, self.clip(2, 8), self.INTRINSIC, masks=masks)
+        self.assertGreater(one["median"], 0.0)
+        self.assertEqual(one["median"], two["median"])
+
+    def test_a_body_behind_the_camera_is_not_rasterised(self):
+        """A triangle with a vertex behind the near plane projects through the
+        origin, and clamping the depth turned it into a fan that filled the
+        frame.  Those faces are dropped, so a body pushed behind the camera reads
+        no overlap instead of a solid silhouette."""
+        overlap = metrics.reprojection(BODY, self.clip(1, 8, lift=(0.0, 0.0, -10.0)),
+                                       self.INTRINSIC, masks=self.mask(8))
+        self.assertEqual(overlap["median"], 0.0)
+
+
+@unittest.skipUnless(BODY is not None, NO_BODY)
 class RealMotions(unittest.TestCase):
     """The real exports, when this install has them."""
 
@@ -621,20 +776,6 @@ class RealMotions(unittest.TestCase):
         if not self.cases:
             self.skipTest(f"no rot6d export under {OUTPUT_DIR}")
         self.assertGreaterEqual(len(self.cases), 5)
-
-    def test_bone_error_reads_noise_on_every_real_export(self):
-        """No export in this corpus has a damaged skeleton, so bone_error sits at
-        the float32 floor on all of them (about 1e-4 mm) and this data cannot
-        validate the row: both implementations are reading rounding, not damage.
-        That is why the analytic suite's rigid-motion case is the row's real test."""
-        if not self.cases:
-            self.skipTest(f"no rot6d export under {OUTPUT_DIR}")
-        for case in self.cases:
-            reference = case.reference(DEFAULT_CONVENTIONS)
-            for metric in ("bone_error_mean_mm", "bone_error_max_mm"):
-                with self.subTest(case=case.name, metric=metric):
-                    self.assertLess(case.production[metric], NOISE_FLOOR_MM)
-                    self.assertLess(reference[metric], NOISE_FLOOR_MM)
 
     def test_the_even_length_median_is_the_two_middle_average(self):
         """The convention M1b settled, pinned: on an even number of frames the

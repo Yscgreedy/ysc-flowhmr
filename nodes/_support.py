@@ -10,6 +10,8 @@ import torch
 
 import folder_paths
 
+from ..flowhmr_core import vram
+
 DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 DEVICES = ("auto", "cuda", "cpu")
 
@@ -29,13 +31,14 @@ def torch_dtype(name):
 
 
 def free_memory():
-    try:
-        import comfy.model_management as mm
-        mm.soft_empty_cache()
-    except ImportError:
-        pass
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    """Give the allocator's cached blocks back once.
+
+    vram.soft_empty_cache is this pack's one call for that, and under ComfyUI it
+    already synchronises, empties and collects the IPC blocks, so the
+    torch.cuda.empty_cache this used to add behind it emptied the same allocator a
+    second time.
+    """
+    vram.soft_empty_cache()
 
 
 class Progress:

@@ -203,6 +203,25 @@ class RootLeastSquares(unittest.TestCase):
         moved = float((out - trans)[..., [0, 2]].norm(dim=-1).max())
         self.assertLess(moved, 1e-9, f"the walk was corrected by {moved * 100:.2f} cm")
 
+    def test_the_band_weight_fades_instead_of_cutting(self):
+        band = 1e-3
+        steps = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 4.0]).view(1, 6, 1) * band
+        weight = adv._band_weight(steps, band)
+        self.assertEqual([round(float(value), 6) for value in weight.flatten()],
+                         [1.0, 1.0, 1.0, 0.5, 0.0, 0.0])
+
+    def test_a_drift_a_shade_past_the_band_is_damped_not_dropped(self):
+        band = 0.03 / FPS
+        frames = 30
+        trans = torch.zeros(1, frames, 3, dtype=torch.float64)
+        trans[..., 0] = 1.2 * band * torch.arange(frames, dtype=torch.float64)
+        planted = torch.ones(1, frames, 4, dtype=torch.bool)
+        out = adv.root_least_squares(trans, planted, FPS, max_rate=0.03)
+        moved = float((out - trans)[..., [0, 2]].norm(dim=-1).max())
+        drift = float((trans[0, -1, [0, 2]] - trans[0, 0, [0, 2]]).norm())
+        self.assertGreater(moved, 0.5 * drift, f"only {moved / drift * 100:.0f}% of the drift was removed")
+        self.assertLess(moved, drift, "a step outside the band was corrected whole")
+
     def test_no_plant_is_a_clone(self):
         trans = torch.rand(2, 12, 3, dtype=torch.float64)
         out = adv.root_least_squares(trans, torch.zeros(2, 12, 4, dtype=torch.bool), FPS)

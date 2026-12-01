@@ -78,13 +78,14 @@ def root_least_squares(trans, contact, fps, *, smooth=LS_SMOOTH, plant_weight=1.
     over the frame axis, so a 2000 frame clip costs the same per iteration as a 48
     frame one and no stage of it loops per frame.
 
-    'max_rate' is the band the correction may live in: a frame whose step is
-    faster than max_rate / fps is not drift and is left alone, so a drift of a
-    few centimetres per second is removed exactly while a body's own sway or a
-    walk -- both far faster -- keeps every bit of its motion.  Clamping the step
-    instead of gating it is the one thing not to do here: a clamp turns a walk
-    into a constant backwards drag, and a long clip would arrive metres short.
-    None or 0 removes the gate.  Vertical is never touched: a sink is not a slide.
+    'max_rate' is the band the correction may live in: a step up to max_rate / fps
+    is drift and is removed exactly, and past it the weight falls off smoothly to
+    nothing at twice the band, so a drift a shade too fast is damped rather than
+    dropped while a body's own sway or a walk -- both far faster -- keeps every
+    bit of its motion.  Neither a clamp nor a cut will do here: a clamp turns a
+    walk into a constant backwards drag, and a cut leaves a step in the path that
+    is bigger than the correction it removed.  None or 0 removes the band.
+    Vertical is never touched: a sink is not a slide.
 
     A clip with no frame pair planted, or shorter than two frames, comes back as a
     clone, and the input tensor is never modified.
@@ -105,11 +106,22 @@ def root_least_squares(trans, contact, fps, *, smooth=LS_SMOOTH, plant_weight=1.
     if max_rate is not None and float(max_rate) > 0.0:
         band = float(max_rate) / float(fps)
         step = offset[:, 1:] - offset[:, :-1]
-        step = torch.where(step.norm(dim=-1, keepdim=True) <= band, step, torch.zeros_like(step))
-        offset = torch.cat([offset[:, :1], offset[:, :1] + step.cumsum(dim=1)], dim=1)
+        offset = torch.cat([offset[:, :1], offset[:, :1] + (step * _band_weight(step, band)).cumsum(dim=1)],
+                           dim=1)
     result = trans.clone()
     result[..., [0, 2]] = (horizontal + offset).to(trans.dtype)
     return result
+
+
+def _band_weight(step, band):
+    """How much of a correction step the band keeps: all of it, none past twice the band.
+
+    The shoulder is a smoothstep, so the weight and its first difference are
+    continuous at both ends and the path has no corner where the fade starts or
+    stops.
+    """
+    over = (step.norm(dim=-1, keepdim=True) / band - 1.0).clamp(0.0, 1.0)
+    return 1.0 - over * over * (3.0 - 2.0 * over)
 
 
 def rolling_anchor(joints, contact, trans, fps, *, slack=ROLLING_SLACK, rate=ROLLING_RATE,

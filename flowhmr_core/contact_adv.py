@@ -364,7 +364,7 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
         ramp = weight[..., foot, None]
         for joint in chain:
             published[..., joint, :] = C._mix(rot6d[..., joint, :], fixed[..., joint, :], ramp)
-    trans_out[..., 1] = trans_out[..., 1] - (drop - bias)
+    trans_out[..., 1] = trans_out[..., 1] - (drop - bias) * float(strength)
 
     result = dict(motion)
     result["rot6d"] = published.to(dtype)
@@ -414,7 +414,7 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
         "bone_error_max_mm": round(bone, 6),
         "knee_flex_max_deg": round(flex, 3),
         "unreachable_frames": unreachable,
-        "pelvis_drop_max_mm": round(float((drop - bias).max()) * 1000.0, 3),
+        "pelvis_drop_max_mm": round(float((drop - bias).max()) * 1000.0 * float(strength), 3),
         "deskate_shift_max_mm": round(float((trans_out - shifted)[..., [0, 2]].norm(dim=-1).max()) * 1000.0, 3),
         "root_accel_before": round(C._root_accel(trans, fps), 4),
         "root_accel_after": round(C._root_accel(trans_out, fps), 4),

@@ -12,6 +12,7 @@ picture, and none of it needs a body model or a GPU.
 
 import importlib
 import importlib.util
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -38,8 +39,27 @@ if "ysc_flowhmr" not in sys.modules:
 
 contact = importlib.import_module("ysc_flowhmr.flowhmr_core.contact")
 geometry = importlib.import_module("ysc_flowhmr.flowhmr_core.geometry")
+smpl = importlib.import_module("ysc_flowhmr.flowhmr_core.smpl")
 
 FRAMES = 12
+BODY_FILES = ("flowhmr_body/smplh/neutral/model.npz", "flowhmr_body/smplh/SMPLH_NEUTRAL.npz")
+NO_BODY = "neutral SMPL-H model not found: set FLOWHMR_MODELS_ROOT to the models folder"
+
+
+def _body_file():
+    """Neutral SMPL-H next to the pack, or wherever FLOWHMR_MODELS_ROOT points."""
+    roots = [Path(item) for item in os.environ.get("FLOWHMR_MODELS_ROOT", "").split(os.pathsep)
+             if item.strip()]
+    roots.append(ROOT.parents[1] / "models")
+    for root in roots:
+        for relative in BODY_FILES:
+            path = root / relative
+            if path.is_file():
+                return path
+    return None
+
+
+BODY = None if _body_file() is None else smpl.load_body(_body_file())
 
 
 def _turn(degrees):
@@ -93,6 +113,55 @@ class BridgeTest(unittest.TestCase):
         contact_mask = _mask([(2, 3)])
         gate = torch.ones(1, FRAMES, 1, dtype=torch.bool)
         self.assertFalse(bool(contact._morph(contact_mask, gate, 2, 3).any()))
+
+
+def _stance(frames=40, flight=(18, 22)):
+    """A rest pose that stands, lifts both feet for a moment, and stands again.
+
+    The channels drop over the flight while the geometry still agrees with them, so
+    the mask has two plants with a hole too wide for the bridge: the frames in
+    between are the ones no pass may touch.
+    """
+    rot6d = torch.zeros(1, frames, 52, 6)
+    rot6d[..., 0] = 1.0
+    rot6d[..., 4] = 1.0
+    contacts = torch.ones(1, frames, 4)
+    contacts[:, flight[0]:flight[1]] = 0.0
+    return {"rot6d": rot6d, "shapes": torch.zeros(1, 1, 16),
+            "trans": torch.zeros(1, frames, 3), "foot_contacts": contacts, "fps": 30.0}
+
+
+class IkBitsTest(unittest.TestCase):
+    """What the solve may and may not touch, on a motion whose plants are known."""
+
+    @unittest.skipIf(BODY is None, NO_BODY)
+    def test_a_frame_outside_every_plant_keeps_the_prediction_bit_for_bit(self):
+        motion = _stance()
+        result, report = contact.apply_contact_ik(motion, BODY)
+        self.assertGreater(report["ik_frames"], 0, "the clip has no plant to correct")
+        self.assertLess(report["ik_frames"], 40, "the flight was counted as a plant")
+        self.assertTrue(torch.equal(result["rot6d"][:, 18:22], motion["rot6d"][:, 18:22]),
+                        "a flight frame was rewritten")
+        self.assertTrue(torch.equal(result["trans"][:, 18:22], motion["trans"][:, 18:22]),
+                        "the root moved on a flight frame")
+
+    @unittest.skipIf(BODY is None, NO_BODY)
+    def test_a_zero_strength_returns_the_input_bit_for_bit(self):
+        motion = _stance()
+        result, _ = contact.apply_contact_ik(motion, BODY, strength=0.0, pelvis_drop=-0.04)
+        for key in ("rot6d", "trans"):
+            self.assertTrue(torch.equal(result[key], motion[key]), f"{key} moved at zero strength")
+
+    @unittest.skipIf(BODY is None, NO_BODY)
+    def test_the_strength_scales_the_pelvis_drop(self):
+        motion = _stance()
+        half, half_report = contact.apply_contact_ik(motion, BODY, strength=0.5, pelvis_drop=-0.04)
+        full, full_report = contact.apply_contact_ik(motion, BODY, strength=1.0, pelvis_drop=-0.04)
+        sunk = [float((motion["trans"][..., 1] - out["trans"][..., 1]).mean()) for out in (half, full)]
+        self.assertAlmostEqual(sunk[0] / sunk[1], 0.5, places=6,
+                               msg=f"half a strength sank the root {sunk[0]:.4f} of {sunk[1]:.4f} m")
+        self.assertAlmostEqual(half_report["pelvis_drop_max_mm"], full_report["pelvis_drop_max_mm"] * 0.5,
+                               places=3)
 
 
 class FadeTest(unittest.TestCase):

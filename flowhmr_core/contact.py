@@ -323,7 +323,10 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
         ramp = weight[..., foot, None]
         for joint in chain:
             published[..., joint, :] = _mix(rot6d[..., joint, :], fixed[..., joint, :], ramp)
-    trans_out[..., 1] = trans_out[..., 1] - (drop - bias)
+    # Strength is the one number that says how much of the solve lands on the
+    # clip, and the root it sinks is part of the solve: at zero the motion has to
+    # come back as it went in, a negative pelvis_drop included.
+    trans_out[..., 1] = trans_out[..., 1] - (drop - bias) * float(strength)
 
     result = dict(motion)
     result["rot6d"] = published.to(dtype)
@@ -376,7 +379,7 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
         "bone_error_max_mm": round(bone, 6),
         "knee_flex_max_deg": round(flex, 3),
         "unreachable_frames": unreachable,
-        "pelvis_drop_max_mm": round(float((drop - bias).max()) * 1000.0, 3),
+        "pelvis_drop_max_mm": round(float((drop - bias).max()) * 1000.0 * float(strength), 3),
         "deskate_shift_max_mm": round(float((trans_out - trans)[..., [0, 2]].norm(dim=-1).max()) * 1000.0, 3),
         "root_accel_before": round(_root_accel(trans, fps), 4),
         "root_accel_after": round(_root_accel(trans_out, fps), 4),

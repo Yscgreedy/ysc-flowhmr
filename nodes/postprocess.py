@@ -621,6 +621,14 @@ def _join_pair(motion_a, motion_b, blend_frames, align_root, segment_policy, sea
     # ones that describe this join, so a stale copy must not survive the fold.
     for key in SEGMENT_KEYS:
         result.pop(key, None)
+    used = overlap if do_blend else 0
+    span_a, span_b = _declared_span(motion_a), _declared_span(motion_b)
+    if span_a is not None and span_b is not None and span_a[1] - span_b[0] == used:
+        # Keep the joined stretch so a third take or chained Concat reads the
+        # accumulated end frame instead of motion_a's stale source_span.
+        result["source_span"] = (span_a[0], span_b[1])
+    else:
+        result.pop("source_span", None)
     result["fps"] = motion_a.get("fps", 30.0)
     # The (B, T) ground track is walked only through motion_a's keys, so it
     # arrives at motion_a's length or not at all.  The dict looks the same

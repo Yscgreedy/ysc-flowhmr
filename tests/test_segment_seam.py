@@ -343,6 +343,18 @@ class TrimProvenanceTest(unittest.TestCase):
         joined, printed = _join(first, second, segment_policy="auto", seam_blend=12)
         self.assertEqual(joined["rot6d"].shape[1], 360 + 100 - 12)
         self.assertNotIn("share", printed)
+        self.assertNotIn("source_span", joined)
+
+    def test_a_three_take_join_reads_the_accumulated_span(self):
+        motion = _clip(150)
+        first = self._trim(motion, 0, 60)
+        second = self._trim(motion, 48, 60)   # shares 12 with first -> covers (0, 108)
+        third = self._trim(motion, 100, 50)   # shares 8 with second -> covers (0, 150)
+        joined = postprocess.FlowHMRMotionConcat.execute(
+            first, second, segments=3, motion_c=third, segment_policy="auto", seam_blend=12,
+        ).args[0]
+        self.assertEqual(joined["rot6d"].shape[1], 150)
+        self.assertEqual(tuple(joined["source_span"]), (0, 150))
 
 
 def _angle_to(first, second):

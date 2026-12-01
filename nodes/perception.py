@@ -299,7 +299,8 @@ def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offl
                                    offload=offload_after) as job:
                 event = worker_run(job, worker_jobs.progress(on_progress),
                                    cancel=worker_interrupted)
-            return worker_jobs.sam3d_result(event, sam3d.checkpoint)
+                # The job's directory goes away when this block ends: read it here.
+                return worker_jobs.sam3d_result(event, sam3d.checkpoint)
         except WorkerUnavailable as error:
             _worker_problem("sam3d tokens", error)
     sam3d.activate(device)
@@ -585,7 +586,8 @@ class FlowHMRVGGTCamera(io.ComfyNode):
                                       compact=compact, interval=interval, resolution=resolution,
                                       offload=offload_after) as job:
                     event = worker_run(job, cancel=worker_interrupted)
-                camera = worker_jobs.vggt_result(event)
+                    # The job's directory goes away when this block ends: read it here.
+                    camera = worker_jobs.vggt_result(event)
                 return io.NodeOutput(camera, vggt_adapter.camera_report(camera))
             except WorkerUnavailable as error:
                 _worker_problem("vggt camera", error)

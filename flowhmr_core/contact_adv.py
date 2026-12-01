@@ -205,7 +205,7 @@ def rolling_anchor(joints, contact, trans, fps, *, slack=ROLLING_SLACK, rate=ROL
     return torch.where(active.unsqueeze(-1), rolled, ankles), active
 
 
-def multi_level_contacts(joints, contact, fps, *, gap=LEVEL_GAP):
+def multi_level_contacts(joints, contact, fps, *, gap=LEVEL_GAP, floor=None):
     """Grade every foot frame as sole / ankle / toe, then merge the channels by priority.
 
     A foot has two contact points and they disagree at the ends of a step: the
@@ -228,11 +228,16 @@ def multi_level_contacts(joints, contact, fps, *, gap=LEVEL_GAP):
     dropout, not a foot in the air), plus a hole of up to 'gap' frames inside a
     run.  That is contact.py's morphological bridge, done per level rather than
     per channel, so a one frame dropout cannot cut a plant in two.
+
+    'floor' is the plane those frames are graded against, and it is the one the
+    caller gated the mask on: a fixed floor_height has to stay fixed here too, or
+    the geometry names a drop a second time against a plane nobody is standing on.
     """
     batch, frames = joints.shape[:2]
     points = joints.double()[..., list(C.FOOT_POINTS), :].reshape(batch, frames, 2, 2, 3)
     height = points[..., 1]
-    floor = C.floor_series(joints, None)
+    if floor is None:
+        floor = C.floor_series(joints, None)
     step = torch.zeros_like(points)
     step[:, 1:] = points[:, 1:] - points[:, :-1]
     if frames > 1:
@@ -303,7 +308,7 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
     mask = C.prune_segments(mask, prob, release)
     levels = None
     if "levels" in stages:
-        levels, mask = multi_level_contacts(joints, mask, fps, gap=gap)
+        levels, mask = multi_level_contacts(joints, mask, fps, gap=gap, floor=floor)
     slip_before = C._slip_cm(joints, mask, fps)
     shifted = trans
     if "root" in stages:

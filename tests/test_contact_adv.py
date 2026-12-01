@@ -350,6 +350,17 @@ class ContactLevels(unittest.TestCase):
         level, _ = adv.multi_level_contacts(joints[:, :6], mask, FPS, gap=1)
         self.assertEqual(int(level[0, 2, 0]), adv.LEVEL_NONE, "a two frame hole was closed by a gap of one")
 
+    def test_the_floor_it_is_given_is_the_one_it_grades_against(self):
+        joints, _ = skeleton()
+        mask = torch.ones(1, 3, 4, dtype=torch.bool)
+        near = adv.multi_level_contacts(joints[:, :3], mask, FPS, gap=0)[0]
+        self.assertGreater(int(near[0, 0, 0]), adv.LEVEL_NONE)
+        # A plane a metre under the feet says they are not standing on it, whatever
+        # the channels claim: the levels then read the plane the mask gated on.
+        far = adv.multi_level_contacts(joints[:, :3], mask, FPS, gap=0,
+                                       floor=torch.full((1, 3), -1.0))[0]
+        self.assertEqual(int(far.max()), adv.LEVEL_NONE)
+
     def test_the_priority_is_sole_then_toe_then_ankle(self):
         joints, _ = skeleton()
         mask = torch.zeros(1, 1, 4, dtype=torch.bool)

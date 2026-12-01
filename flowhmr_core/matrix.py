@@ -674,7 +674,8 @@ def tgm_quat_from_angle_axis(angle, axis, degree: bool = False):
     axis = axis / (axis.norm(p=2, dim=-1, keepdim=True).clamp(min=1e-4))
     xyz = axis * theta.sin()
     w = theta.cos()
-    return quat_normalize(torch.cat([w, xyz], dim=-1))
+    # quat_normalize reads the real part last, like every other helper here.
+    return quat_normalize(torch.cat([xyz, w], dim=-1))
 
 
 def quat_from_rotation_matrix(m):

@@ -240,6 +240,17 @@ class FeatureTimeBaseTest(unittest.TestCase):
         self.assertEqual(info["effective_fps"], 24.0)
         self.assertEqual(info["fps_basis"], "domain-shift")
 
+    def test_a_batched_camera_track_is_subsampled_on_its_own_axis(self):
+        # camera_R arrives as (1, T, 9) once a pass has batched it: the frames are
+        # the axis before the last one, never the batch axis in front of it.
+        model = _model()
+        source = _feature(90)
+        source["camera_R"] = source["camera_R"].unsqueeze(0)
+        result, info = model.timebase(source, source_fps=60.0)
+        self.assertEqual(tuple(result["camera_R"].shape), (1, 45, 9))
+        self.assertTrue(torch.equal(result["camera_R"], source["camera_R"][:, ::2]))
+        self.assertEqual((info["kept"], info["frames"]), (45, 90))
+
     def test_thirty_fps_conditioning_is_handed_over_untouched(self):
         model = _model()
         source = _feature(89)

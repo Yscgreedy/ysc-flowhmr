@@ -323,9 +323,11 @@ class FlowHMRModel:
         if index is not None:
             context = feature["feature"]
             camera = feature["camera_R"]
+            # camera_R arrives as (T, 9) from a loader and as (1, T, 9) once a pass
+            # has batched it; the frames are one axis in from the end either way.
             feature = {**feature,
                        "feature": context.index_select(context.dim() - 2, index.to(context.device)),
-                       "camera_R": camera.index_select(0, index.to(camera.device))}
+                       "camera_R": camera.index_select(camera.dim() - 2, index.to(camera.device))}
         return feature, {"source_fps": rate, "effective_fps": effective, "fps_basis": basis,
                          "frames": frames, "kept": int(index.numel()) if index is not None else frames,
                          "note": note}

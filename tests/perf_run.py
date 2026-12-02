@@ -1,13 +1,14 @@
 """One benchmark run, written to tests/perf/latest.json for the perf group.
 
     python tests/perf_run.py                   # 16 frames, bfloat16, 20 steps
-    python tests/perf_run.py --frames 89 --steps 20
+    python tests/perf_run.py --frames 89 --steps 20 --warmup 1
+    python tests/perf_run.py --frames-list 16,90,240,360 --warmup 1
 
-The chain is the FlowHMR network itself: load the checkpoint, sample the frames,
-decode to SMPL-H.  YOLOX, the SAM 3D tokens and SAM 2.1 are left out - each needs
-its own checkpoint and together they push one run past the five minute budget -
-so the number answers "did the network get slower", which is what the perf group
-compares run over run.  "excluded" in the file says what was not measured.
+The chain measures FlowHMR sampling and decode (compatible with gate.py's
+top-level `seconds` and `s_per_frame` history), plus per-stage timings for
+contact IK, sole leveling, GLB export and worker SharedMemory IPC.  YOLOX,
+SAM 3D tokens and SAM 2.1 remain excluded from the default gate run unless
+separately wired, because each requires its own checkpoint.
 
 A run that cannot start (no CUDA device, no checkpoint, no body model, not
 enough VRAM, the GPU lock held for ten minutes) writes the reason into the
@@ -31,6 +32,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import torch
 
 try:
@@ -44,6 +46,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
 LATEST = TESTS / "perf" / "latest.json"
 LOCK_WAIT = 600.0
+DEFAULT_TIERS = (16, 90, 240, 360)
 
 
 class Cannot(Exception):
@@ -130,15 +133,100 @@ def _feature(model, frames):
             "camera_R": torch.eye(3).reshape(1, 9).repeat(frames, 1).unsqueeze(0)}
 
 
-def _measure(frames, steps, precision, clip, models_root):
+def _parse_frames_list(raw):
+    values = []
+    for token in str(raw).split(","):
+        token = token.strip()
+        if not token:
+            continue
+        count = int(token)
+        if count <= 0:
+            raise ValueError(f"frame count must be positive, got {count}")
+        values.append(count)
+    if not values:
+        raise ValueError("--frames-list cannot be empty")
+    return values
+
+
+def _bench_worker_ipc(worker_payload, frames):
+    """Measure SharedMemory input staging round-trip on synthetic uint8 frames."""
+    sample = {"frames": np.zeros((frames, 256, 256, 3), dtype=np.uint8)}
+    started = time.perf_counter()
+    shm, descriptor, shapes = worker_payload.write_shm(sample)
+    try:
+        worker_payload.read_shm(descriptor, shapes)
+    finally:
+        worker_payload.close_shm(shm)
+    return round(time.perf_counter() - started, 4)
+
+
+def _measure_one(model, body, modules, frames, steps, precision, clip, warmup, load_s):
+    contact, sole, export, worker_payload = modules
+    feature = _feature(model, frames)
+    for _ in range(max(0, int(warmup))):
+        latent = model.sample(feature, steps=steps, seed=0)
+        model.to_smplh(model.decode_latent(latent), body)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+
+    t0 = time.perf_counter()
+    latent = model.sample(feature, steps=steps, seed=0)
+    torch.cuda.synchronize()
+    t1 = time.perf_counter()
+    motion = model.to_smplh(model.decode_latent(latent), body)
+    torch.cuda.synchronize()
+    t2 = time.perf_counter()
+    seconds = t2 - t0
+
+    motion_ik, _ = contact.apply_contact_ik(motion, body)
+    torch.cuda.synchronize()
+    t3 = time.perf_counter()
+    motion_sole, _ = sole.level_soles(motion_ik, body)
+    torch.cuda.synchronize()
+    t4 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="flowhmr-perf-glb-") as tmp:
+        export.save_glb(motion_sole, body, Path(tmp) / "bench.glb", fps=30.0)
+    t5 = time.perf_counter()
+    ipc_s = _bench_worker_ipc(worker_payload, frames)
+
+    return {
+        "frames": frames,
+        "steps": steps,
+        "precision": precision,
+        "clip": clip,
+        "warmup": int(warmup),
+        "seconds": round(seconds, 3),
+        "s_per_frame": round(seconds / frames, 4),
+        "load_s": round(load_s, 3),
+        "stages": {
+            "sample_s": round(t1 - t0, 4),
+            "decode_s": round(t2 - t1, 4),
+            "contact_s": round(t3 - t2, 4),
+            "sole_s": round(t4 - t3, 4),
+            "glb_s": round(t5 - t4, 4),
+            "worker_ipc_shm_s": ipc_s,
+        },
+        "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 1024 ** 3, 3),
+        "peak_rss_gb": None if _peak_rss_gb() is None else round(_peak_rss_gb(), 3),
+    }
+
+
+def _measure(frame_counts, steps, precision, clip, models_root, warmup=1):
     if not torch.cuda.is_available() or not torch.cuda.device_count():
         raise Cannot("no CUDA device")
     if models_root is None:
         raise Cannot("no models folder: pass --models-root, set FLOWHMR_MODELS_ROOT,"
                      " or install the plugin under ComfyUI")
     os.environ["FLOWHMR_MODELS_ROOT"] = str(models_root)
-    pipeline, paths, smpl = _plugin("flowhmr_core.motion_pipeline", "flowhmr_core.paths",
-                                    "flowhmr_core.smpl")
+    pipeline, paths, smpl, contact, sole, export, worker_payload = _plugin(
+        "flowhmr_core.motion_pipeline",
+        "flowhmr_core.paths",
+        "flowhmr_core.smpl",
+        "flowhmr_core.contact",
+        "flowhmr_core.sole",
+        "flowhmr_core.export",
+        "flowhmr_core.worker.payload",
+    )
     checkpoint = paths.find_file(paths.FLOWHMR_CKPT, (paths.FOLDER_FLOWHMR,))
     if checkpoint is None:
         raise Cannot(f"no {paths.FLOWHMR_CKPT} under models/{paths.FOLDER_FLOWHMR}")
@@ -153,30 +241,29 @@ def _measure(frames, steps, precision, clip, models_root):
                                 device="cuda", dtype=dtype)
     body = smpl.load_body(body_path, device="cuda", variant=variant)
     load_s = time.perf_counter() - started
-    feature = _feature(model, frames)
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    started = time.perf_counter()
-    latent = model.sample(feature, steps=steps, seed=0)
-    model.to_smplh(model.decode_latent(latent), body)
-    torch.cuda.synchronize()
-    seconds = time.perf_counter() - started
-    return {"frames": frames, "steps": steps, "precision": precision, "clip": clip,
-            "seconds": round(seconds, 3), "s_per_frame": round(seconds / frames, 4),
-            "load_s": round(load_s, 3),
-            "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 1024 ** 3, 3),
-            "peak_rss_gb": None if _peak_rss_gb() is None else round(_peak_rss_gb(), 3)}
+
+    modules = (contact, sole, export, worker_payload)
+    runs = [_measure_one(model, body, modules, count, steps, precision, clip, warmup, load_s)
+            for count in frame_counts]
+    result = dict(runs[0])
+    if len(runs) > 1:
+        result["suite"] = runs
+    return result
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="One benchmark run for tests/perf/latest.json.")
     parser.add_argument("--frames", type=int, default=16, help="frames to sample (default 16)")
+    parser.add_argument("--frames-list", default="",
+                        help="comma-separated frame tiers, e.g. 16,90,240,360 (overrides --frames)")
     parser.add_argument("--steps", type=int, default=20, help="sampling steps (default 20)")
+    parser.add_argument("--warmup", type=int, default=1, help="unmeasured warmup runs (default 1)")
     parser.add_argument("--precision", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--clip", default="synthetic/zeros", help="a name the comparison keys on")
     parser.add_argument("--models-root", metavar="PATH",
                         help="ComfyUI models folder (or FLOWHMR_MODELS_ROOT)")
     args = parser.parse_args(argv)
+    frame_counts = _parse_frames_list(args.frames_list) if args.frames_list else [args.frames]
     comfy_stub.install(ROOT)
     payload = {"at": datetime.now().isoformat(timespec="seconds"), "rev": _git_rev(),
                "chain": "flowhmr sample+decode",
@@ -188,8 +275,8 @@ def main(argv=None):
         payload["error"] = str(reason)
     else:
         try:
-            payload.update(_measure(args.frames, args.steps, args.precision, args.clip,
-                                    _models_root(args.models_root)))
+            payload.update(_measure(frame_counts, args.steps, args.precision, args.clip,
+                                    _models_root(args.models_root), warmup=args.warmup))
         except Cannot as reason:
             payload["error"] = str(reason)
         except torch.cuda.OutOfMemoryError as out_of_memory:

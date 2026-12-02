@@ -10,6 +10,7 @@ that any glTF viewer can open.
 import importlib.util
 import json
 import struct
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -68,6 +69,10 @@ NPZ_OPTIONAL_FIELDS = ("foot_contacts", "local_joints_positions", "smooth_root_p
 # the root path - and read_npz turns all three back, so the file is a view of the
 # motion and not a second one beside it.
 YAW_180 = np.asarray([-1.0, 1.0, -1.0], dtype=np.float32)
+
+# Top-4 skinning influences depend only on body.lbs_weights, which is static per
+# loaded SMPL-H body instance.
+_SKIN_CACHE = weakref.WeakKeyDictionary()
 
 
 def _yaw_matrix(device, dtype):
@@ -367,16 +372,30 @@ def _rest_vertices(body, shapes, scale):
 
 def _skin(body):
     """Four bone influences per vertex, renormalised, for JOINTS_0 / WEIGHTS_0."""
+    cached = _SKIN_CACHE.get(body)
+    if cached is not None:
+        return cached
     weights = body.lbs_weights.cpu().numpy()
     influence = min(4, weights.shape[1])
-    order = np.argsort(-weights, axis=1)[:, :influence]
+    if weights.shape[1] > influence:
+        part = np.argpartition(-weights, influence - 1, axis=1)[:, :influence]
+        vals = np.take_along_axis(weights, part, axis=1)
+        sub = np.argsort(-vals, axis=1, kind="stable")
+        order = np.take_along_axis(part, sub, axis=1)
+    else:
+        order = np.argsort(-weights, axis=1)[:, :influence]
     picked = np.take_along_axis(weights, order, axis=1)
     picked = picked / np.maximum(picked.sum(axis=1, keepdims=True), 1e-8)
     if influence < 4:
         pad = 4 - influence
         order = np.pad(order, ((0, 0), (0, pad)))
         picked = np.pad(picked, ((0, 0), (0, pad)))
-    return order.astype(np.uint16), picked.astype(np.float32)
+    result = (order.astype(np.uint16), picked.astype(np.float32))
+    try:
+        _SKIN_CACHE[body] = result
+    except TypeError:
+        pass
+    return result
 
 
 def save_glb(motion, body, path, fps=30.0, index=0, scale=1.0, rig="smplh"):
@@ -416,15 +435,20 @@ def save_glb(motion, body, path, fps=30.0, index=0, scale=1.0, rig="smplh"):
     influences, influence_weights = _skin(body)
 
     buffers, views, accessors = [], [], []
+    total_bytes = 0
 
     def add_accessor(array, component_type, accessor_type, min_max=False):
+        nonlocal total_bytes
         dtype = {5121: np.uint8, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}[component_type]
         data = np.ascontiguousarray(array, dtype=dtype)
-        pad = (-sum(len(chunk) for chunk in buffers)) % 4
+        pad = (-total_bytes) % 4
         if pad:
             buffers.append(b"\x00" * pad)
-        offset = sum(len(chunk) for chunk in buffers)
-        buffers.append(data.tobytes())
+            total_bytes += pad
+        offset = total_bytes
+        raw = data.tobytes()
+        buffers.append(raw)
+        total_bytes += len(raw)
         views.append({"buffer": 0, "byteOffset": offset, "byteLength": data.nbytes})
         accessor = {"bufferView": len(views) - 1, "componentType": component_type,
                     "count": int(data.shape[0]) if data.ndim else 1, "type": accessor_type}

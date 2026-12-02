@@ -13,6 +13,7 @@ upstream _keep_contact_timing does.
 """
 
 import math
+import weakref
 
 import torch
 
@@ -30,6 +31,10 @@ PROBE_POOL = 48  # plantar candidates kept per patch
 PROBE_COUNT = 24  # vertices averaged into one probe point
 REFERENCE_STRENGTH = 0.6  # strength at which the leveling target is reached exactly
 
+# Probe vertex indices depend only on the static rest template and LBS weights of
+# a body model, so caching them per body instance avoids re-sorting on every clip.
+_FOOT_POOLS_CACHE = weakref.WeakKeyDictionary()
+
 
 def _foot_pools(body):
     """Heel and forefoot probe patches, plus the whole foot, per foot.
@@ -39,6 +44,10 @@ def _foot_pools(body):
     two joints is nearer, which separates the heel from the ball of the foot
     without depending on how the rest pose happens to be oriented.
     """
+    device = body.v_template.device
+    cached = _FOOT_POOLS_CACHE.get(body)
+    if cached is not None and cached[0] == device:
+        return cached[1]
     rest = body.j_template
     template = body.v_template
     weights = body.lbs_weights
@@ -53,6 +62,10 @@ def _foot_pools(body):
             # Only the plantar side ever touches down, so keep the lowest ones.
             patches.append(ids[template[ids, 1].argsort()][:PROBE_POOL])
         pools.append((patches[0], patches[1], foot))
+    try:
+        _FOOT_POOLS_CACHE[body] = (device, pools)
+    except TypeError:
+        pass
     return pools
 
 
@@ -130,6 +143,19 @@ def _world(body, local, roots):
     """World rotations for a flat stack of local rotations."""
     _, world = K.forward_kinematics(body.j_template.to(local.dtype), roots, local, body.parents)
     return world
+
+
+def _update_ankle_world(world, rot6d_flat):
+    """Update only ankle world rotations from their unchanged knee parents.
+
+    level_soles modifies only the two ankle joints (7, 8), so every ancestor
+    keeps its initial world rotation and a full 52-joint FK is unnecessary.
+    """
+    updated = world.clone()
+    for foot, ankle in enumerate(ANKLES):
+        knee = K.LEGS[foot][1]
+        updated[:, ankle] = world[:, knee] @ rot6d_to_rotation_matrix(rot6d_flat[:, ankle])
+    return updated
 
 
 def _sole_frame(heel, fore, world, ankle):
@@ -249,7 +275,7 @@ def level_soles(motion, body, strength=0.6, max_residual_deg=6.0, guard=True):
 
     boost = 0.0 if strength <= REFERENCE_STRENGTH else (strength - REFERENCE_STRENGTH) / (1.0 - REFERENCE_STRENGTH)
     if boost > 0 and active.numel():
-        world_kept = _world(body, rot6d_to_rotation_matrix(kept.reshape(-1, joints, 6)), roots)
+        world_kept = _update_ankle_world(world, kept.reshape(-1, joints, 6))
         residual = 0.85 * boost * ramp
         kept = _residual(kept.reshape(-1, joints, 6), post_heel.reshape(-1, 2, 3), post_fore.reshape(-1, 2, 3),
                          world_kept, residual.reshape(-1, 2), max_residual_deg).reshape(batch, frames, joints, 6)
@@ -283,7 +309,7 @@ def level_soles(motion, body, strength=0.6, max_residual_deg=6.0, guard=True):
     correction = torch.zeros(batch * frames, 2, dtype=torch.float64, device=rotations.device)
     tilt_before = torch.zeros_like(correction)
     tilt_after = torch.zeros_like(correction)
-    world_final = _world(body, rot6d_to_rotation_matrix(kept.reshape(-1, joints, 6)), roots)
+    world_final = _update_ankle_world(world, kept.reshape(-1, joints, 6))
     heel_flat, fore_flat = post_heel.reshape(-1, 2, 3), post_fore.reshape(-1, 2, 3)
     up = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64, device=rotations.device)
     for foot, ankle in enumerate(ANKLES):

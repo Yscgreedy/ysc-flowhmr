@@ -117,16 +117,22 @@ def sole_ground(body, motion, contact, chunk=48):
 
 
 def _series_track(heights, slow, window):
-    """Follow a support plane through time from per-frame candidates and samples."""
-    batch, frames = heights.shape[:2]
-    track = torch.empty((batch, frames), dtype=torch.float64, device=heights.device)
+    """Follow a support plane through time from per-frame candidates and samples.
+
+    Runs on CPU NumPy in a single transfer: the series is T x 4 scalars, and
+    running hundreds of per-frame quantiles and TV steps on CUDA spends its time
+    in kernel launch and host syncs rather than arithmetic.
+    """
+    heights_np = heights.detach().cpu().numpy().astype(np.float64, copy=False)
+    slow_np = slow.detach().cpu().numpy().astype(bool, copy=False)
+    batch, frames = heights_np.shape[:2]
+    track = np.empty((batch, frames), dtype=np.float64)
     for item in range(batch):
-        track[item] = _floor_track(heights[item], slow[item], window)
-    padded = F.pad(track.unsqueeze(1), (1, 1), mode="replicate")
-    track = F.avg_pool1d(padded, kernel_size=3, stride=1).squeeze(1)
-    for item in range(batch):
-        track[item] = _tv1d_denoise_l2(track[item], TV_LAMBDA, TV_ITERATIONS)
-    return track
+        series = _floor_track_np(heights_np[item], slow_np[item], window)
+        padded = np.pad(series, (1, 1), mode="edge")
+        smoothed = (padded[:-2] + padded[1:-1] + padded[2:]) / 3.0
+        track[item] = _tv1d_denoise_l2_np(smoothed, TV_LAMBDA, TV_ITERATIONS)
+    return torch.from_numpy(track).to(dtype=torch.float64, device=heights.device)
 
 
 def floor_series(joints, contact=None, fps=30.0):
@@ -438,15 +444,21 @@ def format_report(report):
 
 
 def _hysteresis(prob, on=CONTACT_ON, off=CONTACT_OFF):
-    """Two thresholds: a noisy probability cannot chatter on one of them."""
-    batch, frames = prob.shape[:2]
-    contact = torch.zeros(prob.shape, dtype=torch.bool, device=prob.device)
-    state = torch.zeros((batch, 4), dtype=torch.bool, device=prob.device)
+    """Two thresholds: a noisy probability cannot chatter on one of them.
+
+    Runs on CPU NumPy in one transfer instead of issuing per-frame tiny kernels
+    on CUDA.
+    """
+    values = prob.detach().cpu().numpy()
+    batch, frames, channels = values.shape
+    contact = np.zeros((batch, frames, channels), dtype=bool)
+    state = np.zeros((batch, channels), dtype=bool)
     for frame in range(frames):
-        state = torch.where(prob[:, frame] > on, torch.ones_like(state), state)
-        state = torch.where(prob[:, frame] < off, torch.zeros_like(state), state)
+        row = values[:, frame]
+        state |= row > on
+        state &= ~(row < off)
         contact[:, frame] = state
-    return contact
+    return torch.from_numpy(contact).to(device=prob.device)
 
 
 def _morph(contact, gate, min_len, max_gap):
@@ -458,22 +470,24 @@ def _morph(contact, gate, min_len, max_gap):
     dropout worth closing; one frame it rejects is the foot in the air, and
     bridging it would pin a swing frame to the ground.
     """
-    batch, frames, channels = contact.shape
-    result = torch.zeros_like(contact)
+    contact_np = contact.detach().cpu().numpy()
+    gate_np = gate.detach().cpu().numpy()
+    batch, frames, channels = contact_np.shape
+    result = np.zeros((batch, frames, channels), dtype=bool)
     for item in range(batch):
         for channel in range(channels):
-            held = [(start, end) for start, end in _runs(contact[item, :, channel])
+            held = [(start, end) for start, end in _runs_seq(contact_np[item, :, channel].tolist())
                     if end - start >= min_len]
             merged = []
             for start, end in held:
                 if (merged and start - merged[-1][1] <= max_gap
-                        and bool(gate[item, merged[-1][1]:start, channel].all())):
+                        and bool(gate_np[item, merged[-1][1]:start, channel].all())):
                     merged[-1] = (merged[-1][0], end)
                 else:
                     merged.append((start, end))
             for start, end in merged:
                 result[item, start:end, channel] = True
-    return result
+    return torch.from_numpy(result).to(device=contact.device)
 
 
 def _fade(active, fade):
@@ -497,9 +511,8 @@ def _frames(seconds, fps):
     return max(1, int(round(float(seconds) * float(fps))))
 
 
-def _runs(flags):
-    """(start, end) of every True run, end exclusive."""
-    values = flags.detach().cpu().tolist()
+def _runs_seq(values):
+    """(start, end) of every truthy run in a Python sequence, end exclusive."""
     runs, start = [], None
     for index, value in enumerate(values):
         if value and start is None:
@@ -512,50 +525,74 @@ def _runs(flags):
     return runs
 
 
-def _floor_track(heights, slow, window_frames):
-    """Ground candidate per frame from the slow samples of one clip."""
+def _runs(flags):
+    """(start, end) of every True run, end exclusive."""
+    return _runs_seq(flags.detach().cpu().tolist())
+
+
+def _floor_track_np(heights, slow, window_frames):
+    """Ground candidate per frame from the slow samples of one clip (CPU NumPy)."""
     frames = heights.shape[0]
-    track = torch.empty(frames, dtype=heights.dtype, device=heights.device)
+    track = np.empty(frames, dtype=np.float64)
     for frame in range(frames):
-        if bool(slow[frame].any()):
-            track[frame] = torch.quantile(heights[frame][slow[frame]], 0.2)
+        mask = slow[frame]
+        if mask.any():
+            track[frame] = np.quantile(heights[frame][mask], 0.2)
             continue
-        window = slice(max(0, frame - window_frames), min(frames, frame + 1))
-        block = slow[window]
-        if bool(block.any()):
-            track[frame] = torch.quantile(heights[window][block], 0.2)
+        start = max(0, frame - window_frames)
+        block = slow[start:frame + 1]
+        if block.any():
+            track[frame] = np.quantile(heights[start:frame + 1][block], 0.2)
         elif frame > 0:
             track[frame] = track[frame - 1]
         else:
-            track[frame] = torch.quantile(heights[frame], 0.1)
+            track[frame] = np.quantile(heights[frame], 0.1)
     return track
 
 
-def _tv1d_denoise_l2(signal, lam=TV_LAMBDA, iterations=TV_ITERATIONS):
-    """1D total-variation denoise (Chambolle-Pock), the upstream estimator.
+def _floor_track(heights, slow, window_frames):
+    """Ground candidate per frame from the slow samples of one clip."""
+    track = _floor_track_np(
+        heights.detach().cpu().numpy().astype(np.float64, copy=False),
+        slow.detach().cpu().numpy().astype(bool, copy=False),
+        window_frames,
+    )
+    return torch.from_numpy(track).to(dtype=heights.dtype, device=heights.device)
+
+
+def _tv1d_denoise_l2_np(signal, lam=TV_LAMBDA, iterations=TV_ITERATIONS):
+    """1D total-variation denoise (Chambolle-Pock) on CPU NumPy.
 
     The primal step subtracts the dual divergence; adding it turns the iteration
     into a descent on the wrong side and the answer oscillates by 2*lambda, which
     is invisible on a long ground track and ruinous on a 48 frame one.
     """
+    signal = np.asarray(signal, dtype=np.float64)
     length = signal.shape[0]
     if length <= 1:
-        return signal.clone()
-    x = signal.clone()
-    previous = x.clone()
-    p = torch.zeros(length - 1, dtype=signal.dtype, device=signal.device)
+        return signal.copy()
+    x = signal.copy()
+    previous = x.copy()
+    p = np.zeros(length - 1, dtype=np.float64)
+    divergence = np.empty(length, dtype=np.float64)
     tau, sigma, theta = 0.5, 0.5, 1.0
+    inv_denom = 1.0 / (1.0 + tau)
     for _ in range(iterations):
-        p = (p + sigma * (previous[1:] - previous[:-1])).clamp(-lam, lam)
-        divergence = torch.zeros_like(x)
+        np.clip(p + sigma * (previous[1:] - previous[:-1]), -lam, lam, out=p)
         divergence[0] = -p[0]
         if length > 2:
             divergence[1:-1] = p[:-1] - p[1:]
         divergence[-1] = p[-1]
-        current = x
-        x = (x - tau * divergence + tau * signal) / (1.0 + tau)
-        previous = x + theta * (x - current)
+        nxt = (x - tau * divergence + tau * signal) * inv_denom
+        previous = nxt + theta * (nxt - x)
+        x = nxt
     return x
+
+
+def _tv1d_denoise_l2(signal, lam=TV_LAMBDA, iterations=TV_ITERATIONS):
+    """1D total-variation denoise (Chambolle-Pock), the upstream estimator."""
+    denoised = _tv1d_denoise_l2_np(signal.detach().cpu().numpy(), lam=lam, iterations=iterations)
+    return torch.from_numpy(denoised).to(dtype=signal.dtype, device=signal.device)
 
 
 def _envelope(need, fps, cap):

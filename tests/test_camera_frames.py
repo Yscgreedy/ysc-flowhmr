@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from flowhmr_core import vram, vggt_adapter
-from flowhmr_core.worker import jobs, runner
+from flowhmr_core.worker import jobs, payload, runner
 
 import camera_stub
 
@@ -140,7 +140,7 @@ class Job(unittest.TestCase):
         frames = self._frames(200)
         for budget in vggt_adapter.CAMERA_FRAME_BUDGETS:
             with jobs.vggt(frames, "src", "ckpt", "cpu", interval=1, budget=budget) as job:
-                arrays = np.load(job["inputs"]["path"])
+                arrays = payload.read_inputs(job["inputs"])
                 picks = arrays["frame_index"].tolist()
             self.assertEqual(picks, old_picks(200, 1, budget), f"budget {budget}")
             self.assertLessEqual(len(picks), budget + 1, "no rung reads more than its budget")

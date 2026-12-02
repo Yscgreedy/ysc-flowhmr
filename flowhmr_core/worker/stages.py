@@ -7,9 +7,9 @@ below is the whole of that residency: the first job of a process loads, later
 jobs reuse, and the process exits after its idle timeout (child.py) taking the
 weights with it.
 
-A job carries paths, never arrays (payload.py), so a stage reads its inputs from
-one npz and writes its result to another.  Only the arrays their in-process
-counterparts return cross back.
+A job carries descriptors, never raw arrays (payload.py), so a stage reads its
+inputs from SharedMemory or an npz and writes its result atomically.  Only the
+arrays their in-process counterparts return cross back.
 
 Contract: docs/contracts/worker.md.
 """
@@ -71,7 +71,7 @@ def _vggt(spec):
 @runner.stage(runner.SAM3D_TOKENS)
 def sam3d_tokens(job, emit, cancel):
     """SAM 3D Body tokens for one clip: the pass the node layer used to run itself."""
-    arrays = payload.read(job["inputs"]["path"], job["inputs"]["arrays"])
+    arrays = payload.read_inputs(job["inputs"])
     frames = arrays["frames"]
     model, load = _sam3d(job["model"])
     emit(protocol.PROGRESS, step=0, total=len(frames), message="sam3d tokens",
@@ -99,7 +99,7 @@ def sam3d_tokens(job, emit, cancel):
 @runner.stage(runner.VGGT_CAMERA)
 def vggt_camera(job, emit, cancel):
     """One camera estimate, from the frames to the four tensors the node reads."""
-    arrays = payload.read(job["inputs"]["path"], job["inputs"]["arrays"])
+    arrays = payload.read_inputs(job["inputs"])
     cancel.check()
     model, load = _vggt(job["model"])
     emit(protocol.PROGRESS, step=0, total=1, message="vggt camera",

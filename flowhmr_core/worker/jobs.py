@@ -1,8 +1,10 @@
 """What one job is: the arrays a stage reads, and where it writes its result.
 
 A job is JSON (docs/contracts/worker.md), so frames, boxes and intrinsics cross
-as one npz beside it.  Each builder is a context manager: the directory it made
-is removed on the way out, so a cancelled or failed job leaves no clip on disk.
+via SharedMemory when available and fall back to one npz beside it.  Each
+builder is a context manager: the directory and any shared-memory segment it
+made are removed on the way out, so a cancelled or failed job leaves nothing
+behind.
 
 The two read-back functions are the parent's half of the boundary.  They check
 what came back against the shapes the result event declared - and, for the token
@@ -28,7 +30,7 @@ WORKER_DIRECTORY = "flowhmr-worker-"
 
 @contextlib.contextmanager
 def sam3d(handle, frames, boxes, camera, hand_stride=1, offload=False, device=None):
-    """A token job for one clip, with its frames written out for the child.
+    """A token job for one clip, with its frames staged for the child.
 
     'handle' is the loaded SAM 3D Body the node holds: the child needs the same
     weights and target device, not the object.  The caller evicts that copy first
@@ -74,12 +76,24 @@ def vggt(frames, source, checkpoint, device, compact=True, interval=1, budget=No
 
 @contextlib.contextmanager
 def _directory(arrays):
-    """One job plus the directory holding its inputs; removed on the way out."""
+    """One job plus its output directory and input payload; cleaned up on exit."""
     directory = tempfile.mkdtemp(prefix=WORKER_DIRECTORY)
+    shm = None
     try:
-        path, shapes = payload.write(directory, "inputs", arrays)
-        yield {"inputs": {"path": path, "arrays": shapes}, "output": {"dir": directory}}
+        inputs = None
+        if payload.shm_enabled():
+            try:
+                shm, descriptor, shapes = payload.write_shm(arrays)
+                inputs = {"shm": descriptor, "arrays": shapes}
+            except (OSError, ValueError):
+                payload.close_shm(shm)
+                shm = None
+        if inputs is None:
+            path, shapes = payload.write(directory, "inputs", arrays)
+            inputs = {"path": path, "arrays": shapes}
+        yield {"inputs": inputs, "output": {"dir": directory}}
     finally:
+        payload.close_shm(shm)
         shutil.rmtree(directory, ignore_errors=True)
 
 

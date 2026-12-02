@@ -73,7 +73,7 @@ class Ladder(unittest.TestCase):
         self.written = []
 
         def worker_run(job, cancel=None):
-            arrays = np.load(job["inputs"]["path"])
+            arrays = payload.read_inputs(job["inputs"])
             budget = int(job["budget"])
             self.written.append((budget, arrays["frame_index"].tolist()))
             answer = answers[budget]

@@ -158,13 +158,14 @@ def _locate_weights(checkpoint, target_keys):
 class FlowHMRModel:
     """Loaded MMDiT plus the motion statistics it decodes with."""
 
-    def __init__(self, network, stats, config, checkpoint_path, dtype, device):
+    def __init__(self, network, stats, config, checkpoint_path, dtype, device, compiled=False):
         self.network = network
         self.stats = stats
         self.config = config
         self.checkpoint_path = str(checkpoint_path)
         self.dtype = dtype
         self.device = device
+        self.compiled = bool(compiled)
         self.validation_steps = int(config["train_pipeline_args"]["infer_noise_scheduler_cfg"]["validation_steps"])
         self.fps = float(config["train_pipeline_args"].get("fps", 30.0))
         self.pred_type = config["train_pipeline_args"].get("pred_type", "x1")
@@ -250,12 +251,18 @@ class FlowHMRModel:
         grid = torch.linspace(0, 1, steps + 1, device=self.device, dtype=torch.float32)
         t_eps = 1.0 / steps
 
+        # Unwrap torch.compile OptimizedModule when present so invariant
+        # conditioning + attention masks/plans are built once outside the ODE loop.
+        orig_network = getattr(self.network, "_orig_mod", self.network)
+        prepared = None
+
         def velocity(t, value):
             # A multi-stage solver evaluates past the last grid point; the x1 form
             # divides by (1 - t), so the evaluation time stops one step short of 1.
             t = t.clamp(max=1.0 - t_eps)
             x_input = torch.cat([value, value], dim=0) if do_cfg else value
             # The state stays float32; only the forward pass pays for the half precision.
+            forward_kwargs = {"prepared_conditioning": prepared} if prepared is not None else {}
             pred = self.network(
                 x=x_input.to(dtype),
                 ctxt_input=ctxt,
@@ -263,6 +270,7 @@ class FlowHMRModel:
                 timesteps=t.expand(x_input.shape[0]).to(dtype),
                 x_mask_temporal=mask,
                 ctxt_mask_temporal=mask,
+                **forward_kwargs,
             ).float()
             if self.pred_type == "velocity":
                 out = pred
@@ -280,6 +288,16 @@ class FlowHMRModel:
         # Steps run over a 460M parameter net: keeping the graph would cost more
         # memory than the weights themselves.
         with torch.inference_mode():
+            if hasattr(orig_network, "prepare_conditioning"):
+                prepared = orig_network.prepare_conditioning(
+                    bsz=ctxt["feature"].shape[0],
+                    motion_len=frames,
+                    ctxt_input=ctxt,
+                    vtxt_input=vtxt,
+                    x_mask_temporal=mask,
+                    ctxt_mask_temporal=mask,
+                    dtype=dtype,
+                )
             for index in range(steps):
                 t, dt = grid[index], grid[index + 1] - grid[index]
                 if solver == "euler":
@@ -445,7 +463,8 @@ def load_motion_stats(path):
     return stats
 
 
-def load_model(checkpoint_path, config_path=None, stats_path=None, device="cpu", dtype=torch.float32):
+def load_model(checkpoint_path, config_path=None, stats_path=None, device="cpu", dtype=torch.float32,
+               compile_model=False):
     """Build the MMDiT, load the checkpoint, and attach the motion codec."""
     config = validate_config(load_config(config_path))
     network = load_object(config["network_module"], config["network_module_args"])
@@ -470,9 +489,14 @@ def load_model(checkpoint_path, config_path=None, stats_path=None, device="cpu",
 
     network.eval()
     network.to(device=device, dtype=dtype)
+    if compile_model:
+        if not hasattr(torch, "compile"):
+            raise RuntimeError("torch.compile is not available in this PyTorch build")
+        network = torch.compile(network, mode="reduce-overhead", dynamic=True)
     stats = load_motion_stats(stats_path or _default_stats_path())
     stats = {key: (mean.to(device), std.to(device)) for key, (mean, std) in stats.items()}
-    return FlowHMRModel(network, stats, config, checkpoint_path, dtype, torch.device(device))
+    return FlowHMRModel(network, stats, config, checkpoint_path, dtype, torch.device(device),
+                        compiled=bool(compile_model))
 
 
 def _default_stats_path():

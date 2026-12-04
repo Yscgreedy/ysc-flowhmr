@@ -16,7 +16,7 @@ from scipy.ndimage import gaussian_filter1d
 from . import kinematics as K
 from .geometry import rot6d_to_rotation_matrix, rotation_matrix_to_rot6d
 from .lbs_function import blend_shapes
-from .motionops import DERIVED_KEYS, TRANS_HINT, blend_rot6d, require_keys, smoothstep
+from .motionops import DERIVED_KEYS, TRANS_HINT, blend_rot6d, require_keys
 
 # foot_contacts order is left ankle / left toe / right ankle / right toe.
 FOOT_POINTS = (7, 10, 8, 11)
@@ -317,23 +317,13 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
     # A frame with nothing planted, a disabled plant or a zero strength must come
     # back bit for bit, so only the frames the solver actually published are cut.
     solved_frames = active.any(dim=-1) if plant and float(strength) > 0.0 else torch.zeros_like(active[..., 0])
-    published = rot6d.clone()
     fixed = rotation_matrix_to_rot6d(solved.reshape(batch, frames, 52, 3, 3)).to(dtype)
     if 0.0 < float(strength) < 1.0:
         fixed = blend_rot6d(rot6d, fixed, float(strength))
-    # A plant is entered and left over a smoothstep instead of being switched on
-    # in one frame: at the ends of a step the solved leg and the predicted one are
-    # a leg's width apart, and switching there is a one frame jolt.  The middle of
-    # a plant stays a hard lock, so a plant long enough to have one keeps the pose
-    # the solver produced, bit for bit; one leg at a time, because a leg that was
-    # never solved keeps the input bits instead of a round trip through matrices.
-    weight = _fade(active, max(1, round(FADE_SECONDS * fps)))
-    for foot, chain in enumerate(K.LEGS):
-        if not bool(solved_frames.any()) or not bool(active[..., foot].any()):
-            continue
-        ramp = weight[..., foot, None]
-        for joint in chain:
-            published[..., joint, :] = _mix(rot6d[..., joint, :], fixed[..., joint, :], ramp)
+    # Planted frames stay hard-locked so the foot does not slide inside a plant or
+    # at the end of the clip; the boundary correction decays over the adjacent
+    # swing frames after a plant ends instead of snapping in one frame.
+    published = publish_legs(rot6d, fixed, active, max(1, round(FADE_SECONDS * fps))) if bool(solved_frames.any()) else rot6d.clone()
     # Strength is the one number that says how much of the solve lands on the
     # clip, and the root it sinks is part of the solve: at zero the motion has to
     # come back as it went in, a negative pelvis_drop included.
@@ -490,20 +480,48 @@ def _morph(contact, gate, min_len, max_gap):
     return torch.from_numpy(result).to(device=contact.device)
 
 
-def _fade(active, fade):
-    """(B,T,F) weight per plant: a smoothstep at both ends, one in between, zero outside."""
-    weight = torch.zeros(active.shape, dtype=torch.float64, device=active.device)
-    for item in range(active.shape[0]):
-        for foot in range(active.shape[-1]):
-            for start, end in _runs(active[item, :, foot]):
-                weight[item, start:end, foot] = smoothstep(end - start, fade)
-    return weight
+def publish_legs(rot6d, fixed, active, fade):
+    """Publish solved leg chains on planted frames and decay exits into swing frames.
 
-
-def _mix(predicted, solved, weight):
-    """Solved inside a plant, predicted outside it, a shortest-arc blend across the ramp."""
-    mixed = blend_rot6d(predicted, solved, weight.to(predicted.dtype))
-    return torch.where(weight >= 1.0, solved, torch.where(weight <= 0.0, predicted, mixed))
+    Planted frames keep `fixed` bit for bit so fading never injects slide while a
+    foot is on the ground (or at the clip end where the plant never lifted).
+    After an internal plant ends at `end < frames`, the boundary correction delta
+    decays over up to `fade` unplanted frames via smoothstep; unplanted frames
+    whose boundary delta is identity or outside the fade window keep `rot6d`
+    bit for bit.
+    """
+    published = rot6d.clone()
+    batch, frames = rot6d.shape[:2]
+    pred_m = rot6d_to_rotation_matrix(rot6d.double())
+    fix_m = rot6d_to_rotation_matrix(fixed.double())
+    eye = torch.eye(3, dtype=torch.float64, device=rot6d.device)
+    for foot, chain in enumerate(K.LEGS):
+        if not bool(active[..., foot].any()):
+            continue
+        for joint in chain:
+            published[..., joint, :] = torch.where(active[..., foot, None], fixed[..., joint, :],
+                                                   rot6d[..., joint, :])
+        if fade <= 0:
+            continue
+        for item in range(batch):
+            runs = _runs(active[item, :, foot])
+            for index, (_start, end) in enumerate(runs):
+                next_start = runs[index + 1][0] if index + 1 < len(runs) else frames
+                if end >= frames or end >= next_start:
+                    continue
+                span = min(int(fade), next_start - end)
+                step = torch.arange(1, span + 1, dtype=torch.float64, device=rot6d.device)
+                phase = (1.0 - step / (int(fade) + 1)).clamp(0.0, 1.0)
+                weight = (phase * phase * (3.0 - 2.0 * phase))[:, None].to(rot6d.dtype)
+                for joint in chain:
+                    delta = pred_m[item, end - 1, joint].transpose(-1, -2) @ fix_m[item, end - 1, joint]
+                    if (delta - eye).abs().max() < 1e-7:
+                        continue
+                    target_m = pred_m[item, end:end + span, joint] @ delta.unsqueeze(0)
+                    target_6d = rotation_matrix_to_rot6d(target_m).to(rot6d.dtype)
+                    published[item, end:end + span, joint] = blend_rot6d(
+                        published[item, end:end + span, joint], target_6d, weight)
+    return published
 
 
 def _frames(seconds, fps):

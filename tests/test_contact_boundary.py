@@ -188,47 +188,56 @@ class RateTest(unittest.TestCase):
 
 
 class FadeTest(unittest.TestCase):
-    """A plant is entered and left over a smoothstep instead of in one frame."""
+    """Planted frames stay locked; exits decay smoothly into the adjacent swing."""
 
-    def _plant(self, frames=20, runs=((4, 14),), fade=3):
-        active = torch.zeros(1, frames, 2, dtype=torch.bool)
-        for start, end in runs:
-            active[0, start:end, 0] = True
-        return active, contact._fade(active, fade)
+    def _pose(self, degrees, frames=20):
+        rot6d = torch.zeros(1, frames, 52, 6)
+        rot6d[..., 0] = 1.0
+        rot6d[..., 3] = 1.0
+        for joint in (1, 4, 7):
+            rot6d[:, :, joint] = _turn(degrees)
+        return rot6d
 
-    def test_the_weight_is_a_smoothstep_over_each_end(self):
-        _, weight = self._plant()
-        ramp = weight[0, 4:14, 0]
-        self.assertEqual(float(ramp[3]), 1.0)
-        self.assertEqual(float(ramp[6]), 1.0)
-        for left, right in ((0, 9), (1, 8), (2, 7), (3, 6)):
-            self.assertAlmostEqual(float(ramp[left]), float(ramp[right]), places=12)
-        self.assertGreater(float(ramp[1]), float(ramp[0]))
-        self.assertLess(float(ramp[0]), 0.5)
-        self.assertGreater(float(ramp[2]), 0.5)
+    def test_planted_frames_publish_the_solved_pose_bit_for_bit(self):
+        predicted = self._pose(0.0)
+        solved = self._pose(40.0)
+        active = torch.zeros(1, 20, 2, dtype=torch.bool)
+        active[0, 4:14, 0] = True
+        published = contact.publish_legs(predicted, solved, active, fade=3)
+        self.assertTrue(torch.equal(published[:, 4:14, 7], solved[:, 4:14, 7]),
+                        "a planted frame was faded off the anchor")
 
-    def test_a_frame_outside_every_plant_carries_no_weight(self):
-        _, weight = self._plant()
-        self.assertEqual(float(weight[0, :4, 0].abs().max()), 0.0)
-        self.assertEqual(float(weight[0, 14:, 0].abs().max()), 0.0)
-        self.assertEqual(float(weight[0, :, 1].abs().max()), 0.0)
+    def test_a_clip_end_plant_does_not_fade_out(self):
+        predicted = self._pose(0.0)
+        solved = self._pose(40.0)
+        active = torch.zeros(1, 20, 2, dtype=torch.bool)
+        active[0, 10:20, 0] = True
+        published = contact.publish_legs(predicted, solved, active, fade=3)
+        self.assertTrue(torch.equal(published[:, 10:20, 7], solved[:, 10:20, 7]),
+                        "a plant running to the clip end was faded out")
 
-    def test_a_locked_frame_publishes_the_solved_pose_bit_for_bit(self):
-        predicted, solved = _turn(0.0), _turn(40.0)
-        weight = torch.tensor([[[1.0]]])
-        self.assertTrue(torch.equal(contact._mix(predicted, solved, weight), solved))
+    def test_a_frame_outside_the_fade_window_keeps_the_prediction_bit_for_bit(self):
+        predicted = self._pose(0.0)
+        solved = self._pose(40.0)
+        active = torch.zeros(1, 20, 2, dtype=torch.bool)
+        active[0, 4:10, 0] = True
+        published = contact.publish_legs(predicted, solved, active, fade=3)
+        self.assertTrue(torch.equal(published[:, :4, 7], predicted[:, :4, 7]))
+        self.assertTrue(torch.equal(published[:, 13:, 7], predicted[:, 13:, 7]))
+        self.assertTrue(torch.equal(published[:, :, 8], predicted[:, :, 8]))
 
-    def test_a_frame_with_no_weight_publishes_the_prediction_bit_for_bit(self):
-        predicted, solved = _turn(0.0), _turn(40.0)
-        weight = torch.tensor([[[0.0]]])
-        self.assertTrue(torch.equal(contact._mix(predicted, solved, weight), predicted))
-
-    def test_the_ramp_is_a_rotation_between_the_two(self):
-        predicted, solved = _turn(0.0), _turn(40.0)
-        weight = torch.tensor([[[0.5]]])
-        mixed = contact._mix(predicted, solved, weight)
-        self.assertAlmostEqual(float(_angle(predicted, mixed)), 20.0, delta=0.2)
-        self.assertAlmostEqual(float(_angle(mixed, solved)), 20.0, delta=0.2)
+    def test_the_exit_decays_smoothly_across_the_adjacent_swing(self):
+        predicted = self._pose(0.0)
+        solved = self._pose(40.0)
+        active = torch.zeros(1, 20, 2, dtype=torch.bool)
+        active[0, 4:10, 0] = True
+        published = contact.publish_legs(predicted, solved, active, fade=3)
+        angles = [float(_angle(predicted[0, frame:frame + 1, 7], published[0, frame:frame + 1, 7]))
+                  for frame in range(10, 13)]
+        self.assertGreater(angles[0], 25.0)
+        self.assertGreater(angles[0], angles[1])
+        self.assertGreater(angles[1], angles[2])
+        self.assertGreater(angles[2], 1.0)
 
 
 if __name__ == "__main__":

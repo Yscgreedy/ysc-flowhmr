@@ -579,7 +579,8 @@
     "samples"
    ],
    [
-    "mode"
+    "mode",
+    "camera"
    ]
   ],
   "inputs": {
@@ -601,11 +602,11 @@
    "samples": [
     "INT",
     {
+     "tooltip": "Frames used to find the lowest point. 0 measures every frame, which costs one skinned pass per frame but leaves no unsampled frame below the floor. min and series always measure every frame.",
      "default": 24,
      "min": 0,
      "max": 720,
-     "step": 1,
-     "tooltip": "Frames used to find the lowest point. 0 measures every frame, which costs one skinned pass per frame but leaves no unsampled frame below the floor. min and series always measure every frame."
+     "step": 1
     }
    ],
    "mode": [
@@ -615,8 +616,14 @@
      "series"
     ],
     {
-     "default": "median",
-     "tooltip": "median: one constant from the lowest 5 cm of samples (upstream). min: one constant from the clip minimum, so nothing sinks. series: one shift per frame from the ground track Foot Contact IK wrote, so every frame lands on its own ground. Use series (or min) instead of hand-tuning target_height."
+     "tooltip": "median: one constant from the lowest 5 cm of samples (upstream). min: one constant from the clip minimum, so nothing sinks. series: one shift per frame from the ground track Foot Contact IK wrote, so every frame lands on its own ground. Use series (or min) instead of hand-tuning target_height.",
+     "default": "median"
+    }
+   ],
+   "camera": [
+    "FLOWHMR_CAMERA",
+    {
+     "tooltip": "Optional camera carrying GeoCalib gravity_R; levels tilted/pitched shots to Y-up before aligning the floor."
     }
    ]
   },
@@ -3349,7 +3356,8 @@
     "device"
    ],
    [
-    "offload_after"
+    "offload_after",
+    "gravity_align"
    ]
   ],
   "inputs": {
@@ -3359,9 +3367,8 @@
    "vggt_source": [
     "STRING",
     {
-     "default": "",
-     "multiline": false,
-     "tooltip": "Directory containing the vggt_omega package. Empty uses the bundled third_party/vggt-omega, then the old FlowHMR checkout."
+     "tooltip": "Directory containing the vggt_omega package. Empty uses the bundled third_party/vggt-omega, then the old FlowHMR checkout.",
+     "default": ""
     }
    ],
    "checkpoint": [
@@ -3372,11 +3379,11 @@
    "interval": [
     "INT",
     {
+     "tooltip": "Run VGGT every N frames. Long clips are sampled more coarsely to stay inside the camera memory budget.",
      "default": 1,
      "min": 1,
      "max": 32,
-     "step": 1,
-     "tooltip": "Run VGGT every N frames. Long clips are sampled more coarsely to stay inside the camera memory budget."
+     "step": 1
     }
    ],
    "resolution": [
@@ -3391,8 +3398,8 @@
    "compact": [
     "BOOLEAN",
     {
-     "default": true,
-     "tooltip": "Keep linear/conv layers in bfloat16 and stage the camera head; needed under ~10 GB."
+     "tooltip": "Keep linear/conv layers in bfloat16 and stage the camera head; needed under ~10 GB.",
+     "default": true
     }
    ],
    "device": [
@@ -3408,8 +3415,15 @@
    "offload_after": [
     "BOOLEAN",
     {
-     "default": false,
-     "tooltip": "Move VGGT-Omega weights back to CPU after estimation."
+     "tooltip": "Move VGGT-Omega weights back to CPU after estimation.",
+     "default": false
+    }
+   ],
+   "gravity_align": [
+    "BOOLEAN",
+    {
+     "tooltip": "Estimate camera roll/pitch via bundled GeoCalib and attach gravity_R to CAMERA for downstream floor/gravity alignment.",
+     "default": false
     }
    ]
   },
@@ -3713,6 +3727,78 @@
     {
      "default": "running",
      "tooltip": "running: the checkpoint's own BatchNorm statistics (correct and faster). batch: normalize per batch, only for mismatched checkpoints."
+    }
+   ]
+  },
+  "hidden": []
+ },
+ "FlowHMRGravityAlign": {
+  "display": "Motion Gravity Align",
+  "category": "YSC/FlowHMR/Postprocess",
+  "output_node": false,
+  "return_types": [
+   "FLOWHMR_MOTION",
+   "STRING"
+  ],
+  "return_names": [
+   "motion",
+   "report"
+  ],
+  "input_order": [
+   [
+    "motion"
+   ],
+   [
+    "camera",
+    "image",
+    "geocalib_source",
+    "checkpoint",
+    "device",
+    "offload_after"
+   ]
+  ],
+  "inputs": {
+   "motion": [
+    "FLOWHMR_MOTION"
+   ],
+   "camera": [
+    "FLOWHMR_CAMERA",
+    {
+     "tooltip": "Camera carrying gravity_R from VGGT Camera Estimate (with gravity_align enabled)."
+    }
+   ],
+   "image": [
+    "IMAGE",
+    {
+     "tooltip": "Source frames used to estimate gravity with GeoCalib when camera has no gravity_R."
+    }
+   ],
+   "geocalib_source": [
+    "STRING",
+    {
+     "tooltip": "Directory containing the geocalib package; empty uses bundled third_party/geocalib_inference.",
+     "default": ""
+    }
+   ],
+   "checkpoint": [
+    [
+     "geocalib/pinhole.tar"
+    ]
+   ],
+   "device": [
+    [
+     "auto",
+     "cuda",
+     "cpu"
+    ],
+    {
+     "default": "auto"
+    }
+   ],
+   "offload_after": [
+    "BOOLEAN",
+    {
+     "default": false
     }
    ]
   },

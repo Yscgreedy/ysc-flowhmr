@@ -9,6 +9,7 @@ import torch
 
 from comfy_api.latest import io
 
+from ..flowhmr_core import geocalib_adapter
 from ..flowhmr_core import paths as core_paths
 from ..flowhmr_core import sources
 from ..flowhmr_core import static_check
@@ -588,6 +589,8 @@ class FlowHMRVGGTCamera(io.ComfyNode):
                 io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
                 io.Boolean.Input("offload_after", default=False, optional=True,
                                  tooltip="Move VGGT-Omega weights back to CPU after estimation."),
+                io.Boolean.Input("gravity_align", default=False, optional=True,
+                                 tooltip="Estimate camera roll/pitch via bundled GeoCalib and attach gravity_R to CAMERA for downstream floor/gravity alignment."),
             ],
             outputs=[
                 CAMERA.Output("camera"),
@@ -596,19 +599,23 @@ class FlowHMRVGGTCamera(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, image, vggt_source, checkpoint, interval, resolution, compact, device, offload_after=False) -> io.NodeOutput:
+    def execute(cls, image, vggt_source, checkpoint, interval, resolution, compact, device,
+                offload_after=False, gravity_align=False) -> io.NodeOutput:
         source, _ = sources.require("vggt", vggt_source)
         target = _support.torch_device(device)
         path = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.VGGT_CKPT)
         path = _support.require(path, "VGGT-Omega checkpoint not found")
         key = ("vggt", source, os.path.abspath(path), str(target), compact)
+        views = _support.frames_view(image)
         if worker_enabled():
             held = _cache.get(key)
             if held is not None:
                 held.cpu()          # the child loads its own copy of 4.3 GB
             try:
-                camera = _camera_in_child(_support.frames_view(image), source, path, target,
+                camera = _camera_in_child(views, source, path, target,
                                           compact, interval, resolution, offload_after)
+                if gravity_align:
+                    _attach_gravity(camera, views, target, offload_after)
                 return io.NodeOutput(camera, vggt_adapter.camera_report(camera))
             except WorkerUnavailable as error:
                 _worker_problem("vggt camera", error)
@@ -617,7 +624,7 @@ class FlowHMRVGGTCamera(io.ComfyNode):
         model.activate(target)
         # The same pixels frames_view hands every other node, and the pass picks
         # its own samples here: with the clip in hand there is nothing to thin.
-        frames = _clip_pixels(_support.frames_view(image))
+        frames = _clip_pixels(views)
         try:
             camera = vggt_adapter.estimate_camera(model, frames, interval=interval,
                                                   image_resolution=resolution)
@@ -625,7 +632,28 @@ class FlowHMRVGGTCamera(io.ComfyNode):
             if offload_after:
                 model.cpu()
                 _support.free_memory()
+        if gravity_align:
+            _attach_gravity(camera, views, target, offload_after)
         return io.NodeOutput(camera, vggt_adapter.camera_report(camera))
+
+
+def _attach_gravity(camera, views, target, offload_after=False):
+    geo_source, _ = sources.require("geocalib", "")
+    geo_ckpt = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, None, core_paths.GEOCALIB_CKPT)
+    geo_ckpt = _support.require(geo_ckpt, f"GeoCalib checkpoint not found under models/{core_paths.FOLDER_PERCEPTION}")
+    geo_key = ("geocalib", geo_source, os.path.abspath(geo_ckpt), str(target))
+    geo_model = _cache.get(geo_key) or _cache.put(
+        geo_key, geocalib_adapter.load_geocalib(geo_source, geo_ckpt, device=target))
+    geo_model.activate(target)
+    try:
+        gravity = geocalib_adapter.estimate_gravity(geo_model, views)
+    finally:
+        if offload_after:
+            geo_model.cpu()
+            _support.free_memory()
+    camera["gravity_R"] = gravity["R_align"]
+    camera["roll_deg"] = gravity["roll_deg"]
+    camera["pitch_deg"] = gravity["pitch_deg"]
 
 
 class FlowHMRCameraFeature(io.ComfyNode):
@@ -739,8 +767,13 @@ class FlowHMRIntrinsics(io.ComfyNode):
         # A measured intrinsic is what the model conditions on; the image-based
         # fallbacks below only cover clips without a camera estimate.
         if camera is not None and camera.get("intrinsic") is not None:
-            intrinsic = torch.as_tensor(camera["intrinsic"], dtype=torch.float32).reshape(3, 3)
-            return io.NodeOutput(intrinsic.repeat(frames, 1, 1))
+            raw = torch.as_tensor(camera["intrinsic"], dtype=torch.float32)
+            if raw.ndim == 3:
+                if raw.shape[0] >= frames:
+                    return io.NodeOutput(raw[:frames])
+                pad = raw[-1:].repeat(frames - raw.shape[0], 1, 1)
+                return io.NodeOutput(torch.cat([raw, pad], dim=0))
+            return io.NodeOutput(raw.reshape(3, 3).repeat(frames, 1, 1))
         height, width = image.shape[1], image.shape[2]
         if mode == "auto_focal":
             return io.NodeOutput(vggt_adapter.intrinsic_from_image(image[0].permute(2, 0, 1)))

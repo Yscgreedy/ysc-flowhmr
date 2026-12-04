@@ -17,8 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 THIRD_PARTY = ROOT / "third_party"
 TREES = (("sam-3d-body", "sam_3d_body"),
          ("vggt-omega", "vggt_omega"),
-         ("hamer_inference", "hamer"))
-ADAPTERS = ("sam3d_adapter.py", "vggt_adapter.py", "hamer_adapter.py")
+         ("hamer_inference", "hamer"),
+         ("geocalib_inference", "geocalib"))
+ADAPTERS = ("sam3d_adapter.py", "vggt_adapter.py", "hamer_adapter.py", "geocalib_adapter.py")
 
 
 def _plugin():

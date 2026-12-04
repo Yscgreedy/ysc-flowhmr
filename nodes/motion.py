@@ -306,7 +306,8 @@ class FlowHMRHandRefine(io.ComfyNode):
             batch, (rotations, valid, crops), notes = vram.climb(
                 "hamer hand batch", _halving(requested),
                 lambda count: refine_hands(model, frames, hand_boxes, stride=int(stride),
-                                           batch_size=count, progress_callback=pbar.update))
+                                           batch_size=count, progress_callback=pbar.update,
+                                           fps=float(motion.get("fps", 30.0))))
         finally:
             if offload_after:
                 model.cpu()

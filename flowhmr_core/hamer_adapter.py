@@ -120,7 +120,9 @@ def _fill_sampled(rotations, valid, sampled):
 
 def _crop_hand(image, center, extent, shape, resolution, flip):
     import cv2
-    size = max(float(2 * extent[0] * shape[1] / shape[0]), float(2 * extent[1]))
+    # SAM 3D hand boxes already carry hand-scale padding around the palm/fingers,
+    # so multiplying extent by 2 again would shrink the hand inside the 256 px crop.
+    size = max(float(extent[0] * shape[1] / shape[0]), float(extent[1]), 1.0)
     sy = resolution / size
     sx = -sy if flip else sy
     cx, cy = center
@@ -138,7 +140,7 @@ def _as_rgb_frames(frames, total):
 
 
 @torch.inference_mode()
-def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, progress_callback=None):
+def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, progress_callback=None, fps=30.0):
     """frames (BCHW 0..1 or HWC uint8 sequence) + hand_boxes (T,2,4) xyxy -> finger rotations."""
     from scipy.ndimage import gaussian_filter1d
     from scipy.spatial.transform import Rotation
@@ -208,17 +210,19 @@ def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, 
     if stride > 1:
         _fill_sampled(rotations, valid, sampled)
 
-    for side in range(2):
-        for start, stop in _runs(valid[:, side]):
-            if stop - start < 2:
-                continue
-            quats = Rotation.from_matrix(rotations[start:stop, side].reshape(-1, 3, 3)).as_quat()
-            quats = quats.reshape(stop - start, FINGER_JOINTS, 4)
-            signs = np.where((quats[:-1] * quats[1:]).sum(axis=-1) < 0, -1, 1)
-            quats[1:] *= np.cumprod(signs, axis=0)[..., None]
-            smooth = gaussian_filter1d(quats, sigma=1.0, axis=0, mode="nearest", truncate=3.0)
-            rotations[start:stop, side] = Rotation.from_quat(
-                smooth.reshape(-1, 4)).as_matrix().reshape(stop - start, FINGER_JOINTS, 3, 3)
+    sigma = max(0.0, float(fps) / 30.0) if fps and float(fps) > 0.0 else 0.0
+    if sigma > 0.0:
+        for side in range(2):
+            for start, stop in _runs(valid[:, side]):
+                if stop - start < 2:
+                    continue
+                quats = Rotation.from_matrix(rotations[start:stop, side].reshape(-1, 3, 3)).as_quat()
+                quats = quats.reshape(stop - start, FINGER_JOINTS, 4)
+                signs = np.where((quats[:-1] * quats[1:]).sum(axis=-1) < 0, -1, 1)
+                quats[1:] *= np.cumprod(signs, axis=0)[..., None]
+                smooth = gaussian_filter1d(quats, sigma=sigma, axis=0, mode="nearest", truncate=3.0)
+                rotations[start:stop, side] = Rotation.from_quat(
+                    smooth.reshape(-1, 4)).as_matrix().reshape(stop - start, FINGER_JOINTS, 3, 3)
     return rotations, valid, len(items)
 
 
@@ -227,9 +231,9 @@ def merge_fingers(motion, rotations, valid, fade_frames=2):
     from .motionops import blend_rot6d
 
     pose = motion["rot6d"]
-    frames = pose.shape[1]
-    if pose.shape != (1, frames, 52, 6):
-        raise ValueError("Hand refinement expects a single SMPL-H motion with 52 joints")
+    if pose.ndim != 4 or pose.shape[2:] != (52, 6):
+        raise ValueError(f"Hand refinement expects (B, T, 52, 6) SMPL-H motion, got {tuple(pose.shape)}")
+    batch, frames = pose.shape[:2]
     if rotations.shape[0] != frames:
         raise ValueError(f"HaMeR returned {rotations.shape[0]} frames for a {frames} frame motion")
     if not valid.any():
@@ -244,10 +248,8 @@ def merge_fingers(motion, rotations, valid, fade_frames=2):
             continue
         # FlowHMR stores the first two matrix columns, interleaved as 3x2.
         hand = rotations[valid[:, side], side, :, :, :2].reshape(-1, FINGER_JOINTS, 6)
-        hand_t = torch.from_numpy(hand).to(pose)
+        hand_t = torch.from_numpy(hand).to(pose).unsqueeze(0).expand(batch, -1, -1, -1)
         if fade_frames > 0:
-            full_hand = pose[0, :, offset:offset + FINGER_JOINTS].clone()
-            full_hand[mask] = hand_t
             weights = np.ones(frames, dtype=np.float32)
             for start, stop in _runs(valid[:, side]):
                 span = stop - start
@@ -259,10 +261,10 @@ def merge_fingers(motion, rotations, valid, fade_frames=2):
                 if f_out > 0:
                     t = np.linspace(0.0, 1.0, f_out + 2, dtype=np.float32)[1:-1][::-1]
                     weights[stop - f_out:stop] = np.minimum(weights[stop - f_out:stop], t * t * (3.0 - 2.0 * t))
-            alpha = torch.from_numpy(weights[valid[:, side]]).to(device=pose.device, dtype=torch.float32).view(-1, 1, 1)
-            hand_t = blend_rot6d(pose[0, mask, offset:offset + FINGER_JOINTS], hand_t, alpha)
-        result["rot6d"][0, mask, offset:offset + FINGER_JOINTS] = hand_t
-        written += int(mask.sum())
+            alpha = torch.from_numpy(weights[valid[:, side]]).to(device=pose.device, dtype=torch.float32).view(1, -1, 1, 1)
+            hand_t = blend_rot6d(pose[:, mask, offset:offset + FINGER_JOINTS], hand_t, alpha)
+        result["rot6d"][:, mask, offset:offset + FINGER_JOINTS] = hand_t
+        written += int(mask.sum()) * batch
     result["root_rot6d"] = result["rot6d"][:, :, 0]
     result["body_rot6d"] = result["rot6d"][:, :, 1:]
     result.pop("local_joints_positions", None)  # derived from the old finger rotations

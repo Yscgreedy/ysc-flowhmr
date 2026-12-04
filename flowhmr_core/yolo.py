@@ -253,7 +253,7 @@ def use_batch_stats(model):
     return model
 
 
-def load_yolox_l(path, device="cpu", bn_mode="batch"):
+def load_yolox_l(path, device="cpu", bn_mode="running"):
     model = build_yolox_l()
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     state = checkpoint.get("model", checkpoint)
@@ -334,7 +334,7 @@ def letterbox(images, input_size=640):
     resized = torch.nn.functional.interpolate(images, size=(new_h, new_w), mode="bilinear", align_corners=False)
     padded = torch.full((images.shape[0], images.shape[1], input_size, input_size),
                         images.new_tensor(PAD_VALUE), dtype=images.dtype, device=images.device)
-    top, left = (input_size - new_h) // 2, (input_size - new_w) // 2
+    top, left = 0, 0
     padded[:, :, top:top + new_h, left:left + new_w] = resized
     # YOLOX trains on cv2 frames, which are BGR; ImageNet statistics are not used.
     return padded.flip(1), scale, (left, top)

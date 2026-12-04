@@ -21,10 +21,25 @@ class Track:
     missing: int = 0
     boxes: list = field(default_factory=list)
     scores: list = field(default_factory=list)
+    velocity: torch.Tensor = field(default_factory=lambda: torch.zeros(4))
 
     @property
     def seen(self):
         return sum(1 for entry in self.boxes if entry is not None)
+
+    def predicted_box(self):
+        if self.missing <= 0:
+            return self.box
+        # Damped constant-velocity shift of the box across missed frames so
+        # brief occlusions of a walking person still match on reappearance.
+        damp = 0.85 ** self.missing
+        shift = self.velocity * (min(self.missing + 1, 5) * damp)
+        shifted = self.box + shift
+        width = (self.box[2] - self.box[0]).clamp_min(1.0)
+        height = (self.box[3] - self.box[1]).clamp_min(1.0)
+        cx = (shifted[0] + shifted[2]) * 0.5
+        cy = (shifted[1] + shifted[3]) * 0.5
+        return torch.stack([cx - width * 0.5, cy - height * 0.5, cx + width * 0.5, cy + height * 0.5])
 
 
 def iou_matrix(boxes_a, boxes_b):
@@ -49,7 +64,7 @@ def _match(track_list, boxes, threshold):
     count = int(boxes.shape[0])
     if not track_list or count == 0:
         return [], list(range(count))
-    overlap = iou_matrix(torch.stack([track.box for track in track_list]), boxes)
+    overlap = iou_matrix(torch.stack([track.predicted_box() for track in track_list]), boxes)
     row_ind, col_ind = linear_sum_assignment((-overlap).cpu().numpy())
     pairs, used_dets = [], set()
     for r, c in zip(row_ind.tolist(), col_ind.tolist()):
@@ -76,7 +91,11 @@ def associate(frames, high_threshold=0.5, low_threshold=0.1, iou_threshold=0.3, 
         claimed = set()
         for track_index, det_index in pairs:
             track = tracks[track_index]
-            track.box = high_boxes[det_index]
+            new_box = high_boxes[det_index]
+            dt = max(1, track.missing + 1)
+            step_vel = (new_box - track.box) / dt
+            track.velocity = step_vel if track.hits == 1 else (0.6 * step_vel + 0.4 * track.velocity)
+            track.box = new_box
             track.score = float(high_scores[det_index])
             track.hits += 1
             track.missing = 0
@@ -87,7 +106,11 @@ def associate(frames, high_threshold=0.5, low_threshold=0.1, iou_threshold=0.3, 
         pairs, _ = _match(remaining, low_boxes, iou_threshold * 0.5)
         for position, det_index in pairs:
             track = remaining[position]
-            track.box = low_boxes[det_index]
+            new_box = low_boxes[det_index]
+            dt = max(1, track.missing + 1)
+            step_vel = (new_box - track.box) / dt
+            track.velocity = 0.6 * step_vel + 0.4 * track.velocity
+            track.box = new_box
             track.missing = 0
             claimed.add(tracks.index(track))
 
@@ -119,20 +142,38 @@ def associate(frames, high_threshold=0.5, low_threshold=0.1, iou_threshold=0.3, 
     return retired + tracks
 
 
+def active_span(track, frames):
+    """(start, stop) half-open interval where the track was actually detected."""
+    seen = [index for index, entry in enumerate(track.boxes[:frames]) if entry is not None]
+    if not seen:
+        return 0, 0
+    return seen[0], seen[-1] + 1
+
+
 def paths(tracks, frames):
-    """Densify each track over the clip; leading gaps backfill from first seen, others reuse last seen."""
+    """Densify each track over the clip; interior gaps interpolate linearly."""
     result = []
     for track in tracks:
         padded = list(track.boxes[:frames])
         if len(padded) < frames:
             padded.extend([None] * (frames - len(padded)))
-        first_valid = next((entry for entry in padded if entry is not None), None)
-        last = first_valid if first_valid is not None else torch.zeros(4)
-        path = []
-        for entry in padded:
-            if entry is not None:
-                last = entry
-            path.append(last)
+        observed = [index for index, entry in enumerate(padded) if entry is not None]
+        if not observed:
+            result.append(torch.zeros((frames, 4), dtype=torch.float32))
+            continue
+        path = [None] * frames
+        first = observed[0]
+        for index in range(first + 1):
+            path[index] = padded[first]
+        for prev_idx, next_idx in zip(observed, observed[1:]):
+            prev_box, next_box = padded[prev_idx], padded[next_idx]
+            span = next_idx - prev_idx
+            for index in range(prev_idx, next_idx + 1):
+                alpha = (index - prev_idx) / span
+                path[index] = prev_box * (1.0 - alpha) + next_box * alpha
+        last = observed[-1]
+        for index in range(last, frames):
+            path[index] = padded[last]
         result.append(torch.stack(path))
     return result
 
@@ -156,6 +197,7 @@ def pick(tracks, frames, mode="longest", index=0):
         "track_id": chosen.track_id,
         "seen": chosen.seen,
         "frames": frames,
+        "active_span": list(active_span(chosen, frames)),
         "tracks": len(tracks),
         "all": [(track.track_id, track.seen) for track in ordered],
     }

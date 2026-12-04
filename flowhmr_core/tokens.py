@@ -17,6 +17,7 @@ broken.
 """
 
 import hashlib
+import json
 import os
 import zipfile
 from datetime import datetime
@@ -29,6 +30,7 @@ from . import identity
 from .sam3d_adapter import FEATURE_DIM
 
 CACHE_DIR = "flowhmr_tokens"
+INDEX_FILE = "index.json"
 # Bumped by hand when the fields or their order change, or when a file this module
 # wrote stops being readable by it.  3 folds the build into the key: a patched
 # decode no longer reads the tokens the previous one wrote.
@@ -48,6 +50,35 @@ MAX_CACHED_MB = 256
 # back to explain a miss; a file from the previous release has only the first six.
 FIELDS = ("tokens", "hand_boxes", "frames", "fps", "source", "created",
           "key", "identity", "inputs")
+
+
+def _load_index(root):
+    """Map of {key: inputs} from index.json, or {} when absent or unreadable."""
+    path = Path(root) / INDEX_FILE
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _write_index(root, index):
+    """Write index.json atomically so a killed save never corrupts the lookup table."""
+    root = Path(root)
+    path = root / INDEX_FILE
+    temporary = root / f"{INDEX_FILE}.part"
+    try:
+        temporary.write_text(json.dumps(index, sort_keys=True), encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
 
 
 def save(path, tokens, hand_boxes, fps=30.0, source="sam3d", index=0, names=None):
@@ -86,6 +117,10 @@ def save(path, tokens, hand_boxes, fps=30.0, source="sam3d", index=0, names=None
     with open(temporary, "wb") as handle:
         np.savez(handle, **payload)
     os.replace(temporary, path)
+    if names:
+        entries = _load_index(path.parent)
+        entries[str(names["key"])] = str(names["inputs"])
+        _write_index(path.parent, entries)
     return str(path)
 
 
@@ -111,6 +146,7 @@ def trim(root, *, keep=MAX_CACHED_FILES, max_mb=MAX_CACHED_MB):
     total = sum(size for _, size, _ in files)
     limit = max_mb * 1024 * 1024
     removed = 0
+    evicted = []
     while files and (len(files) > keep or total > limit):
         _, size, path = files.pop(0)
         try:
@@ -119,6 +155,16 @@ def trim(root, *, keep=MAX_CACHED_FILES, max_mb=MAX_CACHED_MB):
             continue
         total -= size
         removed += 1
+        evicted.append(path.stem)
+    if evicted and (root / INDEX_FILE).is_file():
+        entries = _load_index(root)
+        changed = False
+        for stem in evicted:
+            if stem in entries:
+                del entries[stem]
+                changed = True
+        if changed:
+            _write_index(root, entries)
     return removed
 
 
@@ -181,14 +227,20 @@ def why_miss(root, names):
     'identity-changed': this clip has been tokenised before, so a file for it is
     still in the folder under the name another build gave it, and reading it would
     hand back numbers this build would not compute.  The previous release's file is
-    found by its own name; a file this build wrote says which clip it holds.
+    found by its own name; a file this build wrote is looked up in index.json
+    first so a miss does not decompress up to 64 .npz archives, falling back to
+    scanning only unindexed .npz files.
     'absent': nothing for this clip has run.
     """
     root = Path(root)
     if (root / f"{names['inputs']}.npz").is_file():
         return "identity-changed"
+    indexed = _load_index(root)
+    for key, recorded_inputs in indexed.items():
+        if recorded_inputs == names["inputs"] and (root / f"{key}.npz").is_file():
+            return "identity-changed"
     for path in root.glob("*.npz"):
-        if path.name.endswith(".part.npz"):
+        if path.name.endswith(".part.npz") or path.stem in indexed:
             continue
         try:
             with np.load(path, allow_pickle=False) as archive:

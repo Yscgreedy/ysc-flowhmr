@@ -72,9 +72,9 @@ class LazySam3DHandleTests(unittest.TestCase):
             handle = sam3d_adapter.LazySam3DBody(tmp, str(ckpt), str(mhr), device="cpu")
             with mock.patch.object(worker_jobs, "_loaded_tree", return_value=None):
                 spec = worker_jobs._sam3d_spec(handle, device="cuda:0")
-            self.assertEqual(spec["source"], tmp)
-            self.assertEqual(spec["checkpoint"], str(ckpt.resolve()))
-            self.assertEqual(spec["mhr"], str(mhr.resolve()))
+            self.assertEqual(Path(spec["source"]).resolve(), Path(tmp).resolve())
+            self.assertEqual(Path(spec["checkpoint"]).resolve(), ckpt.resolve())
+            self.assertEqual(Path(spec["mhr"]).resolve(), mhr.resolve())
             self.assertEqual(spec["device"], "cuda:0")
 
     def test_sam3d_loader_returns_lazy_handle_when_worker_enabled(self):

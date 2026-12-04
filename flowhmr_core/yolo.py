@@ -165,6 +165,7 @@ class YOLOXHead(nn.Module):
         self.num_classes = num_classes
         self.n_anchors = 1
         self.strides = list(strides)
+        self._grid_cache = {}
         hidden = int(256 * width)
         self.stems = nn.ModuleList()
         self.cls_convs = nn.ModuleList()
@@ -192,17 +193,23 @@ class YOLOXHead(nn.Module):
         return self.decode_outputs(outputs)
 
     def decode_outputs(self, outputs):
-        grids, strides = [], []
-        for (hsize, wsize), stride in zip([o.shape[-2:] for o in outputs], self.strides):
-            yv, xv = torch.meshgrid(
-                torch.arange(hsize, device=outputs[0].device),
-                torch.arange(wsize, device=outputs[0].device),
-                indexing="ij",
-            )
-            grids.append(torch.stack((xv, yv), 2).view(1, -1, 2))
-            strides.append(torch.full((1, hsize * wsize, 1), stride, device=outputs[0].device))
-        grid = torch.cat(grids, dim=1).to(outputs[0].dtype)
-        stride = torch.cat(strides, dim=1).to(outputs[0].dtype)
+        shapes = tuple(tuple(output.shape[-2:]) for output in outputs)
+        device, dtype = outputs[0].device, outputs[0].dtype
+        key = (shapes, device, dtype)
+        cached = self._grid_cache.get(key)
+        if cached is None:
+            grids, strides = [], []
+            for (hsize, wsize), stride in zip(shapes, self.strides):
+                yv, xv = torch.meshgrid(
+                    torch.arange(hsize, device=device),
+                    torch.arange(wsize, device=device),
+                    indexing="ij",
+                )
+                grids.append(torch.stack((xv, yv), 2).view(1, -1, 2))
+                strides.append(torch.full((1, hsize * wsize, 1), stride, device=device))
+            cached = (torch.cat(grids, dim=1).to(dtype), torch.cat(strides, dim=1).to(dtype))
+            self._grid_cache[key] = cached
+        grid, stride = cached
         flat = torch.cat([
             output.flatten(2).transpose(1, 2)
             for output in outputs
@@ -297,7 +304,8 @@ def detect(model, images, input_size=640, score_threshold=0.35, iou_threshold=0.
 def _detect_batch(model, images, input_size, score_threshold, iou_threshold, max_detections):
     height, width = images.shape[-2:]
     preprocessed, scale, (pad_left, pad_top) = letterbox(images, input_size)
-    predictions = model(preprocessed)
+    with torch.autocast("cuda", dtype=torch.float16, enabled=preprocessed.device.type == "cuda"):
+        predictions = model(preprocessed).float()
 
     results = []
     for index in range(predictions.shape[0]):

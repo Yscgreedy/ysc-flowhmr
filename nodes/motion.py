@@ -298,8 +298,8 @@ class FlowHMRHandRefine(io.ComfyNode):
         if target.type == "cuda" and model.device.type != "cuda":
             vram.require(_weights_bytes([model.backbone, model.head]), "the HaMeR weights", target)
         model.activate(target)
-        frames = image.permute(0, 3, 1, 2).float()
-        pbar = _support.Progress(max(1, frames.shape[0] // max(int(stride), 1)))
+        frames = _support.frames_view(image)
+        pbar = _support.Progress(max(1, len(frames) // max(int(stride), 1)))
         requested = max(int(batch_size), 1)
         try:
             # A crop batch is batch_size hands of 224 px: half it rather than fail.

@@ -141,7 +141,7 @@ def _sam3d_spec(handle, device=None):
     input string the loader was given, so the child runs the same source the
     tokens in front of it came from.
     """
-    source = _loaded_tree("sam_3d_body")
+    source = getattr(handle, "source", None) or _loaded_tree("sam_3d_body")
     if source is None:
         source = sources.resolve("sam3d", os.environ.get("FLOWHMR_SAM3D_SOURCE", ""))[0]
     if source is None:

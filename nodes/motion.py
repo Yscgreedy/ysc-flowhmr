@@ -5,6 +5,7 @@ import torch
 from comfy_api.latest import io
 
 from ..flowhmr_core import motionops, paths as core_paths, sources, torso, vram
+from ..flowhmr_core.worker import enabled as worker_enabled, offload as worker_offload
 from ..flowhmr_core.motion_pipeline import FPS_MODES, SOLVERS, frame_budget
 from ..flowhmr_core.hamer_adapter import load_hamer, merge_fingers, refine_hands
 from ..flowhmr_core.smpl import JOINT_NAMES
@@ -69,10 +70,13 @@ class FlowHMRMotionSampler(io.ComfyNode):
                 f"({model.max_frame} frames at {model.fps:g} fps): {over_by}. "
                 f"Cap the source with a frame_load_cap, or split the shot")
         target = _support.torch_device(device)
-        if target.type == "cuda" and model.device.type != "cuda":
-            # The weights are the floor; what a seed batch adds on top is what the
-            # ladder below trades away.
-            vram.require(_weights_bytes(model.parameters()), "the FlowHMR MMDiT weights", target)
+        if target.type == "cuda":
+            if worker_enabled():
+                worker_offload("perception")
+            if model.device.type != "cuda":
+                # The weights are the floor; what a seed batch adds on top is what the
+                # ladder below trades away.
+                vram.require(_weights_bytes(model.parameters()), "the FlowHMR MMDiT weights", target)
         model.activate(target)
         pbar = _support.Progress(steps)
         notes = []

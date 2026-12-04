@@ -41,6 +41,8 @@ def info(device=None):
     mm = _mm()
     if mm is not None:
         dev = mm.get_torch_device() if device is None else torch.device(device)
+        if dev.type == "cuda" and dev.index is None:
+            dev = mm.get_torch_device()
         free, torch_free = mm.get_free_memory(dev, torch_free_too=True)
         return {"free": int(free), "total": int(mm.get_total_memory(dev)),
                 "torch_free": int(torch_free), "torch": torch.__version__,

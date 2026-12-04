@@ -76,6 +76,58 @@ class Sam3DBody:
         return self.activate("cpu")
 
 
+class LazySam3DBody:
+    """Lightweight handle for SAM 3D Body weights when a worker owns execution.
+
+    Keeps the loader cache populated without pulling 3.5 GB into the parent
+    process; falls back to eager load_sam3d() on first activate()/access if
+    in-process execution is ever needed.
+    """
+
+    def __init__(self, source_dir, checkpoint, mhr_path, device="cpu"):
+        self.source = str(source_dir)
+        self.checkpoint = str(checkpoint)
+        self.mhr = str(mhr_path)
+        self.device = torch.device(device)
+        self._loaded = None
+
+    def _ensure_loaded(self):
+        if self._loaded is None:
+            self._loaded = load_sam3d(self.source, self.checkpoint, self.mhr, device=self.device)
+        return self._loaded
+
+    @property
+    def estimator(self):
+        return self._ensure_loaded().estimator
+
+    @property
+    def model(self):
+        return self._ensure_loaded().model
+
+    @property
+    def transform(self):
+        return self._ensure_loaded().transform
+
+    @property
+    def transform_hand(self):
+        return self._ensure_loaded().transform_hand
+
+    def hand_boxes(self, image, box, camera):
+        return self._ensure_loaded().hand_boxes(image, box, camera)
+
+    def activate(self, device):
+        target = torch.device(device)
+        if target.type == "cpu" and self._loaded is None:
+            self.device = target
+            return self
+        loaded = self._ensure_loaded().activate(target)
+        self.device = loaded.device
+        return self
+
+    def cpu(self):
+        return self.activate("cpu")
+
+
 def load_sam3d(source_dir, checkpoint, mhr_path, device="cpu"):
     target = torch.device(device)
     if target.type == "cuda":
@@ -111,7 +163,43 @@ def _interpolate_rows(sampled, positions, total):
     return sampled[left] * (1 - weight)[:, None] + sampled[right] * weight[:, None]
 
 
-@torch.no_grad()
+def _pin_batch(batch):
+    return {
+        key: value.pin_memory() if isinstance(value, torch.Tensor) and value.device.type == "cpu" else value
+        for key, value in batch.items()
+    }
+
+
+def _to_device(batch, device):
+    async_copy = device.type == "cuda"
+    return {
+        key: value.to(device, non_blocking=async_copy) if isinstance(value, torch.Tensor) else value
+        for key, value in batch.items()
+    }
+
+
+def _body_batches(device, total):
+    """Adaptive batch ladder: keep 8 GB cards at (2, 1), widen when >=10 GB VRAM is free."""
+    ladder = BODY_BATCHES
+    if getattr(device, "type", "cpu") == "cuda":
+        try:
+            if vram.info(device)["free"] >= (10 << 30):
+                ladder = (4, 2, 1)
+        except RuntimeError:
+            pass
+    return [size for size in ladder if size <= total]
+
+
+def _hand_batches(device, total):
+    """Multi-frame hand batching on CUDA with (2, 1) ladder; keep (1,) on CPU for caller contracts."""
+    if total <= 0:
+        return [1]
+    if getattr(device, "type", "cpu") != "cuda":
+        return [1]
+    return [size for size in (2, 1) if size <= total]
+
+
+@torch.inference_mode()
 def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1, progress_callback=None):
     """RGB uint8 frames + one xyxy box and 3x3 intrinsic per frame -> tokens.
 
@@ -119,10 +207,6 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     matching the body / left hand / right hand layout the MMDiT was trained on.
     "ladder" is empty unless the body pass had to drop to a smaller batch after an
     out-of-memory, and holds the line to put in the caller's report.
-
-    Frames run one at a time.  This is not a memory compromise: on a laptop GPU
-    the attention backend makes a batch of N frames 10x slower per frame than N
-    single-frame calls, so batch size 1 is both leaner and faster.
     """
     from sam_3d_body.data.utils.prepare_batch import prepare_batch
 
@@ -134,6 +218,7 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     device = body_model.device
     estimator = body_model.estimator
     total = len(images)
+    pin = device.type == "cuda"
 
     body_tokens, hand_tokens = [], []
 
@@ -141,7 +226,9 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
         body_tokens.append(output[0][:, 0].detach().clone())
 
     def capture_hand(_module, _args, output):
-        hand_tokens.append(output[0][:, 0].detach().clone())
+        tokens = output[0][:, 0].detach().clone()
+        # Stacked multi-frame hand crops flatten (B, 2) -> (B * 2, C); split back per frame.
+        hand_tokens.append(tokens.reshape(-1, 2, tokens.shape[-1]))
         raise _HandTokensReady
 
     context = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
@@ -150,8 +237,7 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
 
     def prepare_frame(image, box, camera, transform):
         batch = prepare_batch(image, transform, box[None], cam_int=camera[None])
-        return {key: value.to(device) if isinstance(value, torch.Tensor) else value
-                for key, value in batch.items()}
+        return _pin_batch(batch) if pin else batch
 
     stride = max(int(hand_stride), 1)
     hand_frames = list(range(0, total, stride)) if hands else []
@@ -177,14 +263,18 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
         progress["done"], progress["total"] = 0, len(batches) + len(hand_frames)
         with context, ThreadPoolExecutor(max_workers=2) as pool:
             def _prep_body(indices):
-                return [prepare_frame(images[idx], boxes[idx], cameras[idx], estimator.transform) for idx in indices]
+                prepared = [prepare_frame(images[idx], boxes[idx], cameras[idx], estimator.transform)
+                            for idx in indices]
+                merged = prepared[0] if len(prepared) == 1 else _merge_frames(*prepared)
+                return _pin_batch(merged) if pin and len(prepared) > 1 else merged
 
             next_fut = pool.submit(_prep_body, batches[0])
             for b_idx, indices in enumerate(batches):
-                prepared = next_fut.result()
+                cpu_batch = next_fut.result()
                 if b_idx + 1 < len(batches):
                     next_fut = pool.submit(_prep_body, batches[b_idx + 1])
-                batch = prepared[0] if len(prepared) == 1 else _merge_frames(*prepared)
+                batch = _to_device(cpu_batch, device)
+                del cpu_batch
                 model._initialize_batch(batch)
                 body = model.forward_step(batch, decoder_type="body")
                 geometry = {"affine_trans": batch["affine_trans"].flatten(0, 1).unsqueeze(0)}
@@ -198,7 +288,7 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     body_handle = model.decoder.register_forward_hook(capture_body)
     try:
         _, _, body_notes = vram.climb("sam 3d body pass",
-                                      [size for size in BODY_BATCHES if size <= total], body_pass)
+                                      _body_batches(device, total), body_pass)
     finally:
         body_handle.remove()
         _restore(model, state_names, state)
@@ -210,24 +300,33 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     if not hands:
         return {"tokens": None, "hand_boxes": hand_pairs, "ladder": body_notes}
 
-    hand_handle = model.decoder_hand.register_forward_hook(capture_hand)
-    try:
+    def hand_pass(frames_per_batch):
+        """One hand pass at 'frames_per_batch'; stacks (frames_per_batch, 2) crops."""
+        del hand_tokens[:]
+        h_batches = [hand_frames[start:start + frames_per_batch]
+                     for start in range(0, len(hand_frames), frames_per_batch)]
         with context, ThreadPoolExecutor(max_workers=2) as pool:
-            def _prep_hand(index):
-                image = images[index]
-                # The hand decoders are left-side models; mirror the crop.
-                left_box = hand_pairs[index, 0].copy()
-                left_box[[0, 2]] = image.shape[1] - left_box[[2, 0]] - 1
-                return _merge_people(
-                    prepare_frame(image[:, ::-1], left_box, cameras[index], estimator.transform_hand),
-                    prepare_frame(image, hand_pairs[index, 1].copy(), cameras[index], estimator.transform_hand),
-                )
+            def _prep_hand(indices):
+                per_frame = []
+                for index in indices:
+                    image = images[index]
+                    # The hand decoders are left-side models; mirror the crop.
+                    left_box = hand_pairs[index, 0].copy()
+                    left_box[[0, 2]] = image.shape[1] - left_box[[2, 0]] - 1
+                    per_frame.append(_merge_people(
+                        prepare_frame(image[:, ::-1], left_box, cameras[index], estimator.transform_hand),
+                        prepare_frame(image, hand_pairs[index, 1].copy(), cameras[index], estimator.transform_hand),
+                    ))
+                merged = per_frame[0] if len(per_frame) == 1 else _merge_frames(*per_frame)
+                return _pin_batch(merged) if pin and len(per_frame) > 1 else merged
 
-            next_fut = pool.submit(_prep_hand, hand_frames[0]) if hand_frames else None
-            for h_idx, index in enumerate(hand_frames):
-                batch = next_fut.result()
-                if h_idx + 1 < len(hand_frames):
-                    next_fut = pool.submit(_prep_hand, hand_frames[h_idx + 1])
+            next_fut = pool.submit(_prep_hand, h_batches[0]) if h_batches else None
+            for h_idx, indices in enumerate(h_batches):
+                cpu_batch = next_fut.result()
+                if h_idx + 1 < len(h_batches):
+                    next_fut = pool.submit(_prep_hand, h_batches[h_idx + 1])
+                batch = _to_device(cpu_batch, device)
+                del cpu_batch
                 model._initialize_batch(batch)
                 try:
                     model.forward_step(batch, decoder_type="hand")
@@ -236,8 +335,14 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
                 else:
                     raise RuntimeError("SAM hand decoder did not produce conditioning tokens")
                 del batch
-                _tick()
-            pairs = torch.stack(hand_tokens, dim=0)
+                for _ in indices:
+                    _tick()
+
+    hand_handle = model.decoder_hand.register_forward_hook(capture_hand)
+    try:
+        _, _, hand_notes = vram.climb("sam 3d hand pass",
+                                      _hand_batches(device, len(hand_frames)), hand_pass)
+        pairs = torch.cat(hand_tokens, dim=0) if hand_tokens else torch.empty((0, 2, 0), device=device)
     finally:
         hand_handle.remove()
         _restore(model, state_names, state)
@@ -250,7 +355,7 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     if tokens.shape != (total, FEATURE_DIM):
         raise RuntimeError(f"Unexpected SAM token shape: {tuple(tokens.shape)}")
     return {"tokens": tokens.to(device="cpu", dtype=torch.float32), "hand_boxes": hand_pairs,
-            "ladder": body_notes}
+            "ladder": body_notes + hand_notes}
 
 
 def _weights_bytes(module):

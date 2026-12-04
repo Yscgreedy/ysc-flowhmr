@@ -14,6 +14,7 @@ arrays their in-process counterparts return cross back.
 Contract: docs/contracts/worker.md.
 """
 
+import gc
 import time
 
 import numpy as np
@@ -22,14 +23,45 @@ import torch
 from .. import sam3d_adapter, vram, vggt_adapter
 from . import camera_wire, payload, protocol, runner
 
-# One model per stage: two copies of either do not fit on an 8 GB card, so a job
-# that names different weights replaces what the process was holding.
+# One model per stage on CUDA at a time: SAM 3D Body (3.5 GB) and VGGT (4.3 GB)
+# live in one resident perception process and exclude each other on GPU.
 _MODELS = {}
 
 
 def _array(value, dtype=np.float32):
     array = value.detach().cpu().numpy() if torch.is_tensor(value) else np.asarray(value)
     return np.ascontiguousarray(array, dtype=dtype)
+
+
+def _evict_other_gpu_models(keep_prefix, device):
+    """Move any other stage's cached model off CUDA before loading/activating another."""
+    if not str(device).startswith("cuda"):
+        return
+    moved = False
+    for key, model in list(_MODELS.items()):
+        if key[0] != keep_prefix:
+            model_device = getattr(model, "device", None)
+            if model_device is not None and str(model_device) != "cpu":
+                model.cpu()
+                moved = True
+    if moved:
+        gc.collect()
+        vram.soft_empty_cache()
+
+
+def offload(scope=None):
+    """Move resident models back to CPU without ending this worker process."""
+    moved = False
+    for key, model in list(_MODELS.items()):
+        if scope is None or key[0] == scope:
+            model_device = getattr(model, "device", None)
+            if model_device is None or str(model_device) != "cpu":
+                model.cpu()
+                moved = True
+    if moved:
+        gc.collect()
+        vram.soft_empty_cache()
+    return moved
 
 
 def _keep(key, model):
@@ -42,6 +74,7 @@ def _keep(key, model):
 
 def _sam3d(spec):
     """The loaded body model for this job, and what loading it cost this time."""
+    _evict_other_gpu_models("sam3d", spec["device"])
     key = ("sam3d", spec["source"], spec["checkpoint"], spec["mhr"], spec["device"])
     model = _MODELS.get(key)
     if model is not None:
@@ -56,6 +89,7 @@ def _sam3d(spec):
 
 def _vggt(spec):
     """The loaded camera model for this job, and what loading it cost this time."""
+    _evict_other_gpu_models("vggt", spec["device"])
     key = ("vggt", spec["source"], spec["checkpoint"], spec["device"], bool(spec["compact"]))
     model = _MODELS.get(key)
     if model is not None:

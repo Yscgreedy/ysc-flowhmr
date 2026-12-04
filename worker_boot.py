@@ -106,9 +106,9 @@ def _load_stages(emit, extra=()):
     then the process cannot run anything - and an import that never returns is
     exactly what the parent's ready budget is there to stop waiting for.
     """
-    for name in (STAGES_MODULE,) + tuple(extra):
-        _import(name)
+    modules = [_import(name) for name in (STAGES_MODULE,) + tuple(extra)]
     emit(protocol.Event(protocol.READY, {"pid": os.getpid()}))
+    return modules
 
 
 def _trace_after():
@@ -227,7 +227,7 @@ class _Commands:
 
 def _serve(emit, flag, idle, stages=()):
     """Jobs until the parent stops us or nothing has come for 'idle' seconds."""
-    _load_stages(emit, stages)
+    modules = _load_stages(emit, stages)
     commands = _Commands(sys.stdin.buffer, flag)
     while True:
         try:
@@ -239,6 +239,14 @@ def _serve(emit, flag, idle, stages=()):
         operation = message.get("op")
         if operation == "stop":
             return runner.EXIT_OK
+        if operation == "offload":
+            scope = message.get("scope")
+            for module in modules:
+                fn = getattr(module, "offload", None)
+                if fn is not None:
+                    fn(scope)
+            emit(protocol.Event(protocol.READY, {"pid": os.getpid(), "offload": scope}))
+            continue
         if operation != "job":
             emit(protocol.Event(protocol.FAILED, {"reason": "bad command", "error": str(operation)}))
             continue

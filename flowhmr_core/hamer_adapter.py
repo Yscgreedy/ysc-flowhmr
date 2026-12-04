@@ -129,9 +129,17 @@ def _crop_hand(image, center, extent, shape, resolution, flip):
     return cv2.warpAffine(image, transform, (resolution, resolution), flags=cv2.INTER_LINEAR)
 
 
+def _as_rgb_frames(frames, total):
+    """Normalise BCHW 0..1 tensors or HWC uint8 views to an indexable uint8 sequence."""
+    if torch.is_tensor(frames):
+        rgb = (frames[:total].clamp(0, 1) * 255.0).round().to(torch.uint8)
+        return rgb.permute(0, 2, 3, 1).cpu().numpy()
+    return frames[:total]
+
+
 @torch.inference_mode()
 def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, progress_callback=None):
-    """frames BCHW 0..1 + hand_boxes (T,2,4) xyxy -> finger rotations and validity."""
+    """frames (BCHW 0..1 or HWC uint8 sequence) + hand_boxes (T,2,4) xyxy -> finger rotations."""
     from scipy.ndimage import gaussian_filter1d
     from scipy.spatial.transform import Rotation
 
@@ -139,10 +147,11 @@ def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, 
              else np.asarray(hand_boxes)).astype(np.float32)
     if boxes.ndim != 3 or boxes.shape[1:] != (2, 4):
         raise ValueError(f"hand_boxes must be (T,2,4), got {boxes.shape}")
-    total = int(min(frames.shape[0], boxes.shape[0]))
-    rgb = (frames[:total].clamp(0, 1) * 255.0).round().to(torch.uint8)
-    rgb = rgb.permute(0, 2, 3, 1).cpu().numpy()  # NHWC for the cv2 crops
-    height, width = int(rgb.shape[1]), int(rgb.shape[2])
+    total = int(min(len(frames), boxes.shape[0]))
+    if total == 0:
+        return np.zeros((0, 2, FINGER_JOINTS, 3, 3), dtype=np.float32), np.zeros((0, 2), dtype=bool), 0
+    rgb = _as_rgb_frames(frames, total)
+    height, width = int(rgb[0].shape[0]), int(rgb[0].shape[1])
 
     finite = np.isfinite(boxes[:total]).all(-1)
     clean = np.where(finite[..., None], boxes[:total], 0)
@@ -164,9 +173,9 @@ def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, 
         for side in np.flatnonzero(sampled[index]):
             box = boxes[index, side]
             center = (box[:2] + box[2:]) / 2
-            crop = _crop_hand(rgb[index][:, :, ::-1], center, size[index, side],
+            crop = _crop_hand(rgb[index], center, size[index, side],
                               cfg.MODEL.BBOX_SHAPE, resolution, flip=side == 0)
-            crop = crop[:, :, ::-1].transpose(2, 0, 1).astype(np.float32)
+            crop = crop.transpose(2, 0, 1).astype(np.float32)
             items.append((index, int(side), (crop - mean) / std))
 
     size_hint = max(int(batch_size), 1)
@@ -178,13 +187,21 @@ def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, 
             features = model.backbone(images[..., CROP_BORDER:-CROP_BORDER])
             params, _, _ = model.head(features)
             hands = params["hand_pose"].float().cpu().numpy()
+        valid_positions, valid_hands = [], []
         for (index, side, _), hand in zip(batch, hands):
             if not np.isfinite(hand).all():
                 valid[index, side] = False
                 continue
             if side == 0:
                 hand = mirror @ hand @ mirror
-            rotations[index, side] = Rotation.from_matrix(hand).as_matrix()
+            valid_positions.append((index, side))
+            valid_hands.append(hand)
+        if valid_hands:
+            stacked = np.stack(valid_hands, axis=0)
+            projected = Rotation.from_matrix(stacked.reshape(-1, 3, 3)).as_matrix().reshape(
+                len(valid_hands), FINGER_JOINTS, 3, 3)
+            for (index, side), mat in zip(valid_positions, projected):
+                rotations[index, side] = mat
         if progress_callback is not None:
             progress_callback(batch_idx + 1, total_batches)
 

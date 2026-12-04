@@ -11,10 +11,10 @@ package stays importable without torch for the boot path.
 """
 
 from .child import (Child, WorkerFailed, WorkerNotReady, WorkerUnavailable, enabled,
-                    interrupted, ready_timeout, run, shutdown)
+                    interrupted, offload, ready_timeout, run, shutdown)
 from .protocol import Event, ProtocolError, StreamDecoder, decode, encode
 from .runner import CancelFlag, Cancelled
 
 __all__ = ["CancelFlag", "Cancelled", "Child", "Event", "ProtocolError", "StreamDecoder",
            "WorkerFailed", "WorkerNotReady", "WorkerUnavailable", "decode", "enabled", "encode",
-           "interrupted", "ready_timeout", "run", "shutdown"]
+           "interrupted", "offload", "ready_timeout", "run", "shutdown"]

@@ -9,8 +9,10 @@ carries the result to the next node.
 """
 
 import contextlib
+import os
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -46,15 +48,22 @@ def _write_frames(frames, directory, frame_format="png"):
     """
     jpeg = frame_format == "jpeg95"
     encoder = ".jpg" if jpeg else ".png"
-    encoding = [cv2.IMWRITE_JPEG_QUALITY, 95] if jpeg else []
-    written = 0
-    for index, frame in enumerate(frames):
+    encoding = [cv2.IMWRITE_JPEG_QUALITY, 95] if jpeg else [cv2.IMWRITE_PNG_COMPRESSION, 1]
+
+    def _encode_one(item):
+        index, frame = item
         encoded, data = cv2.imencode(encoder, frame[:, :, ::-1], encoding)
         if not encoded:
             raise RuntimeError(f"SAM 2.1 could not take frame {index} as {frame_format}")
         (directory / f"{index:05d}.jpg").write_bytes(data)   # the suffix SAM 2.1 globs
-        written += data.nbytes
-    return written
+        return data.nbytes
+
+    items = list(enumerate(frames))
+    if len(items) <= 1:
+        return sum(_encode_one(item) for item in items)
+    workers = min(8, os.cpu_count() or 4, len(items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return sum(pool.map(_encode_one, items))
 
 
 @contextlib.contextmanager
@@ -123,6 +132,19 @@ def segment_with_fallback(predictor, frames, anchor, boxes, precision="bfloat16"
         return _propagate(predictor, frames, files, anchor, boxes, "float32")
 
 
+def _offload_video_to_cpu(predictor, total_frames):
+    """Keep video tensors on CUDA when free VRAM fits resized frames plus headroom."""
+    device = getattr(predictor, "device", "cpu")
+    if str(device).startswith("cpu"):
+        return False
+    # SAM 2.1 stores resized float32 (3, 1024, 1024) frames (~12 MB/frame); keep 1.5 GB headroom.
+    need = int(total_frames) * 3 * 1024 * 1024 * 4 + (1536 << 20)
+    try:
+        return not vram.reserve(need, device)
+    except RuntimeError:
+        return True
+
+
 def _propagate(predictor, frames, files, anchor, boxes, precision):
     root, frame_source, frame_bytes = files
     total = len(frames)
@@ -132,15 +154,17 @@ def _propagate(predictor, frames, files, anchor, boxes, precision):
     mask_boxes = np.full((count, total, 4), np.nan, dtype=np.float32)
     areas = np.zeros((count, total), dtype=np.int64)
     seen = np.zeros(total, dtype=bool)
+    offload_video = _offload_video_to_cpu(predictor, total)
+    directions = (False,) if int(anchor) <= 0 else (False, True)
     state = None
     try:
         with torch.inference_mode(), _autocast(predictor, precision), _no_progress():
-            state = predictor.init_state(video_path=str(root), offload_video_to_cpu=True,
+            state = predictor.init_state(video_path=str(root), offload_video_to_cpu=offload_video,
                                          offload_state_to_cpu=True)
             for object_id, box in enumerate(boxes, 1):
                 predictor.add_new_points_or_box(state, frame_idx=int(anchor), obj_id=object_id,
                                                 box=np.asarray(box, dtype=np.float32))
-            for reverse in (False, True):
+            for reverse in directions:
                 for frame, object_ids, logits in predictor.propagate_in_video(
                         state, start_frame_idx=int(anchor), reverse=reverse):
                     for object_id, logit in zip(object_ids, logits):
@@ -211,6 +235,7 @@ def guard_collisions(segments, min_iou=0.7, min_cover=0.85, consecutive=3):
     run = 0
     for frame in range(total):
         hit = False
+        masks_at = {}
         for first in range(count):
             box = segments["mask_boxes"][first, frame]
             if not np.isfinite(box).all():
@@ -222,8 +247,12 @@ def guard_collisions(segments, min_iou=0.7, min_cover=0.85, consecutive=3):
                 if (box[2] <= other[0] or other[2] <= box[0]
                         or box[3] <= other[1] or other[3] <= box[1]):
                     continue
-                first_mask = frame_mask(segments, first, frame)
-                second_mask = frame_mask(segments, second, frame)
+                first_mask = masks_at.get(first)
+                if first_mask is None:
+                    first_mask = masks_at[first] = frame_mask(segments, first, frame)
+                second_mask = masks_at.get(second)
+                if second_mask is None:
+                    second_mask = masks_at[second] = frame_mask(segments, second, frame)
                 shared = int(np.count_nonzero(first_mask & second_mask))
                 if not shared:
                     continue

@@ -211,7 +211,100 @@ def _measure_one(model, body, modules, frames, steps, precision, clip, warmup, l
     }
 
 
-def _measure(frame_counts, steps, precision, clip, models_root, warmup=1):
+def _measure_perception(paths, frames=16):
+    """Time perception stages individually under 8 GB VRAM mutual exclusion."""
+    import gc
+    import numpy as np
+
+    sources, yolo, vggt_adapter, sam3d_adapter, sam2_adapter = _plugin(
+        "flowhmr_core.sources",
+        "flowhmr_core.yolo",
+        "flowhmr_core.vggt_adapter",
+        "flowhmr_core.sam3d_adapter",
+        "flowhmr_core.sam2_adapter",
+    )
+    rng = np.random.default_rng(7)
+    clip = rng.integers(30, 70, (frames, 540, 960, 3), dtype=np.uint8)
+    for idx in range(frames):
+        x = 200 + (idx * 4) % 200
+        clip[idx, 80:460, x:x + 120] = (210, 80, 60)
+    views = [clip[idx] for idx in range(frames)]
+    boxes = np.tile(np.array([[200.0, 80.0, 320.0, 460.0]], dtype=np.float32), (frames, 1))
+    cams = np.repeat(np.array([[[600.0, 0.0, 480.0], [0.0, 600.0, 270.0], [0.0, 0.0, 1.0]]],
+                              dtype=np.float32), frames, axis=0)
+    timings = {}
+
+    def _clear():
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    # 1. YOLOX
+    yolo_ckpt = paths.find_file(paths.YOLOX_CKPT, (paths.FOLDER_PERCEPTION,))
+    if yolo_ckpt is not None:
+        t0 = time.perf_counter()
+        y_model = yolo.load_yolox_l(str(yolo_ckpt), device="cuda")
+        t_load = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        yolo_in = torch.from_numpy(clip).permute(0, 3, 1, 2).to(device="cuda", dtype=torch.float32) / 255.0
+        yolo.detect(y_model, yolo_in)
+        torch.cuda.synchronize()
+        timings["yolox_s"] = round(time.perf_counter() - t1, 4)
+        timings["yolox_load_s"] = round(t_load, 3)
+        del y_model, yolo_in
+        _clear()
+
+    # 2. VGGT
+    vggt_ckpt = paths.find_file(paths.VGGT_CKPT, (paths.FOLDER_PERCEPTION,))
+    vggt_src, _ = sources.resolve("vggt", "")
+    if vggt_ckpt is not None and vggt_src is not None:
+        t0 = time.perf_counter()
+        v_model = vggt_adapter.load_vggt(vggt_src, str(vggt_ckpt), device="cuda", compact=True)
+        t_load = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        vggt_in = torch.from_numpy(clip).permute(0, 3, 1, 2)
+        vggt_adapter.estimate_camera(v_model, vggt_in, interval=1, image_resolution=512)
+        torch.cuda.synchronize()
+        timings["vggt_s"] = round(time.perf_counter() - t1, 4)
+        timings["vggt_load_s"] = round(t_load, 3)
+        del v_model, vggt_in
+        _clear()
+
+    # 3. SAM 3D Body
+    sam3d_ckpt = paths.find_file(f"{paths.SAM3D_ROOT}/{paths.SAM3D_CKPT}", (paths.FOLDER_PERCEPTION,))
+    sam3d_src, _ = sources.resolve("sam3d", "")
+    if sam3d_ckpt is not None and sam3d_src is not None:
+        mhr = sam3d_ckpt.parent / "assets" / "mhr_model.pt"
+        if mhr.is_file():
+            t0 = time.perf_counter()
+            s_model = sam3d_adapter.load_sam3d(sam3d_src, str(sam3d_ckpt), str(mhr), device="cuda")
+            t_load = time.perf_counter() - t0
+            t1 = time.perf_counter()
+            sam3d_adapter.extract_tokens(s_model, views, boxes, cams, hand_stride=1)
+            torch.cuda.synchronize()
+            timings["sam3d_s"] = round(time.perf_counter() - t1, 4)
+            timings["sam3d_load_s"] = round(t_load, 3)
+            del s_model
+            _clear()
+
+    # 4. SAM 2.1
+    sam2_ckpt = paths.find_file(paths.SAM2_CKPT, (paths.FOLDER_PERCEPTION,))
+    if sam2_ckpt is not None:
+        t0 = time.perf_counter()
+        p_model = sam2_adapter.load_predictor(str(sam2_ckpt), device="cuda")
+        t_load = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        sam2_adapter.segment(p_model, views, 0, boxes[:1], precision="bfloat16")
+        torch.cuda.synchronize()
+        timings["sam2_s"] = round(time.perf_counter() - t1, 4)
+        timings["sam2_load_s"] = round(t_load, 3)
+        del p_model
+        _clear()
+
+    timings["frames"] = frames
+    return timings
+
+
+def _measure(frame_counts, steps, precision, clip, models_root, warmup=1, with_perception=False):
     if not torch.cuda.is_available() or not torch.cuda.device_count():
         raise Cannot("no CUDA device")
     if models_root is None:
@@ -227,6 +320,7 @@ def _measure(frame_counts, steps, precision, clip, models_root, warmup=1):
         "flowhmr_core.export",
         "flowhmr_core.worker.payload",
     )
+    perception_stats = _measure_perception(paths, frames=min(max(frame_counts), 16)) if with_perception else None
     checkpoint = paths.find_file(paths.FLOWHMR_CKPT, (paths.FOLDER_FLOWHMR,))
     if checkpoint is None:
         raise Cannot(f"no {paths.FLOWHMR_CKPT} under models/{paths.FOLDER_FLOWHMR}")
@@ -248,6 +342,9 @@ def _measure(frame_counts, steps, precision, clip, models_root, warmup=1):
     result = dict(runs[0])
     if len(runs) > 1:
         result["suite"] = runs
+    if perception_stats is not None:
+        result["perception"] = perception_stats
+        result["excluded"] = []
     return result
 
 
@@ -262,6 +359,8 @@ def main(argv=None):
     parser.add_argument("--clip", default="synthetic/zeros", help="a name the comparison keys on")
     parser.add_argument("--models-root", metavar="PATH",
                         help="ComfyUI models folder (or FLOWHMR_MODELS_ROOT)")
+    parser.add_argument("--with-perception", action="store_true",
+                        help="also benchmark YOLOX / VGGT / SAM 3D / SAM 2.1 when weights exist")
     args = parser.parse_args(argv)
     frame_counts = _parse_frames_list(args.frames_list) if args.frames_list else [args.frames]
     comfy_stub.install(ROOT)
@@ -276,7 +375,8 @@ def main(argv=None):
     else:
         try:
             payload.update(_measure(frame_counts, args.steps, args.precision, args.clip,
-                                    _models_root(args.models_root), warmup=args.warmup))
+                                    _models_root(args.models_root), warmup=args.warmup,
+                                    with_perception=args.with_perception))
         except Cannot as reason:
             payload["error"] = str(reason)
         except torch.cuda.OutOfMemoryError as out_of_memory:

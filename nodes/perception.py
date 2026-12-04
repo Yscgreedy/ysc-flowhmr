@@ -16,7 +16,7 @@ from ..flowhmr_core import static_check
 from ..flowhmr_core import tokens as token_files
 from ..flowhmr_core import tracker as person_tracker
 from ..flowhmr_core import vram, vggt_adapter, yolo
-from ..flowhmr_core.sam3d_adapter import extract_tokens, load_sam3d
+from ..flowhmr_core.sam3d_adapter import LazySam3DBody, extract_tokens, load_sam3d
 from ..flowhmr_core.worker import WorkerUnavailable, enabled as worker_enabled
 from ..flowhmr_core.worker import interrupted as worker_interrupted
 from ..flowhmr_core.worker import jobs as worker_jobs
@@ -255,6 +255,9 @@ class SAM3DLoader(io.ComfyNode):
         cached = _cache.get(key)
         if cached is not None:
             return io.NodeOutput(cached)
+        if worker_enabled():
+            handle = LazySam3DBody(source, ckpt, mhr, device=target)
+            return io.NodeOutput(_cache.put(key, handle))
         return io.NodeOutput(_cache.put(key, load_sam3d(source, ckpt, mhr, device=target)))
 
 

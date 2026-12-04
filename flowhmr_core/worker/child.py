@@ -168,6 +168,27 @@ class Child:
                 self._discard(job)
                 raise
 
+    def offload(self, scope=None):
+        """Move resident models in a running child off CUDA without killing the child."""
+        with self._lock:
+            if not self.alive():
+                return False
+            try:
+                self._send({"op": "offload", "scope": scope})
+                deadline = time.monotonic() + max(CANCEL_GRACE, 5.0)
+                while time.monotonic() < deadline:
+                    try:
+                        event = self.events.get(timeout=POLL)
+                    except queue.Empty:
+                        continue
+                    if event is None or event.kind == protocol.FAILED:
+                        return False
+                    if event.kind == protocol.READY:
+                        return True
+            except WorkerUnavailable:
+                return False
+        return False
+
     def close(self):
         """Ask the child to stop, then take the tree down if it did not."""
         if self.alive():
@@ -357,6 +378,18 @@ _CHILDREN = {}
 # budget for the same answer, so the lane answers from memory instead.
 _BROKEN = {}
 
+# Share one resident perception process across heavy CUDA stages so SAM 3D Body
+# and VGGT run under mutual exclusion rather than holding two CUDA contexts.
+PERCEPTION = "perception"
+STAGE_GROUPS = {
+    "sam3d_tokens": PERCEPTION,
+    "vggt_camera": PERCEPTION,
+}
+
+
+def _child_key(stage):
+    return STAGE_GROUPS.get(stage, stage)
+
 
 def ready_timeout():
     """Seconds a fresh child has to say it is ready; 0 waits forever."""
@@ -400,19 +433,31 @@ def run(job, on_event=None, cancel=None, stages=()):
     stage = job.get("stage") if isinstance(job, dict) else None
     if not isinstance(stage, str) or not stage:
         raise ValueError(f"a job needs a stage name, got {job!r:.120}")
-    broken = _BROKEN.get(stage)
+    key = _child_key(stage)
+    broken = _BROKEN.get(key)
     if broken is not None:
         raise WorkerNotReady(f"{broken} (not retrying)")
-    child = _CHILDREN.get(stage)
+    child = _CHILDREN.get(key)
     if child is None or not child.alive():
-        child = _CHILDREN[stage] = Child(stage, stages=stages)
+        child = _CHILDREN[key] = Child(key, stages=stages)
     try:
         return child.run(job, on_event, cancel)
     except WorkerUnavailable as error:
-        _CHILDREN.pop(stage, None)
+        _CHILDREN.pop(key, None)
         if isinstance(error, WorkerNotReady):
-            _BROKEN[stage] = str(error)
+            _BROKEN[key] = str(error)
         raise
+
+
+def offload(stage=None, scope=None):
+    """Move cached weights in alive resident child(ren) off CUDA without killing them."""
+    keys = [_child_key(stage)] if stage else list(_CHILDREN)
+    moved = False
+    for key in dict.fromkeys(keys):
+        child = _CHILDREN.get(key)
+        if child is not None and child.offload(scope=scope):
+            moved = True
+    return moved
 
 
 def shutdown(stage=None):
@@ -421,11 +466,13 @@ def shutdown(stage=None):
     Forgetting the latched failures is what makes this the way out of a bad
     machine state: the next prompt tries a child again.
     """
-    for name in [stage] if stage else list(_CHILDREN):
+    keys = [_child_key(stage)] if stage else list(_CHILDREN)
+    for name in dict.fromkeys(keys):
         child = _CHILDREN.pop(name, None)
         if child is not None:
             child.close()
-    for name in [stage] if stage else list(_BROKEN):
+    broken_keys = [_child_key(stage)] if stage else list(_BROKEN)
+    for name in dict.fromkeys(broken_keys):
         _BROKEN.pop(name, None)
 
 

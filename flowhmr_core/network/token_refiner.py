@@ -47,7 +47,8 @@ class IndividualTokenRefinerBlock(nn.Module):
         self.adaLN_modulation = ModulateDiT(feat_dim=feat_dim, factor=2, act_type="silu")
 
     def forward(self, x: Tensor, c: Tensor, attn_mask: Optional[Tensor] = None,
-                attention_plan: Optional[AttentionPlan] = None) -> Tensor:
+                attention_plan: Optional[AttentionPlan] = None,
+                mask_sanitized: bool = False) -> Tensor:
         if attention_plan is not None and self.training:
             raise ValueError("An attention plan requires evaluation mode")
         dtype = self.self_attn_qkv.weight.dtype
@@ -58,7 +59,8 @@ class IndividualTokenRefinerBlock(nn.Module):
         q = self.self_attn_q_norm(q).to(v)
         k = self.self_attn_k_norm(k).to(v)
         # Self-Attention
-        attn = (attention(q, k, v, mode="torch", attn_mask=attn_mask) if attention_plan is None
+        attn = (attention(q, k, v, mode="torch", attn_mask=attn_mask, mask_sanitized=mask_sanitized)
+                if attention_plan is None
                 else query_batched_attention(q, k, v, attention_plan))
         x = x.float() + apply_gate(self.self_attn_proj(attn), gate_msa.float())
         # FFN Layer
@@ -96,44 +98,67 @@ class IndividualTokenRefiner(nn.Module):
             ]
         )
 
-    def forward(self, x: Tensor, c: Tensor, mask: Optional[Tensor] = None,
-                attention_query_chunk_size: Optional[int] = None) -> Tensor:
+    def prepare_attention(
+        self,
+        seq_len: int,
+        mask: Optional[Tensor],
+        device: torch.device,
+        dtype: Optional[torch.dtype] = None,
+        attention_query_chunk_size: Optional[int] = None,
+    ):
+        """Build time-invariant refiner attention mask or plan once per sampling run."""
         if attention_query_chunk_size is not None and not self.training:
             plan = build_global_attention_plan(
-                x.shape[1], chunk_size=attention_query_chunk_size, valid_tokens=mask, device=x.device
+                seq_len, chunk_size=attention_query_chunk_size, valid_tokens=mask, device=device
             )
-            for block in self.blocks:
-                x = block(x, c, attention_plan=plan)
-            return x
+            return None, plan
         self_attn_mask = None
         if mask is not None:
             batch_size = mask.shape[0]
-            seq_len = mask.shape[1]
-            mask = mask.to(x.device)
-            # batch_size x 1 x seq_len x seq_len
+            mask = mask.to(device)
             self_attn_mask_1 = mask.view(batch_size, 1, 1, seq_len).repeat(1, 1, seq_len, 1)
-            # batch_size x 1 x seq_len x seq_len
             self_attn_mask_2 = self_attn_mask_1.transpose(2, 3)
-            # batch_size x 1 x seq_len x seq_len, 1 for broadcasting of num_heads
             self_attn_mask = (self_attn_mask_1 & self_attn_mask_2).bool()
-            # avoids self-attention weight being NaN for padding tokens
-            # assume the shape of self_attn_mask is [B, H, Q, K] and this is self-attention (Q==K==L)
             L = self_attn_mask.size(-1)
             diag = torch.eye(L, dtype=torch.bool, device=self_attn_mask.device).view(1, 1, L, L)
-            # mark which query row is "all False" (no visible key)
             all_false = ~self_attn_mask.any(dim=-1, keepdim=False)
-            # expand to [B, H, Q, K]; for these rows only, fall back to diagonal-only visibility
             all_false = all_false.unsqueeze(-1).expand(-1, -1, -1, L)
             self_attn_mask = torch.where(all_false, diag.expand_as(self_attn_mask), self_attn_mask)
-
-        if self_attn_mask is not None:
+            mask_dtype = dtype if dtype is not None else torch.float
             self_attn_mask = torch.where(
                 self_attn_mask,
-                torch.zeros_like(self_attn_mask, dtype=torch.float),
-                torch.full_like(self_attn_mask, float("-inf"), dtype=torch.float),
+                torch.zeros_like(self_attn_mask, dtype=mask_dtype),
+                torch.full_like(self_attn_mask, float("-inf"), dtype=mask_dtype),
             )
+        return self_attn_mask, None
+
+    def forward(
+        self,
+        x: Tensor,
+        c: Tensor,
+        mask: Optional[Tensor] = None,
+        attention_query_chunk_size: Optional[int] = None,
+        precomputed_mask: Optional[Tensor] = None,
+        precomputed_plan: Optional[AttentionPlan] = None,
+    ) -> Tensor:
+        if precomputed_plan is not None:
+            for block in self.blocks:
+                x = block(x, c, attention_plan=precomputed_plan)
+            return x
+        if precomputed_mask is not None:
+            for block in self.blocks:
+                x = block(x, c, precomputed_mask, mask_sanitized=True)
+            return x
+        self_attn_mask, plan = self.prepare_attention(
+            x.shape[1], mask, x.device, dtype=x.dtype,
+            attention_query_chunk_size=attention_query_chunk_size,
+        )
+        if plan is not None:
+            for block in self.blocks:
+                x = block(x, c, attention_plan=plan)
+            return x
         for block in self.blocks:
-            x = block(x, c, self_attn_mask)
+            x = block(x, c, self_attn_mask, mask_sanitized=True)
         return x
 
 
@@ -180,10 +205,56 @@ class SingleTokenRefiner(nn.Module):
             qkv_bias=qkv_bias,
         )
 
-    def forward(self, x: Tensor, t: Tensor, mask: Optional[Tensor] = None,
-                attention_query_chunk_size: Optional[int] = None) -> Tensor:
+    def prepare_context(
+        self,
+        x: Tensor,
+        mask: Optional[Tensor] = None,
+        attention_query_chunk_size: Optional[int] = None,
+    ) -> dict:
+        """Precompute time-invariant embeddings and attention masks across ODE steps."""
+        if mask is None:
+            context_aware_representations = x.mean(dim=1)
+        else:
+            mask_float = mask.float().unsqueeze(-1)
+            denom = mask_float.sum(dim=1).clamp_min(1e-5)
+            context_aware_representations = (x * mask_float).sum(dim=1) / denom
+        context_aware_representations = cast_to_module_dtype(context_aware_representations, self.context_encoder)
+        context_aware_representations = self.context_encoder(context_aware_representations).unsqueeze(1)
+
+        embedded_x = self.input_embedder(cast_to_module_dtype(x, self.input_embedder))
+        refiner_mask, refiner_plan = self.individual_token_refiner.prepare_attention(
+            embedded_x.shape[1],
+            mask,
+            embedded_x.device,
+            dtype=embedded_x.dtype,
+            attention_query_chunk_size=attention_query_chunk_size,
+        )
+        return {
+            "x": embedded_x,
+            "context_rep": context_aware_representations,
+            "attn_mask": refiner_mask,
+            "attention_plan": refiner_plan,
+        }
+
+    def forward(
+        self,
+        x: Tensor,
+        t: Tensor,
+        mask: Optional[Tensor] = None,
+        attention_query_chunk_size: Optional[int] = None,
+        prepared: Optional[dict] = None,
+    ) -> Tensor:
         t = cast_to_module_dtype(t, self.timestep_encoder)
         timestep_aware_representations = self.timestep_encoder(t)
+
+        if prepared is not None:
+            c = timestep_aware_representations + prepared["context_rep"]
+            return self.individual_token_refiner(
+                prepared["x"],
+                c,
+                precomputed_mask=prepared["attn_mask"],
+                precomputed_plan=prepared["attention_plan"],
+            )
 
         if mask is None:
             context_aware_representations = x.mean(dim=1)

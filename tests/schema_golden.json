@@ -1473,7 +1473,8 @@
     "device"
    ],
    [
-    "use_sibling_config"
+    "use_sibling_config",
+    "compile"
    ]
   ],
   "inputs": {
@@ -1506,6 +1507,13 @@
     {
      "default": true,
      "tooltip": "Read config.yml next to the checkpoint when present."
+    }
+   ],
+   "compile": [
+    "BOOLEAN",
+    {
+     "default": false,
+     "tooltip": "Compile the MMDiT network with torch.compile (reduce-overhead, dynamic) for faster sampling."
     }
    ]
   },

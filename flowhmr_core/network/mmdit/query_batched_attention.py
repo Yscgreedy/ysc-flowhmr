@@ -7,7 +7,9 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 from torch import Tensor
-from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.attention import sdpa_kernel
+
+from .attention import resolve_sdpa_backends
 
 
 def resolve_query_attention_config(backend=None, chunk_size=None) -> Tuple[str, int]:
@@ -209,7 +211,7 @@ def query_batched_attention(q: Tensor, k: Tensor, v: Tensor, plan: AttentionPlan
         return q.flatten(2)
     output = []
     keys = torch.arange(plan.length, device=q.device) if plan.valid_tokens is not None else None
-    with sdpa_kernel(SDPBackend.MATH):
+    with sdpa_kernel(resolve_sdpa_backends()):
         for chunk in plan.chunks:
             q_chunk = q[:, chunk.query_start:chunk.query_stop].transpose(1, 2)
             indices = chunk.key_indices

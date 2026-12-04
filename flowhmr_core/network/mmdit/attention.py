@@ -1,5 +1,6 @@
 import math
-from typing import Optional, Tuple, Union
+import os
+from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -25,6 +26,35 @@ MEMORY_LAYOUT = {
 }
 
 
+def resolve_sdpa_backends() -> List[SDPBackend]:
+    """Select SDPA kernels: fused CUDA backends first with MATH fallback.
+
+    Set ``FLOWHMR_SDPA_BACKEND=math`` to force the deterministic MATH kernel.
+    """
+    mode = os.environ.get("FLOWHMR_SDPA_BACKEND", "auto").strip().lower()
+    if mode == "math":
+        return [SDPBackend.MATH]
+    if mode != "auto":
+        raise ValueError(f"FLOWHMR_SDPA_BACKEND must be 'auto' or 'math', got {mode!r}")
+    backends: List[SDPBackend] = []
+    for name in ("CUDNN_ATTENTION", "EFFICIENT_ATTENTION", "MATH"):
+        backend = getattr(SDPBackend, name, None)
+        if backend is not None:
+            backends.append(backend)
+    return backends or [SDPBackend.MATH]
+
+
+def sanitize_attn_mask(attn_mask: Tensor, dtype: Optional[torch.dtype] = None) -> Tensor:
+    """Cast additive masks to ``dtype`` and unmask all-blocked query rows once."""
+    if attn_mask.dtype == torch.bool:
+        fully_masked = ~attn_mask.any(dim=-1, keepdim=True)
+        return attn_mask | fully_masked
+    if dtype is not None and attn_mask.dtype != dtype:
+        attn_mask = attn_mask.to(dtype)
+    fully_masked = torch.isinf(attn_mask).all(dim=-1, keepdim=True)
+    return attn_mask.masked_fill(fully_masked, 0.0)
+
+
 def attention(
     q: Tensor,
     k: Tensor,
@@ -41,6 +71,7 @@ def attention(
     training: bool = True,
     return_attn: bool = False,
     gate: Optional[Tensor] = None,
+    mask_sanitized: bool = False,
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
     if return_attn and mode == "flash":
         mode = "torch"
@@ -57,20 +88,15 @@ def attention(
 
     if not return_attn:
         if mode == "torch":
-            if attn_mask is not None and attn_mask.dtype != torch.bool:
-                attn_mask = attn_mask.to(q.dtype)
             if attn_mask is not None:
-                if attn_mask.dtype == torch.bool:
-                    fully_masked = ~attn_mask.any(dim=-1, keepdim=True)
-                    attn_mask = attn_mask | fully_masked
-                else:
-                    fully_masked = torch.isinf(attn_mask).all(dim=-1, keepdim=True)
-                    attn_mask = attn_mask.masked_fill(fully_masked, 0.0)
-            # The fused CUDA SDPA backend is unstable for the per-sample 4-D
-            # additive narrowband mask used here. Sequence lengths vary per batch,
-            # and padded context queries can contain fully-masked rows. Force the
-            # deterministic math backend; max total length is small (<= 240).
-            with sdpa_kernel(SDPBackend.MATH):
+                if not mask_sanitized:
+                    attn_mask = sanitize_attn_mask(attn_mask, q.dtype)
+                elif attn_mask.dtype != torch.bool and attn_mask.dtype != q.dtype:
+                    attn_mask = attn_mask.to(q.dtype)
+            # Fully-masked rows are already unmasked above (or pre-sanitized
+            # outside the ODE loop), so fused SDPA backends (cuDNN / memory-
+            # efficient) are safe to try before falling back to MATH.
+            with sdpa_kernel(resolve_sdpa_backends()):
                 x = F.scaled_dot_product_attention(
                     q,
                     k,

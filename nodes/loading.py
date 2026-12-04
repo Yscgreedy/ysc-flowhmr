@@ -38,6 +38,8 @@ class FlowHMRModelLoader(io.ComfyNode):
                 io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
                 io.Boolean.Input("use_sibling_config", default=True, optional=True,
                                  tooltip="Read config.yml next to the checkpoint when present."),
+                io.Boolean.Input("compile", default=False, optional=True,
+                                 tooltip="Compile the MMDiT network with torch.compile (reduce-overhead, dynamic) for faster sampling."),
             ],
             outputs=[
                 MODEL.Output("model"),
@@ -46,7 +48,7 @@ class FlowHMRModelLoader(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, checkpoint, precision, device, use_sibling_config=True) -> io.NodeOutput:
+    def execute(cls, checkpoint, precision, device, use_sibling_config=True, compile=False) -> io.NodeOutput:
         path = _support.resolve_model_file(core_paths.FOLDER_FLOWHMR, checkpoint, core_paths.FLOWHMR_CKPT)
         path = _support.require(path, f"FlowHMR checkpoint not found under models/{core_paths.FOLDER_FLOWHMR}")
         dtype = _support.torch_dtype(precision)
@@ -56,12 +58,13 @@ class FlowHMRModelLoader(io.ComfyNode):
             sibling = os.path.join(os.path.dirname(path), core_paths.FLOWHMR_CONFIG)
             if os.path.isfile(sibling):
                 config_path = sibling
-        key = ("flowhmr", os.path.abspath(path), precision, str(target))
+        use_compile = bool(compile)
+        key = ("flowhmr", os.path.abspath(path), precision, str(target), use_compile)
         cached = _cache.get(key)
         if cached is not None:
             return io.NodeOutput(cached, _report(cached))
         _admit(path, precision, target)
-        model = load_model(path, config_path=config_path, device=target, dtype=dtype)
+        model = load_model(path, config_path=config_path, device=target, dtype=dtype, compile_model=use_compile)
         _cache.put(key, model)
         return io.NodeOutput(model, _report(model))
 
@@ -231,7 +234,7 @@ def _admit(path, precision, device):
 def _report(model):
     lines = [
         f"checkpoint: {model.checkpoint_path}",
-        f"device: {model.device}  dtype: {model.dtype}",
+        f"device: {model.device}  dtype: {model.dtype}  compiled: {getattr(model, 'compiled', False)}",
         f"latent_dim: {model.latent_dim}  fps: {model.fps}  max_frame: {model.max_frame}",
         f"steps: {model.validation_steps}  pred_type: {model.pred_type}  motion_style: {model.motion_style}",
     ]

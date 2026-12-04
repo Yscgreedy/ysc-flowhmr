@@ -1,10 +1,13 @@
 """Timeline cleanup nodes."""
 
+import os
+
 import torch
 
 from comfy_api.latest import io
 
-from ..flowhmr_core import kinematics, metrics, motionops, seam
+from ..flowhmr_core import geocalib_adapter, kinematics, metrics, motionops, paths as core_paths, seam, sources
+from . import _cache, _support
 
 CATEGORY = "YSC/FlowHMR/Postprocess"
 
@@ -161,6 +164,8 @@ class FlowHMRFloorAlign(io.ComfyNode):
                              tooltip="Frames used to find the lowest point. 0 measures every frame, which costs one skinned pass per frame but leaves no unsampled frame below the floor. min and series always measure every frame."),
                 io.Combo.Input("mode", options=list(motionops.FLOOR_MODES), default="median", optional=True,
                                tooltip="median: one constant from the lowest 5 cm of samples (upstream). min: one constant from the clip minimum, so nothing sinks. series: one shift per frame from the ground track Foot Contact IK wrote, so every frame lands on its own ground. Use series (or min) instead of hand-tuning target_height."),
+                io.Custom("FLOWHMR_CAMERA").Input("camera", optional=True,
+                                                  tooltip="Optional camera carrying GeoCalib gravity_R; levels tilted/pitched shots to Y-up before aligning the floor."),
             ],
             outputs=[
                 Motion.Output("motion"),
@@ -170,8 +175,12 @@ class FlowHMRFloorAlign(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, motion, body, target_height, samples=24, mode="median") -> io.NodeOutput:
+    def execute(cls, motion, body, target_height, samples=24, mode="median", camera=None) -> io.NodeOutput:
         body = body.to(motion["rot6d"].device)
+        gravity_note = ""
+        if camera is not None and camera.get("gravity_R") is not None:
+            motion = geocalib_adapter.align_motion_gravity(motion, camera["gravity_R"])
+            gravity_note = " | gravity leveled"
         frames = motion["rot6d"].shape[1]
         ground = motion.get(motionops.GROUND_KEY)
         note = ""
@@ -199,7 +208,66 @@ class FlowHMRFloorAlign(io.ComfyNode):
                   f"shift {applied} | target {float(target_height):+.4f} m")
         if ground is not None:
             report += f" | ground median {float(ground.median()):+.4f} m, span {float(ground.max() - ground.min()) * 1000.0:.2f} mm"
-        return io.NodeOutput(result, float(info["shift"]), report + note)
+        return io.NodeOutput(result, float(info["shift"]), report + gravity_note + note)
+
+
+class FlowHMRGravityAlign(io.ComfyNode):
+    """Level a tilted or pitched FlowHMR motion to true gravity Y-up via GeoCalib."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRGravityAlign",
+            display_name="Motion Gravity Align",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion"),
+                io.Custom("FLOWHMR_CAMERA").Input("camera", optional=True,
+                                                  tooltip="Camera carrying gravity_R from VGGT Camera Estimate (with gravity_align enabled)."),
+                io.Image.Input("image", optional=True,
+                               tooltip="Source frames used to estimate gravity with GeoCalib when camera has no gravity_R."),
+                io.String.Input("geocalib_source", default="", multiline=False, optional=True,
+                                tooltip="Directory containing the geocalib package; empty uses bundled third_party/geocalib_inference."),
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.GEOCALIB_CKPT),
+                               optional=True),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto", optional=True),
+                io.Boolean.Input("offload_after", default=False, optional=True),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+                io.String.Output("report"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, motion, camera=None, image=None, geocalib_source="", checkpoint="",
+                device="auto", offload_after=False) -> io.NodeOutput:
+        if camera is not None and camera.get("gravity_R") is not None:
+            aligned = geocalib_adapter.align_motion_gravity(motion, camera["gravity_R"])
+            report = (f"gravity align | from camera | roll {float(camera.get('roll_deg', 0.0)):+.2f} deg, "
+                      f"pitch {float(camera.get('pitch_deg', 0.0)):+.2f} deg")
+            return io.NodeOutput(aligned, report)
+        if image is None:
+            raise ValueError("Motion Gravity Align requires either a camera with gravity_R or an image clip")
+        geo_source, _ = sources.require("geocalib", geocalib_source)
+        target = _support.torch_device(device)
+        ckpt = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.GEOCALIB_CKPT)
+        ckpt = _support.require(ckpt, f"GeoCalib checkpoint not found under models/{core_paths.FOLDER_PERCEPTION}")
+        key = ("geocalib", geo_source, os.path.abspath(ckpt), str(target))
+        model = _cache.get(key) or _cache.put(
+            key, geocalib_adapter.load_geocalib(geo_source, ckpt, device=target))
+        model.activate(target)
+        try:
+            gravity = geocalib_adapter.estimate_gravity(model, _support.frames_view(image))
+        finally:
+            if offload_after:
+                model.cpu()
+                _support.free_memory()
+        aligned = geocalib_adapter.align_motion_gravity(motion, gravity["R_align"])
+        report = (f"gravity align | geocalib ({gravity['samples']} frames) | "
+                  f"roll {gravity['roll_deg']:+.2f} deg, pitch {gravity['pitch_deg']:+.2f} deg")
+        return io.NodeOutput(aligned, report)
 
 
 class FlowHMRFootLock(io.ComfyNode):

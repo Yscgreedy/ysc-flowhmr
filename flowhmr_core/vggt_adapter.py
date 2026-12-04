@@ -90,19 +90,17 @@ def load_vggt(source_dir, checkpoint, device="cpu", compact=True):
 
 
 def _preprocess_frames(frames, image_resolution=IMAGE_RESOLUTION):
-    """VGGT's balanced preprocessing on in-memory uint8 frames; the path loader needs PNGs."""
+    """VGGT's max_size uncropped preprocessing on in-memory uint8 frames."""
     from torchvision import transforms as TF
-    from vggt_omega.utils.load_fn import (_balanced_target_shape,
-                                          _crop_to_supported_aspect_ratio,
-                                          _pad_images_to_common_size)
+    from vggt_omega.utils.load_fn import _max_size_target_shape, _pad_images_to_common_size
 
     to_tensor = TF.ToTensor()
     images, shapes = [], set()
     arrays = frames.permute(0, 2, 3, 1).cpu().numpy()
     for array in arrays:
-        image = _crop_to_supported_aspect_ratio(Image.fromarray(array, mode="RGB"))
+        image = Image.fromarray(array, mode="RGB")
         width, height = image.size
-        target_h, target_w = _balanced_target_shape(height / max(width, 1), image_resolution, 16)
+        target_h, target_w = _max_size_target_shape(height / max(width, 1), image_resolution, 16)
         image = image.resize((target_w, target_h), Image.Resampling.BICUBIC)
         tensor = to_tensor(image)
         shapes.add((tensor.shape[1], tensor.shape[2]))
@@ -164,6 +162,26 @@ def _slerp_expand(rotation, picks, total):
     track = Slerp(index.numpy(), Rotation.from_matrix(rotation.double().numpy()))
     filled = track(target.numpy()).as_matrix()
     return torch.from_numpy(filled).to(rotation.dtype)
+
+
+def _expand_intrinsics(intrinsic, picks, total, height, width):
+    """Linearly interpolate sampled (N, 3, 3) intrinsics onto every clip frame."""
+    if intrinsic is None or intrinsic.numel() == 0 or not picks:
+        return intrinsic_from_image(torch.empty(1, height, width)).unsqueeze(0).expand(total, 3, 3).clone()
+    intrinsic = intrinsic.detach().float().cpu()
+    if intrinsic.ndim == 2:
+        return intrinsic.unsqueeze(0).expand(total, 3, 3).clone()
+    if len(picks) == total:
+        return intrinsic
+    if len(picks) == 1:
+        return intrinsic[0:1].expand(total, 3, 3).clone()
+    idx = torch.as_tensor(picks, dtype=torch.long)
+    frames = torch.arange(total, dtype=torch.long).clamp(min=picks[0], max=picks[-1])
+    right = torch.searchsorted(idx, frames, right=True).clamp(1, len(picks) - 1)
+    left = right - 1
+    span = (idx[right] - idx[left]).clamp_min(1).float()
+    weight = ((frames - idx[left]).float() / span).clamp(0.0, 1.0)[:, None, None]
+    return intrinsic[left] * (1.0 - weight) + intrinsic[right] * weight
 
 
 def _is_static(rotation, valid=None, tolerance=1e-3):
@@ -285,14 +303,20 @@ def estimate_camera(camera_model, frames, interval=1, image_resolution=IMAGE_RES
         print(f"  [vggt] {sampled_report}")
 
     good = torch.nonzero(sampled_valid, as_tuple=False).flatten().tolist()
+    intrinsic_cpu = intrinsic.detach().float().cpu()
     if len(good) == len(picks):
         expanded_rotation = _slerp_expand(rotation, picks, total)
+        expanded_intrinsic = _expand_intrinsics(intrinsic_cpu, picks, total, height, width)
     elif len(good) >= 2:
-        expanded_rotation = _slerp_expand(rotation[good], [picks[i] for i in good], total)
+        good_picks = [picks[i] for i in good]
+        expanded_rotation = _slerp_expand(rotation[good], good_picks, total)
+        expanded_intrinsic = _expand_intrinsics(intrinsic_cpu[good], good_picks, total, height, width)
     elif len(good) == 1:
         expanded_rotation = rotation[good[0]:good[0] + 1].expand(total, 3, 3).clone()
+        expanded_intrinsic = _expand_intrinsics(intrinsic_cpu[good[0]:good[0] + 1], [picks[good[0]]], total, height, width)
     else:
         expanded_rotation = torch.eye(3, dtype=rotation.dtype).repeat(total, 1, 1)
+        expanded_intrinsic = _expand_intrinsics(None, [], total, height, width)
 
     frame_index = torch.tensor(picks)
     # Which sample each frame was interpolated from.  The slerp above already gave
@@ -307,7 +331,7 @@ def estimate_camera(camera_model, frames, interval=1, image_resolution=IMAGE_RES
         f"{int((~raw_valid).sum())}/{total} frames carry no valid camera sample")
     return {
         "rotation": expanded_rotation,
-        "intrinsic": intrinsic.detach().float().cpu()[0],
+        "intrinsic": expanded_intrinsic,
         "frame_index": frame_index,
         "sampled": rotation,
         "valid": valid,
@@ -345,7 +369,8 @@ def camera_report(camera):
         parts.append("no intrinsic")
     else:
         intrinsic = torch.as_tensor(intrinsic).float()
-        parts.append(f"fx={float(intrinsic[0, 0]):.1f} fy={float(intrinsic[1, 1]):.1f}")
+        first_k = intrinsic[0] if intrinsic.ndim == 3 else intrinsic
+        parts.append(f"fx={float(first_k[0, 0]):.1f} fy={float(first_k[1, 1]):.1f}")
     parts.append("static camera" if _is_static(rotation, valid) else "moving camera")
     # The frames the slerp had to cover: a failed sample costs its neighbours a
     # camera move of their own, so how many there were is what the user reads here.
@@ -358,6 +383,9 @@ def camera_report(camera):
         parts.append(f"fell back to {int(budget)} samples after out of memory")
     else:
         parts.append("no fallback")
+    if camera.get("gravity_R") is not None:
+        parts.append(f"gravity roll={float(camera.get('roll_deg', 0.0)):+.1f} deg "
+                     f"pitch={float(camera.get('pitch_deg', 0.0)):+.1f} deg")
     return ", ".join(parts)
 
 

@@ -30,6 +30,7 @@ SAM3D_MHR = "assets/mhr_model.pt"
 VGGT_CKPT = "vggt_omega_1b_512.pt"
 YOLOX_CKPT = "yolox_l.pth"
 SAM2_CKPT = "sam2/sam2.1_hiera_small.pt"
+GEOCALIB_CKPT = "geocalib/pinhole.tar"
 HAMER_CKPT = "hamer.ckpt"
 # Only the HaMeR hand refinement needs these; the body path never loads them.
 MANO_LEFT = "mano_v1_2/models/MANO_LEFT.pkl"

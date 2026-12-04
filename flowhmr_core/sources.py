@@ -22,6 +22,7 @@ SOURCES = {
     "sam3d": ("sam-3d-body", "sam_3d_body"),
     "hamer": ("hamer_inference", "hamer"),
     "vggt": ("vggt-omega", "vggt_omega"),
+    "geocalib": ("geocalib_inference", "geocalib"),
 }
 
 def resolve(name, value):

@@ -163,6 +163,12 @@ def _frozen_join(first, second):
 class FrozenJoinTest(unittest.TestCase):
     def test_a_join_without_spans_is_the_join_of_before(self):
         first, second = _takes(MOTION, [(0, 24), (24, 48)])
+        # Motion Trim stamps source_span for seam tracking; drop it here so the
+        # inputs really carry no spans, then also verify the tracked join updates it.
+        tracked, _ = _concat(first, second)
+        self.assertEqual(tuple(tracked["source_span"]), (0, 48))
+        for take in (first, second):
+            take.pop("source_span", None)
         joined, _ = _concat(first, second)
         reference = _frozen_join(first, second)
         self.assertEqual(set(joined) - set(reference), set(SPANS),

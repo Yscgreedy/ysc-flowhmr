@@ -258,7 +258,7 @@ def multi_level_contacts(joints, contact, fps, *, gap=LEVEL_GAP, floor=None):
     # Only where the prediction said nothing at all may the geometry name a point.
     level = grade((level == LEVEL_NONE) & down.all(dim=-1), LEVEL_SOLE)
     if int(gap) > 0:
-        level = _bridge(level, int(gap))
+        level = _bridge(level, int(gap), supported)
     planted = level > LEVEL_NONE
     merged = torch.zeros((batch, frames, len(C.FOOT_POINTS)), dtype=torch.bool, device=joints.device)
     merged[..., 0::2] = planted
@@ -370,17 +370,10 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
         solved[item * frames:(item + 1) * frames] = posed
 
     solved_frames = active.any(dim=-1) if plant and float(strength) > 0.0 else torch.zeros_like(active[..., 0])
-    published = rot6d.clone()
     fixed = rotation_matrix_to_rot6d(solved.reshape(batch, frames, 52, 3, 3)).to(dtype)
     if 0.0 < float(strength) < 1.0:
         fixed = blend_rot6d(rot6d, fixed, float(strength))
-    weight = C._fade(active, max(1, round(C.FADE_SECONDS * fps)))
-    for foot, chain in enumerate(K.LEGS):
-        if not bool(solved_frames.any()) or not bool(active[..., foot].any()):
-            continue
-        ramp = weight[..., foot, None]
-        for joint in chain:
-            published[..., joint, :] = C._mix(rot6d[..., joint, :], fixed[..., joint, :], ramp)
+    published = C.publish_legs(rot6d, fixed, active, max(1, round(C.FADE_SECONDS * fps))) if bool(solved_frames.any()) else rot6d.clone()
     trans_out[..., 1] = trans_out[..., 1] - (drop - bias) * float(strength)
 
     result = dict(motion)
@@ -512,8 +505,12 @@ def _run_start(flags):
         .values.clamp_min(0)
 
 
-def _bridge(level, gap):
-    """Fill a hole of up to gap frames between two runs of one foot, at the higher level."""
+def _bridge(level, gap, supported=None):
+    """Fill a hole of up to gap frames between two runs of one foot, at the higher level.
+
+    When `supported` is given, every frame in the hole must also pass the
+    geometry gate so a fast swing between two plants is never pinned to the floor.
+    """
     batch, frames, _ = level.shape
     result = level.clone()
     for item in range(batch):
@@ -521,7 +518,7 @@ def _bridge(level, gap):
             runs = C._runs(result[item, :, foot] > LEVEL_NONE)
             for before, after in zip(runs, runs[1:]):
                 hole = after[0] - before[1]
-                if 0 < hole <= gap:
+                if 0 < hole <= gap and (supported is None or bool(supported[item, before[1]:after[0], foot].all())):
                     result[item, before[1]:after[0], foot] = torch.maximum(
                         result[item, before[1] - 1, foot], result[item, after[0], foot])
     return result

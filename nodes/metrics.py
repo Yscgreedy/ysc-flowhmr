@@ -19,6 +19,8 @@ Intrinsics = io.Custom("FLOWHMR_INTRINSICS")
 Segments = io.Custom("FLOWHMR_SEGMENTS")
 Boxes = io.Custom("FLOWHMR_BOXES")
 Tensor = io.Custom("TENSOR")
+Visibility = io.Custom("FLOWHMR_VISIBILITY")
+SubjectProfile = io.Custom("FLOWHMR_SUBJECT_PROFILE")
 
 
 class FlowHMRMotionMetrics(io.ComfyNode):
@@ -47,6 +49,10 @@ class FlowHMRMotionMetrics(io.ComfyNode):
                 io.Int.Input("person", default=0, min=0, max=5, step=1, optional=True),
                 Boxes.Input("boxes", optional=True,
                             tooltip="Tracked person boxes, the fallback when there are no masks: overlap of the projected silhouette box instead of a mask IoU."),
+                Visibility.Input("visibility", optional=True,
+                                 tooltip="Part visibility. Adds an in-frame metric row and restricts the reprojection IoU to frames the whole body is in."),
+                SubjectProfile.Input("subject_profile", optional=True,
+                                     tooltip="Cross-shot subject profile; its measured height becomes the reprojection reference instead of 1.70 m."),
             ],
             outputs=[
                 io.String.Output("report"),
@@ -61,7 +67,8 @@ class FlowHMRMotionMetrics(io.ComfyNode):
 
     @classmethod
     def execute(cls, motion, body, reference=None, floor_mode="auto", floor=0.0,
-                camera=None, intrinsics=None, segments=None, person=0, boxes=None) -> io.NodeOutput:
+                camera=None, intrinsics=None, segments=None, person=0, boxes=None,
+                visibility=None, subject_profile=None) -> io.NodeOutput:
         motion = motionops.require_keys(
             motion, ("rot6d", "shapes"),
             hint="FlowHMR Decode Latent (or FlowHMR Load Motion NPZ) writes the motion this node measures")
@@ -80,16 +87,30 @@ class FlowHMRMotionMetrics(io.ComfyNode):
             person_boxes = segments["mask_boxes"][index]
         rotation = None if camera is None else camera.get("rotation")
         # Skinning a whole clip is pure inference and the largest allocation here.
+        if visibility is None:
+            visibility = motion.get("visibility")
         with torch.inference_mode():
             values, report = metrics.summarize(motion, body, float(motion.get("fps", 30.0)), plane, reference)
+            if visibility is not None:
+                split = metrics.summarize_with_visibility(
+                    motion, body, visibility, float(motion.get("fps", 30.0)), plane)
+                in_frame = split["in_frame"]
+                report += (f"\n  in-frame {in_frame['visible_ratio'] * 100:.0f}% of joints | "
+                           f"jitter {in_frame['jitter']:.3g} | accel {in_frame['accel_mean']:.3g} "
+                           f"m/s^2 | root accel {in_frame['root_accel']:.3g} m/s^2")
             overlap = None
             if masks is not None or person_boxes is not None:
-                overlap = metrics.reprojection(body, motion, intrinsics, rotation, masks, person_boxes)
+                overlap = metrics.reprojection(body, motion, intrinsics, rotation, masks, person_boxes,
+                                               visibility=visibility,
+                                               subject_profile=subject_profile)
         iou, series = -1.0, torch.zeros(0)
         if overlap is not None:
             report += (f"\n  reprojection IoU  {overlap['median']:.3f} median  {overlap['p5']:.3f} p5  "
                        f"[{overlap['source']}, {overlap['frames']} frames, body at {overlap['depth_m']:.2f} m "
                        f"for a {overlap['reference_m']:.2f} m reference]")
+            if "in_frame_iou" in overlap:
+                report += (f"\n  in-frame IoU     {overlap['in_frame_iou']:.3f} over "
+                           f"{overlap['in_frame_frames']} frames")
             iou, series = overlap["median"], overlap["series"]
         # Last line on purpose: the rows above are the measurement, this says how
         # far those rows have been checked.

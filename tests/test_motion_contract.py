@@ -202,6 +202,8 @@ EXPECTED_IO = {
             ('optional', 'segments', 'FLOWHMR_SEGMENTS', {}),
             ('optional', 'person', 'INT', {'default': 0, 'min': 0, 'max': 5, 'step': 1}),
             ('optional', 'boxes', 'FLOWHMR_BOXES', {}),
+            ('optional', 'visibility', 'FLOWHMR_VISIBILITY', {}),
+            ('optional', 'subject_profile', 'FLOWHMR_SUBJECT_PROFILE', {}),
         ],
         "returns": ('STRING', 'FLOAT', 'FLOAT', 'FLOAT', 'FLOAT', 'FLOAT', 'TENSOR'),
         "return_names": (
@@ -224,6 +226,7 @@ EXPECTED_IO = {
             ('optional', 'pelvis_drop', 'FLOAT', {'default': 0.05, 'min': -0.25, 'max': 0.25, 'step': 0.01}),
             ('optional', 'max_knee_flex', 'FLOAT', {'default': 160.0, 'min': 90.0, 'max': 175.0, 'step': 1.0}),
             ('optional', 'contact_adv', ('off', 'root', 'anchor', 'levels', 'full'), {'default': 'off'}),
+            ('optional', 'visibility', 'FLOWHMR_VISIBILITY', {}),
         ],
         "returns": ('FLOWHMR_MOTION', 'STRING', 'TENSOR'),
         "return_names": (
@@ -239,6 +242,7 @@ EXPECTED_IO = {
             ('optional', 'strength', 'FLOAT', {'default': 0.6, 'min': 0.0, 'max': 1.0, 'step': 0.05}),
             ('optional', 'max_residual_deg', 'FLOAT', {'default': 6.0, 'min': 0.0, 'max': 20.0, 'step': 0.5}),
             ('optional', 'guard', 'BOOLEAN', {'default': True}),
+            ('optional', 'visibility', 'FLOWHMR_VISIBILITY', {}),
         ],
         "returns": ('FLOWHMR_MOTION', 'STRING'),
         "return_names": (

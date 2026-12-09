@@ -139,9 +139,32 @@ def _as_rgb_frames(frames, total):
     return frames[:total]
 
 
+def _hand_visibility_track(hand_visibility, frames):
+    """(T, 2) float visibility in [0, 1], or None."""
+    if hand_visibility is None:
+        return None
+    array = hand_visibility.detach().cpu().numpy() if torch.is_tensor(hand_visibility) else np.asarray(hand_visibility)
+    array = np.asarray(array, dtype=np.float32).squeeze()
+    if array.ndim == 0:
+        array = np.full((frames, 2), float(array), dtype=np.float32)
+    elif array.ndim == 1:
+        array = np.repeat(array[:, None], 2, axis=1) if len(array) == frames else np.full((frames, 2), float(array[0]))
+    elif array.shape[1] != 2 and array.shape[0] == 2:
+        array = array.T
+    if array.shape != (frames, 2):
+        raise ValueError(f"hand_visibility must be (T, 2) with T={frames}, got {np.shape(hand_visibility)}")
+    return np.clip(array, 0.0, 1.0).astype(np.float32, copy=False)
+
+
 @torch.inference_mode()
-def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, progress_callback=None, fps=30.0):
-    """frames (BCHW 0..1 or HWC uint8 sequence) + hand_boxes (T,2,4) xyxy -> finger rotations."""
+def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, progress_callback=None,
+                 fps=30.0, hand_visibility=None):
+    """frames (BCHW 0..1 or HWC uint8 sequence) + hand_boxes (T,2,4) xyxy -> finger rotations.
+
+    ``hand_visibility`` (T, 2) optionally drops frames whose hand is cut by the
+    frame edge or covered, so a truncated hand is not refined from a crop that
+    does not contain it.
+    """
     from scipy.ndimage import gaussian_filter1d
     from scipy.spatial.transform import Rotation
 
@@ -160,6 +183,9 @@ def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, 
     size = clean[..., 2:] - clean[..., :2]
     inside = np.maximum(0, np.minimum(clean[..., 2:], [width, height]) - np.maximum(clean[..., :2], 0))
     valid = finite & (size.min(-1) > 2) & (inside.min(-1) >= 4) & (inside.prod(-1) >= 0.1 * size.prod(-1))
+    visibility = _hand_visibility_track(hand_visibility, total)
+    if visibility is not None:
+        valid = valid & (visibility > 0.05)
     sampled = _sample_mask(valid, stride)
     rotations = np.tile(np.eye(3, dtype=np.float32), (total, 2, FINGER_JOINTS, 1, 1))
     if not sampled.any():
@@ -226,10 +252,19 @@ def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, 
     return rotations, valid, len(items)
 
 
-def merge_fingers(motion, rotations, valid, fade_frames=2):
-    """Overlay the 15 local finger joints per hand; keep both wrists and the body."""
+def merge_fingers(motion, rotations, valid, fade_frames=2, hand_visibility=None):
+    """Overlay the 15 local finger joints per hand; keep both wrists and the body.
+
+    ``hand_visibility`` is an optional (T, 2) track in [0, 1].  It multiplies
+    the per-frame overlay weight, so a hand that is partially out of frame
+    fades back to FlowHMR's own fingers instead of being distorted by a crop
+    that only saw part of it.  ``None`` keeps the historical output bit for bit.
+    """
     from .motionops import blend_rot6d
 
+    rotations = rotations.detach().cpu().numpy() if torch.is_tensor(rotations) else np.asarray(rotations)
+    valid = valid.detach().cpu().numpy() if torch.is_tensor(valid) else np.asarray(valid)
+    valid = valid.astype(bool, copy=False)
     pose = motion["rot6d"]
     if pose.ndim != 4 or pose.shape[2:] != (52, 6):
         raise ValueError(f"Hand refinement expects (B, T, 52, 6) SMPL-H motion, got {tuple(pose.shape)}")
@@ -242,6 +277,7 @@ def merge_fingers(motion, rotations, valid, fade_frames=2):
     result = dict(motion)
     result["rot6d"] = pose.clone()
     written = 0
+    visibility = _hand_visibility_track(hand_visibility, frames)
     for side, offset in ((0, 22), (1, 37)):
         mask = torch.from_numpy(valid[:, side]).to(device=pose.device)
         if not bool(mask.any()):
@@ -249,8 +285,8 @@ def merge_fingers(motion, rotations, valid, fade_frames=2):
         # FlowHMR stores the first two matrix columns, interleaved as 3x2.
         hand = rotations[valid[:, side], side, :, :, :2].reshape(-1, FINGER_JOINTS, 6)
         hand_t = torch.from_numpy(hand).to(pose).unsqueeze(0).expand(batch, -1, -1, -1)
+        weights = np.ones(frames, dtype=np.float32)
         if fade_frames > 0:
-            weights = np.ones(frames, dtype=np.float32)
             for start, stop in _runs(valid[:, side]):
                 span = stop - start
                 f_in = min(fade_frames, span) if start > 0 else 0
@@ -261,8 +297,14 @@ def merge_fingers(motion, rotations, valid, fade_frames=2):
                 if f_out > 0:
                     t = np.linspace(0.0, 1.0, f_out + 2, dtype=np.float32)[1:-1][::-1]
                     weights[stop - f_out:stop] = np.minimum(weights[stop - f_out:stop], t * t * (3.0 - 2.0 * t))
+        if visibility is not None:
+            weights = weights * visibility[:, side]
+        if fade_frames > 0 or visibility is not None:
             alpha = torch.from_numpy(weights[valid[:, side]]).to(device=pose.device, dtype=torch.float32).view(1, -1, 1, 1)
-            hand_t = blend_rot6d(pose[:, mask, offset:offset + FINGER_JOINTS], hand_t, alpha)
+            blended = blend_rot6d(pose[:, mask, offset:offset + FINGER_JOINTS], hand_t, alpha)
+            # A zero weight means the hand is not in the frame: keep FlowHMR's
+            # own rotation bit for bit instead of a round-tripped alpha=0 blend.
+            hand_t = torch.where(alpha > 0.0, blended, pose[:, mask, offset:offset + FINGER_JOINTS])
         result["rot6d"][:, mask, offset:offset + FINGER_JOINTS] = hand_t
         written += int(mask.sum()) * batch
     result["root_rot6d"] = result["rot6d"][:, :, 0]

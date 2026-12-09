@@ -21,6 +21,7 @@ from . import kinematics as K
 from .geometry import (angle_axis_to_rotation_matrix, rotation_matrix_to_angle_axis,
                        rotation_matrix_to_rot6d, rot6d_to_rotation_matrix)
 from .motionops import DERIVED_KEYS, blend_rot6d, smoothstep
+from .truncation import VISIBILITY_GATE, foot_visibility
 
 ANKLES = (7, 8)
 TOES = (10, 11)
@@ -220,8 +221,16 @@ def _residual(rot6d, heel, fore, world, weight, max_deg):
     return result
 
 
-def level_soles(motion, body, strength=0.6, max_residual_deg=6.0, guard=True):
-    """Level planted soles; returns the motion and the diagnostics behind report()."""
+def level_soles(motion, body, strength=0.6, max_residual_deg=6.0, guard=True, visibility=None):
+    """Level planted soles; returns the motion and the diagnostics behind report().
+
+    ``visibility`` gates the support mask by the left/right foot tracks: a foot
+    the shot does not contain cannot be a support span, so its ankle is left as
+    the decoder wrote it.  ``None`` runs the historical arithmetic bit for bit;
+    when omitted the motion's own ``visibility`` key is read.
+    """
+    if visibility is None:
+        visibility = motion.get("visibility")
     rotations = motion["rot6d"]
     batch, frames, joints = rotations.shape[:3]
     dtype = rotations.dtype
@@ -254,6 +263,9 @@ def level_soles(motion, body, strength=0.6, max_residual_deg=6.0, guard=True):
         floor = ground.to(device=low.device, dtype=low.dtype)[..., None]
         metrics["floor_source"] = "motion"
     support = _support(motion.get("foot_contacts"), low, (heel + fore) * 0.5, fps, floor)
+    v_foot = foot_visibility(visibility, batch, frames, support.device, torch.float64)
+    if v_foot is not None:
+        support = support & (v_foot > VISIBILITY_GATE)
     spans, ramp = _plan(support, fore - heel, fps)
     metrics["spans"] = len(spans)
     if not spans:

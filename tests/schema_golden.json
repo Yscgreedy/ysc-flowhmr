@@ -657,7 +657,8 @@
     "floor_height",
     "pelvis_drop",
     "max_knee_flex",
-    "contact_adv"
+    "contact_adv",
+    "visibility"
    ]
   ],
   "inputs": {
@@ -758,6 +759,12 @@
      "default": "off",
      "tooltip": "The second half of this pass, one stage at a time. levels: hold the point the prediction says is down, so a toe plant is pinned at the toe (slip p95 -55% on the captured clip, at the cost of letting the ankle roll). root: a root least squares inside a 3 cm/s band, for a long shot whose root drifts. anchor: let a plant the leg cannot reach roll instead of sliding. full: root + levels. off is the pass this node has always run, bit for bit."
     }
+   ],
+   "visibility": [
+    "FLOWHMR_VISIBILITY",
+    {
+     "tooltip": "Part visibility. A foot below the in-frame gate is not planted and cannot sink the pelvis or pull the root; unwired, the motion's own visibility key is read."
+    }
    ]
   },
   "hidden": []
@@ -852,6 +859,78 @@
   },
   "hidden": []
  },
+ "FlowHMRGravityAlign": {
+  "display": "Motion Gravity Align",
+  "category": "YSC/FlowHMR/Postprocess",
+  "output_node": false,
+  "return_types": [
+   "FLOWHMR_MOTION",
+   "STRING"
+  ],
+  "return_names": [
+   "motion",
+   "report"
+  ],
+  "input_order": [
+   [
+    "motion"
+   ],
+   [
+    "camera",
+    "image",
+    "geocalib_source",
+    "checkpoint",
+    "device",
+    "offload_after"
+   ]
+  ],
+  "inputs": {
+   "motion": [
+    "FLOWHMR_MOTION"
+   ],
+   "camera": [
+    "FLOWHMR_CAMERA",
+    {
+     "tooltip": "Camera carrying gravity_R from VGGT Camera Estimate (with gravity_align enabled)."
+    }
+   ],
+   "image": [
+    "IMAGE",
+    {
+     "tooltip": "Source frames used to estimate gravity with GeoCalib when camera has no gravity_R."
+    }
+   ],
+   "geocalib_source": [
+    "STRING",
+    {
+     "tooltip": "Directory containing the geocalib package; empty uses bundled third_party/geocalib_inference.",
+     "default": ""
+    }
+   ],
+   "checkpoint": [
+    [
+     "geocalib/pinhole.tar"
+    ]
+   ],
+   "device": [
+    [
+     "auto",
+     "cuda",
+     "cpu"
+    ],
+    {
+     "default": "auto"
+    }
+   ],
+   "offload_after": [
+    "BOOLEAN",
+    {
+     "default": false
+    }
+   ]
+  },
+  "hidden": []
+ },
  "FlowHMRHandRefine": {
   "display": "FlowHMR Hand Refine (HaMeR)",
   "category": "YSC/FlowHMR/Motion",
@@ -876,7 +955,8 @@
     "device"
    ],
    [
-    "offload_after"
+    "offload_after",
+    "visibility"
    ]
   ],
   "inputs": {
@@ -938,6 +1018,12 @@
     {
      "default": false,
      "tooltip": "Move HaMeR weights back to CPU after refinement."
+    }
+   ],
+   "visibility": [
+    "FLOWHMR_VISIBILITY",
+    {
+     "tooltip": "Part visibility; a hand below the in-frame gate fades back to FlowHMR's own fingers instead of being refined from a partial crop."
     }
    ]
   },
@@ -1389,7 +1475,9 @@
     "person"
    ],
    [
-    "detector_boxes"
+    "detector_boxes",
+    "subject_profile",
+    "allow_virtual"
    ]
   ],
   "inputs": {
@@ -1409,6 +1497,19 @@
     "FLOWHMR_BOXES",
     {
      "tooltip": "Tracked boxes for this person; unioned into reliable frames."
+    }
+   ],
+   "allow_virtual": [
+    "BOOLEAN",
+    {
+     "default": true,
+     "tooltip": "When a frame touches the image edge, emit an unclamped virtual full-body crop instead of a tight half-body crop. Off restores the historical policy exactly."
+    }
+   ],
+   "subject_profile": [
+    "FLOWHMR_SUBJECT_PROFILE",
+    {
+     "tooltip": "Cross-shot subject proportions. A truncated frame is scaled from them instead of waiting for a full-body frame that never comes."
     }
    ]
   },
@@ -1907,7 +2008,8 @@
     "body"
    ],
    [
-    "fps"
+    "fps",
+    "subject_profile"
    ]
   ],
   "inputs": {
@@ -1928,6 +2030,12 @@
      "max": 240.0,
      "step": 0.01,
      "tooltip": "Effective frame rate, wired from Motion Sampler's effective_fps. 0 keeps the checkpoint rate. The root track is integrated at this rate, so a clip the sampler left at 24 fps has to be decoded at 24."
+    }
+   ],
+   "subject_profile": [
+    "FLOWHMR_SUBJECT_PROFILE",
+    {
+     "tooltip": "Lock the decoded betas to a cross-shot subject before the rest pelvis and trans are computed."
     }
    ]
   },
@@ -2069,7 +2177,9 @@
     "intrinsics",
     "segments",
     "person",
-    "boxes"
+    "boxes",
+    "visibility",
+    "subject_profile"
    ]
   ],
   "inputs": {
@@ -2140,6 +2250,18 @@
     "FLOWHMR_BOXES",
     {
      "tooltip": "Tracked person boxes, the fallback when there are no masks: overlap of the projected silhouette box instead of a mask IoU."
+    }
+   ],
+   "subject_profile": [
+    "FLOWHMR_SUBJECT_PROFILE",
+    {
+     "tooltip": "Cross-shot subject profile; its measured height becomes the reprojection reference instead of 1.70 m."
+    }
+   ],
+   "visibility": [
+    "FLOWHMR_VISIBILITY",
+    {
+     "tooltip": "Part visibility. Adds an in-frame metric row and restricts the reprojection IoU to frames the whole body is in."
     }
    ]
   },
@@ -3107,7 +3229,8 @@
    [
     "strength",
     "max_residual_deg",
-    "guard"
+    "guard",
+    "visibility"
    ]
   ],
   "inputs": {
@@ -3148,6 +3271,12 @@
     {
      "default": true,
      "tooltip": "Re-check the contact mask after leveling and revert any span it changes. Only turn this off when the feet are deliberately rolled."
+    }
+   ],
+   "visibility": [
+    "FLOWHMR_VISIBILITY",
+    {
+     "tooltip": "Part visibility. A foot below the in-frame gate is not a support span, so its ankle is left as decoded; unwired, the motion's own visibility key is read."
     }
    ]
   },
@@ -3223,6 +3352,108 @@
     "FLOWHMR_BOXES",
     {
      "tooltip": "Person box; corners inside it are ignored. Without it the outer 10% border is sampled."
+    }
+   ]
+  },
+  "hidden": []
+ },
+ "FlowHMRSubjectProfile": {
+  "display": "FlowHMR Subject Profile",
+  "category": "YSC/FlowHMR/Perception",
+  "output_node": false,
+  "return_types": [
+   "FLOWHMR_SUBJECT_PROFILE",
+   "STRING"
+  ],
+  "return_names": [
+   "subject_profile",
+   "report"
+  ],
+  "input_order": [
+   [
+    "motion",
+    "body"
+   ],
+   [
+    "visibility",
+    "include_floor_ref",
+    "include_lower_prior"
+   ]
+  ],
+  "inputs": {
+   "body": [
+    "FLOWHMR_BODY",
+    {
+     "tooltip": "SMPL-H body the motion was decoded with: the proportions come from its shaped neutral template."
+    }
+   ],
+   "include_floor_ref": [
+    "BOOLEAN",
+    {
+     "default": true,
+     "tooltip": "Carry the motion's ground track median as the cross-shot floor reference."
+    }
+   ],
+   "include_lower_prior": [
+    "BOOLEAN",
+    {
+     "default": true,
+     "tooltip": "Carry the first and last lower-body-visible pose as the lower-body seed."
+    }
+   ],
+   "motion": [
+    "FLOWHMR_MOTION",
+    {
+     "tooltip": "Decoded motion whose shapes carry the subject's betas."
+    }
+   ],
+   "visibility": [
+    "FLOWHMR_VISIBILITY",
+    {
+     "tooltip": "Part visibility; only in-frame / high-confidence frames vote on the median shape. Unwired, the whole clip votes."
+    }
+   ]
+  },
+  "hidden": []
+ },
+ "FlowHMRToSMPLH": {
+  "display": "Motion To SMPL-H",
+  "category": "YSC/FlowHMR/Body",
+  "output_node": false,
+  "return_types": [
+   "FLOWHMR_MOTION",
+   "STRING"
+  ],
+  "return_names": [
+   "motion",
+   "report"
+  ],
+  "input_order": [
+   [
+    "motion",
+    "body"
+   ],
+   [
+    "subject_profile"
+   ]
+  ],
+  "inputs": {
+   "body": [
+    "FLOWHMR_BODY",
+    {
+     "tooltip": "SMPL-H body the betas are shaped against."
+    }
+   ],
+   "motion": [
+    "FLOWHMR_MOTION",
+    {
+     "tooltip": "Decoded motion; its pelvis_world track is turned into the root translation."
+    }
+   ],
+   "subject_profile": [
+    "FLOWHMR_SUBJECT_PROFILE",
+    {
+     "tooltip": "Lock the betas to another shot's subject before the rest joints and trans are rebuilt."
     }
    ]
   },
@@ -3424,6 +3655,70 @@
     {
      "tooltip": "Estimate camera roll/pitch via bundled GeoCalib and attach gravity_R to CAMERA for downstream floor/gravity alignment.",
      "default": false
+    }
+   ]
+  },
+  "hidden": []
+ },
+ "FlowHMRVisibilityMask": {
+  "display": "FlowHMR Part Visibility",
+  "category": "YSC/FlowHMR/Perception",
+  "output_node": false,
+  "return_types": [
+   "FLOWHMR_VISIBILITY",
+   "STRING"
+  ],
+  "return_names": [
+   "visibility",
+   "report"
+  ],
+  "input_order": [
+   [
+    "image"
+   ],
+   [
+    "segments",
+    "boxes",
+    "person",
+    "margin_ratio"
+   ]
+  ],
+  "inputs": {
+   "boxes": [
+    "FLOWHMR_BOXES",
+    {
+     "tooltip": "Tracked or virtual full-body boxes, the fallback when no SAM 2 mask is wired."
+    }
+   ],
+   "image": [
+    "IMAGE",
+    {
+     "tooltip": "Frames the boxes were tracked on; its resolution is the boundary reference."
+    }
+   ],
+   "margin_ratio": [
+    "FLOAT",
+    {
+     "default": 0.02,
+     "max": 0.25,
+     "min": 0.0,
+     "step": 0.005,
+     "tooltip": "Boundary band as a fraction of image width/height; a box inside it is treated as truncated."
+    }
+   ],
+   "person": [
+    "INT",
+    {
+     "default": 0,
+     "max": 5,
+     "min": 0,
+     "step": 1
+    }
+   ],
+   "segments": [
+    "FLOWHMR_SEGMENTS",
+    {
+     "tooltip": "SAM 2.1 person masks. Feed this or boxes, not both; the person selector picks the subject."
     }
    ]
   },
@@ -3727,78 +4022,6 @@
     {
      "default": "running",
      "tooltip": "running: the checkpoint's own BatchNorm statistics (correct and faster). batch: normalize per batch, only for mismatched checkpoints."
-    }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRGravityAlign": {
-  "display": "Motion Gravity Align",
-  "category": "YSC/FlowHMR/Postprocess",
-  "output_node": false,
-  "return_types": [
-   "FLOWHMR_MOTION",
-   "STRING"
-  ],
-  "return_names": [
-   "motion",
-   "report"
-  ],
-  "input_order": [
-   [
-    "motion"
-   ],
-   [
-    "camera",
-    "image",
-    "geocalib_source",
-    "checkpoint",
-    "device",
-    "offload_after"
-   ]
-  ],
-  "inputs": {
-   "motion": [
-    "FLOWHMR_MOTION"
-   ],
-   "camera": [
-    "FLOWHMR_CAMERA",
-    {
-     "tooltip": "Camera carrying gravity_R from VGGT Camera Estimate (with gravity_align enabled)."
-    }
-   ],
-   "image": [
-    "IMAGE",
-    {
-     "tooltip": "Source frames used to estimate gravity with GeoCalib when camera has no gravity_R."
-    }
-   ],
-   "geocalib_source": [
-    "STRING",
-    {
-     "tooltip": "Directory containing the geocalib package; empty uses bundled third_party/geocalib_inference.",
-     "default": ""
-    }
-   ],
-   "checkpoint": [
-    [
-     "geocalib/pinhole.tar"
-    ]
-   ],
-   "device": [
-    [
-     "auto",
-     "cuda",
-     "cpu"
-    ],
-    {
-     "default": "auto"
-    }
-   ],
-   "offload_after": [
-    "BOOLEAN",
-    {
-     "default": false
     }
    ]
   },

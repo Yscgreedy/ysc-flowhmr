@@ -8,9 +8,9 @@ modules hold; node_classes() is that list without the async for the tests.
 
 from comfy_api.latest import ComfyExtension, io
 
-from . import body, contact, exporting, loading, metrics, motion, perception, postprocess, segmentation, sole, utilities, visualize
+from . import body, contact, exporting, loading, metrics, motion, perception, postprocess, segmentation, sole, truncation, utilities, visualize
 
-MODULES = (loading, perception, segmentation, motion, body, postprocess, contact, sole, exporting, visualize, utilities, metrics)
+MODULES = (loading, perception, segmentation, truncation, motion, body, postprocess, contact, sole, exporting, visualize, utilities, metrics)
 
 
 def _collect():

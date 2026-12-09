@@ -117,6 +117,7 @@ absent.  A reader that indexes `optional` or `derived` directly is wrong; it mus
 | `foot_contacts` | optional | `(B, T, 4)` float | ankle/toe, left then right, per frame |
 | `fps` | optional | float | time base of `T` - see below |
 | `ground` | optional | `(B, T)` float | support plane height in metres, the one ground definition every later pass shares |
+| `visibility` | optional | dict of `(T,)` float32 | per-part in-frame score in `[0, 1]` from `flowhmr_core.truncation.compute_visibility`: `upper_body`, `lower_body`, `left_foot`, `right_foot`, `left_hand`, `right_hand`, plus `edge_truncated` `(T, 4)` bool and `in_frame` `(T,)`. The postprocess passes read it with `motion.get(...)` |
 | `body_reference` | optional | str | which body variant the betas belong to |
 | `take_id` | optional | int | the take's number, the N of `name__takeN__segI`; 0 for a fresh decode (D-11) |
 | `segment_index` | optional | int | index of the last span in `segment_bounds`; 0 when nobody cut the clip |
@@ -134,6 +135,12 @@ stores it: it is where the piece was cut from, not part of the motion's truth.
 52 is root, the 21 body joints and the 30 finger joints: `motionops.FINGER_START` = 22
 is where the fingers start, and the filter / limits passes split the same axis there.
 `smpl.JOINT_NAMES` is the order.  The npz `poses` field is the same `(T, 52, 3)`.
+
+`visibility` is a cross-pass mask, not a truth source: it says which parts of the
+current shot can be trusted, and a pass that reads it must still return the input
+bit for bit when it is absent.  A reader may also be handed the same dict through
+a node socket (`FLOWHMR_VISIBILITY`) instead of finding it on the motion; the
+two are the same object.
 
 Count check: the plan text says "13 keys"; the table declared 12 at W0 and declares 15
 since E3 added the take keys.  `betas` is not a motion key - it is the npz alias of

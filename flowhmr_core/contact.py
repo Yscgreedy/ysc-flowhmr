@@ -17,6 +17,7 @@ from . import kinematics as K
 from .geometry import rot6d_to_rotation_matrix, rotation_matrix_to_rot6d
 from .lbs_function import blend_shapes
 from .motionops import DERIVED_KEYS, TRANS_HINT, blend_rot6d, require_keys
+from .truncation import VISIBILITY_GATE, foot_visibility
 
 # foot_contacts order is left ankle / left toe / right ankle / right toe.
 FOOT_POINTS = (7, 10, 8, 11)
@@ -235,7 +236,7 @@ def plant_targets(joints, contact):
 
 def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, deskate=False,
                      floor_mode="auto", floor_height=0.0, pelvis_drop=0.05,
-                     max_knee_flex=K.KNEE_FLEX_LIMIT_DEG):
+                     max_knee_flex=K.KNEE_FLEX_LIMIT_DEG, visibility=None):
     """Contact-corrected copy of the motion plus the numbers that judge it.
 
     Planting runs the leg IK and deskating moves the root back over the plants;
@@ -252,7 +253,17 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
     shift -- which on a standing clip is the pose's own weight shift -- costs root
     acceleration and travel for no slip gain; the report carries the measured
     trade per clip.
+
+    ``visibility`` is the optional :mod:`flowhmr_core.truncation` dict (or a
+    (T,) / (B, T, 2) foot track).  When a foot is below the in-frame gate its
+    predicted contact is not planted, the pelvis drop it would have asked for is
+    removed, and the deskate shift cannot follow it.  A truncated shot therefore
+    keeps the visible upper body where the image puts it instead of sinking it to
+    reach a foot nobody can see.  ``None`` runs the historical arithmetic bit for
+    bit; when omitted the motion's own ``visibility`` key is read.
     """
+    if visibility is None:
+        visibility = motion.get("visibility")
     motion = require_keys(motion, ("trans",), hint=TRANS_HINT)
     rot6d = motion["rot6d"]
     dtype, device = rot6d.dtype, rot6d.device
@@ -264,6 +275,7 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
     # Skinning needs one dtype throughout, so the forward pass runs on the input
     # tensors and every measurement after it is float64.
     joints = body.joints(rot6d, shapes, motion["trans"]).double()
+    v_foot = foot_visibility(visibility, batch, frames, device, torch.float64)
 
     if floor_mode == "auto":
         floor = floor_series(joints, None, fps)
@@ -271,6 +283,9 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
         floor = torch.full((batch, frames), float(floor_height), dtype=torch.float64, device=device)
     prob, contact = contact_probability(joints, motion.get("foot_contacts"), fps, floor)
     contact = prune_segments(contact, prob, release)
+    if v_foot is not None:
+        gate = (v_foot > VISIBILITY_GATE).repeat_interleave(2, dim=-1)
+        contact = contact & gate
     slip_before = _slip_cm(joints, contact, fps)
 
     trans_out = trans.clone()
@@ -301,6 +316,8 @@ def apply_contact_ik(motion, body, release=RELEASE, strength=1.0, plant=True, de
             hips = joints[item][:, [1, 2], :].clone()
             need = K.reach_drop(rest[item], hips, targets[item]) * active[item]
             drop[item] = _envelope(need.amax(dim=-1), fps, cap)
+            if v_foot is not None:
+                drop[item] = drop[item] * v_foot[item].amax(dim=-1)
             hips[..., 1] -= (drop[item] - bias)[:, None]
             unreachable += int((active[item] & ((targets[item] - hips).norm(dim=-1) > span)).sum())
             roots[item] = roots[item].clone()

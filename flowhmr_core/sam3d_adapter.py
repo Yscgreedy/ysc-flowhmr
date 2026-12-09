@@ -61,6 +61,12 @@ class Sam3DBody:
         """Body pass only: returns the left/right hand boxes for one frame."""
         return self.tokens([image], [box], [camera], hands=False)["hand_boxes"]
 
+    def tokens(self, images, boxes, cameras, hands=True, hand_stride=1,
+               progress_callback=None, return_aux=False):
+        """The module-level extract_tokens bound to this loaded model."""
+        return extract_tokens(self, images, boxes, cameras, hands=hands, hand_stride=hand_stride,
+                              progress_callback=progress_callback, return_aux=return_aux)
+
     def activate(self, device):
         target = torch.device(device)
         if target != self.device:
@@ -114,6 +120,13 @@ class LazySam3DBody:
 
     def hand_boxes(self, image, box, camera):
         return self._ensure_loaded().hand_boxes(image, box, camera)
+
+    def tokens(self, images, boxes, cameras, hands=True, hand_stride=1,
+               progress_callback=None, return_aux=False):
+        return self._ensure_loaded().tokens(images, boxes, cameras, hands=hands,
+                                            hand_stride=hand_stride,
+                                            progress_callback=progress_callback,
+                                            return_aux=return_aux)
 
     def activate(self, device):
         target = torch.device(device)
@@ -200,13 +213,21 @@ def _hand_batches(device, total):
 
 
 @torch.inference_mode()
-def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1, progress_callback=None):
+def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1,
+                   progress_callback=None, return_aux=False):
     """RGB uint8 frames + one xyxy box and 3x3 intrinsic per frame -> tokens.
 
     Returns ``{"tokens": (T, 3072), "hand_boxes": (T, 2, 4), "ladder": [...]}``,
     matching the body / left hand / right hand layout the MMDiT was trained on.
     "ladder" is empty unless the body pass had to drop to a smaller batch after an
     out-of-memory, and holds the line to put in the caller's report.
+
+    ``return_aux=True`` adds the body head's own 2D keypoints and hand logits to
+    the result (``"keypoints_2d"`` (T, 70, 2) and ``"hand_logits"``).  They are
+    captured from the same body pass that produced the tokens, so a caller that
+    wants a visibility mask pays nothing extra at inference.  With the default
+    ``False`` the returned key set is exactly the historical one, including for
+    the tuple-shaped stub in tests/test_sam3d_batching.py.
     """
     from sam_3d_body.data.utils.prepare_batch import prepare_batch
 
@@ -221,6 +242,8 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     pin = device.type == "cuda"
 
     body_tokens, hand_tokens = [], []
+    aux_keypoints = np.full((total, 70, 2), np.nan, dtype=np.float32)
+    aux_hand_logits = np.full((total, 2), np.nan, dtype=np.float32)
 
     def capture_body(_module, _args, output):
         body_tokens.append(output[0][:, 0].detach().clone())
@@ -257,6 +280,9 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     def body_pass(frames_per_batch):
         """One body pass at 'frames_per_batch'; a retry after an OOM starts it over."""
         del body_tokens[:]
+        if return_aux:
+            aux_keypoints[:] = np.nan
+            aux_hand_logits[:] = np.nan
         hand_pairs[:] = 0.0
         batches = [list(range(start, min(start + frames_per_batch, total)))
                    for start in range(0, total, frames_per_batch)]
@@ -279,6 +305,19 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
                 body = model.forward_step(batch, decoder_type="body")
                 geometry = {"affine_trans": batch["affine_trans"].flatten(0, 1).unsqueeze(0)}
                 left_boxes, right_boxes = model._get_hand_box(body, geometry)
+                if return_aux and isinstance(body, dict) and isinstance(body.get("mhr"), dict):
+                    mhr = body["mhr"]
+                    keypoints = mhr.get("pred_keypoints_2d")
+                    if torch.is_tensor(keypoints):
+                        rows = keypoints.detach().float().cpu().reshape(len(indices), -1, 2).numpy()
+                        width = min(rows.shape[1], aux_keypoints.shape[1])
+                        for offset, index in enumerate(indices):
+                            aux_keypoints[index, :width] = rows[offset, :width]
+                    logits = mhr.get("hand_logits")
+                    if torch.is_tensor(logits):
+                        rows = logits.detach().float().cpu().reshape(len(indices), -1).numpy()
+                        for offset, index in enumerate(indices):
+                            aux_hand_logits[index, :min(rows.shape[1], 2)] = rows[offset, :2]
                 for offset, index in enumerate(indices):
                     hand_pairs[index, 0] = left_boxes[offset]
                     hand_pairs[index, 1] = right_boxes[offset]
@@ -298,7 +337,11 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
         raise RuntimeError(f"SAM produced {body_count} body tokens for {total} frames")
     body_feat = torch.cat(body_tokens, dim=0)
     if not hands:
-        return {"tokens": None, "hand_boxes": hand_pairs, "ladder": body_notes}
+        result = {"tokens": None, "hand_boxes": hand_pairs, "ladder": body_notes}
+        if return_aux:
+            result["keypoints_2d"] = aux_keypoints
+            result["hand_logits"] = aux_hand_logits
+        return result
 
     def hand_pass(frames_per_batch):
         """One hand pass at 'frames_per_batch'; stacks (frames_per_batch, 2) crops."""
@@ -354,8 +397,12 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     tokens = torch.cat([body_feat, hands_feat.to(body_feat.dtype)], dim=-1)
     if tokens.shape != (total, FEATURE_DIM):
         raise RuntimeError(f"Unexpected SAM token shape: {tuple(tokens.shape)}")
-    return {"tokens": tokens.to(device="cpu", dtype=torch.float32), "hand_boxes": hand_pairs,
-            "ladder": body_notes + hand_notes}
+    result = {"tokens": tokens.to(device="cpu", dtype=torch.float32), "hand_boxes": hand_pairs,
+              "ladder": body_notes + hand_notes}
+    if return_aux:
+        result["keypoints_2d"] = aux_keypoints
+        result["hand_logits"] = aux_hand_logits
+    return result
 
 
 def _weights_bytes(module):

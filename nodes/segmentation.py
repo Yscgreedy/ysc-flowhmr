@@ -133,6 +133,7 @@ class FlowHMRMaskBodyBoxes(io.ComfyNode):
             outputs=[
                 BOXES.Output("boxes"),
                 io.String.Output("report"),
+                io.Mask.Output("mask"),
             ],
         )
 
@@ -156,9 +157,11 @@ class FlowHMRMaskBodyBoxes(io.ComfyNode):
                                "try another anchor frame or drop the SAM 2 path for this clip")
         ready = np.flatnonzero(result.ready)
         boxes[: ready[0]] = boxes[ready[0]]
+        masks = np.stack([sam2_adapter.frame_mask(segments, index, frame).astype(np.float32)
+                          for frame in range(segments["frames"])], axis=0)
         report = (f"{body_boxes.summarize(result)} | anchor {segments['anchor']} | "
                   f"masks {body_boxes.BODY_POLICY_VERSION}")
-        return io.NodeOutput(torch.from_numpy(boxes), report)
+        return io.NodeOutput(torch.from_numpy(boxes), report, torch.from_numpy(masks))
 
 
 class FlowHMRMaskOverlay(io.ComfyNode):

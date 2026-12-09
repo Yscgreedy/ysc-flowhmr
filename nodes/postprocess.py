@@ -6,7 +6,7 @@ import torch
 
 from comfy_api.latest import io
 
-from ..flowhmr_core import geocalib_adapter, kinematics, metrics, motionops, paths as core_paths, seam, sources
+from ..flowhmr_core import contact, geocalib_adapter, kinematics, metrics, motionops, paths as core_paths, seam, sources
 from . import _cache, _support
 
 CATEGORY = "YSC/FlowHMR/Postprocess"
@@ -68,17 +68,42 @@ def _slice(motion, start, stop):
     return out
 
 
+def _feather_keep(held, fade_frames):
+    """(B, T) protect weight: 0 on a held frame, ramping to 1 over the fade.
+
+    `held` is True where the foot is down.  Switching the filter on in one frame
+    is a jolt of its own, so the frames after a plant hand the joint over through
+    a smoothstep instead: distance 1 is the first free frame, and the weight
+    reaches 1 once the fade is spent.
+    """
+    held = held.bool()
+    keep = torch.ones(held.shape, dtype=torch.float32, device=held.device)
+    frames = held.shape[1]
+    index = torch.arange(frames, device=held.device)
+    for item in range(held.shape[0]):
+        planted = torch.nonzero(held[item], as_tuple=False).flatten()
+        if planted.numel() == 0:
+            continue
+        distance = (index[:, None] - planted[None, :]).abs().amin(dim=1)
+        phase = (distance.to(torch.float32) / (int(fade_frames) + 1.0)).clamp(0.0, 1.0)
+        keep[item] = phase * phase * (3.0 - 2.0 * phase)
+    return keep.masked_fill(held, 0.0)
+
+
 def _contact_keep(motion, body, protect_contact, threshold):
     """Per joint, per frame: 1 smooths normally, 0 holds the pose exactly.
 
     A frame level mask cannot work on a walk: one foot is down on almost every
     frame, so protecting whole frames protects the whole clip.  What has to stay
     still is the lower body of the planted side - its leg chain and the root that
-    carries it - while the upper body and the swing leg are free to smooth.
+    carries it - while the upper body and the swing leg are free to smooth.  Each
+    plant is handed over through a feather rather than switched off in one frame,
+    so the hold itself does not put a step into the clip.
 
     The predicted contact channels saturate (this clip averages 0.76, peaks above
-    1), so a body model decides with the same geometric gates Motion Metrics
-    reads; without one, a frame is held when any channel is above the threshold.
+    1), so a body model decides on the contact geometry and prunes the segments
+    the channels cannot back up; without one, a frame is held when any channel is
+    above the threshold.
     """
     if not protect_contact:
         return None, "protection off, every frame is smoothed"
@@ -86,21 +111,25 @@ def _contact_keep(motion, body, protect_contact, threshold):
     if contacts is None:
         return None, "no foot_contacts on the motion, every frame is smoothed"
     shape = motion["rot6d"].shape[:3]
-    keep = torch.ones(shape, dtype=torch.float32)
+    fps = float(motion.get("fps", 30.0))
+    fade_frames = max(1, round(0.10 * fps))
+    keep = torch.ones(shape, dtype=torch.float32, device=motion["rot6d"].device)
     if body is not None:
         body = body.to(motion["rot6d"].device)
         with torch.inference_mode():
             joints = body.joints(motion["rot6d"], motion["shapes"], motion.get("trans"))
-            planted = metrics.contact_mask(joints, contacts, float(threshold))
-        stance = planted.reshape(shape[0], shape[1], 2, 2).any(dim=-1).float()
+            floor = contact.floor_series(joints, None, fps)
+            prob, planted = contact.contact_probability(joints, contacts, fps, floor)
+            planted = contact.prune_segments(planted, prob, float(threshold))
+        stance = planted.reshape(shape[0], shape[1], 2, 2).any(dim=-1)
         for foot, chain in enumerate(kinematics.LEGS):
-            keep[..., list(chain)] *= (1.0 - stance[..., foot])[..., None]
-        keep[..., 0] = 1.0 - stance.any(dim=-1).float()
-        source = "geometric contact mask"
+            keep[..., list(chain)] = _feather_keep(stance[..., foot], fade_frames)[..., None]
+        keep[..., 0] = _feather_keep(stance.any(dim=-1), fade_frames)
+        source = "feathered contact mask"
     else:
-        held = contacts.amax(dim=-1) > float(threshold)
-        keep[:] = (~held)[..., None].float()
-        source = "contact channel (saturated clips hold everything: wire body)"
+        held = contacts.to(motion["rot6d"].device).amax(dim=-1) > float(threshold)
+        keep[:] = _feather_keep(held, fade_frames)[..., None]
+        source = "contact channels (saturated clips hold everything: wire body)"
     if bool(keep.all()):
         return None, f"nothing below contact {float(threshold):g}, every frame is smoothed"
     held = (keep < 0.5).float().sum(dim=-1)
@@ -192,14 +221,20 @@ class FlowHMRFloorAlign(io.ComfyNode):
         count = frames if (mode != "median" or samples <= 0) else min(frames, int(samples))
         picks = torch.arange(frames) if count >= frames else torch.linspace(0, frames - 1, count).round().long().unique()
         with torch.inference_mode():
-            # The foot joints sit a few centimetres above the sole, so align on
-            # skinned vertices.
-            translation = motion.get("trans")
-            if translation is not None and translation.shape[1] == 1:
-                translation = translation.expand(-1, frames, -1)
-            points = body.vertices(motion["rot6d"][:, picks], motion["shapes"],
-                                   None if translation is None else translation[:, picks])
-            result, info = motionops.align_floor(motion, points, target_height, mode, ground)
+            if mode == "series":
+                # The ground track already has one value per frame, and series
+                # reads nothing else: skinning the mesh only to discard it is the
+                # whole cost of this pass.
+                result, info = motionops.align_floor(motion, None, target_height, mode, ground)
+            else:
+                # The foot joints sit a few centimetres above the sole, so align
+                # on skinned vertices.
+                translation = motion.get("trans")
+                if translation is not None and translation.shape[1] == 1:
+                    translation = translation.expand(-1, frames, -1)
+                points = body.vertices(motion["rot6d"][:, picks], motion["shapes"],
+                                       None if translation is None else translation[:, picks])
+                result, info = motionops.align_floor(motion, points, target_height, mode, ground)
         if mode == "series":
             applied = f"{info['shift_min']:+.4f}..{info['shift_max']:+.4f} m (median {info['shift']:+.4f})"
         else:
@@ -340,6 +375,8 @@ class FlowHMRMotionTransform(io.ComfyNode):
                                tooltip="Resize the body itself by solving a shape vector for the wanted height, so 0.91 is a 9% shorter person, not a 9% shorter path. Needs body; run Floor Align again afterwards, the feet moved."),
                 Body.Input("body", optional=True,
                            tooltip="Body model, needed by scale_body: its shape directions say how much height one beta buys."),
+                io.Boolean.Input("scale_translation", default=False, optional=True,
+                                 tooltip="Also scale the root translation and ground track by scale_body so stride stays proportional to leg length."),
             ],
             outputs=[
                 Motion.Output("motion"),
@@ -349,7 +386,7 @@ class FlowHMRMotionTransform(io.ComfyNode):
 
     @classmethod
     def execute(cls, motion, scale, yaw_degrees, offset_x, offset_y, offset_z,
-                scale_body=1.0, body=None) -> io.NodeOutput:
+                scale_body=1.0, body=None, scale_translation=False) -> io.NodeOutput:
         resized = abs(float(scale_body) - 1.0) > 1e-6
         if resized and body is None:
             raise ValueError("scale_body resizes the body and needs the body model: "
@@ -358,7 +395,7 @@ class FlowHMRMotionTransform(io.ComfyNode):
         report = f"root path scale {float(scale):g}, yaw {float(yaw_degrees):g} deg"
         if resized:
             before = motionops.body_height(result, body)
-            result = motionops.scale_body(result, body, scale_body)
+            result = motionops.scale_body(result, body, scale_body, scale_translation=bool(scale_translation))
             after = motionops.body_height(result, body)
             report += (f" | body {before:.3f} -> {after:.3f} m at scale_body {float(scale_body):g} "
                        f"(feet moved: re-run Floor Align)")

@@ -78,7 +78,7 @@ class FlowHMRMotionSampler(io.ComfyNode):
             if model.device.type != "cuda":
                 # The weights are the floor; what a seed batch adds on top is what the
                 # ladder below trades away.
-                vram.require(_weights_bytes(model.parameters()), "the FlowHMR MMDiT weights", target)
+                vram.require(_weights_bytes([model]), "the FlowHMR MMDiT weights", target)
         model.activate(target)
         pbar = _support.Progress(steps)
         notes = []
@@ -174,8 +174,10 @@ class FlowHMRInpaintSampler(io.ComfyNode):
         # both the guided penalty and the candidate score have to see the same
         # number, or the seed ranking would leak across a cut.
         floor = 0.0
-        if use_floor_ref and isinstance(subject_profile, dict) and profile_floor is not None:
-            floor = profile_floor
+        if use_floor_ref and isinstance(subject_profile, dict):
+            profile_floor = subject_profile.get("floor_ref")
+            if profile_floor is not None:
+                floor = float(profile_floor)
         guidance = None
         if float(guidance_scale) > 0.0:
             guidance = inpainting.GuidedFlowConfig(

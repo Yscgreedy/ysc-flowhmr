@@ -64,16 +64,14 @@ def _filter_quats(quat, sigma_frames, radius, keep=None):
     signs = np.where(np.sum(quat[:, 1:] * quat[:, :-1], axis=-1, keepdims=True) < 0, -1.0, 1.0)
     aligned = quat.copy()
     aligned[:, 1:] *= np.cumprod(signs, axis=1)
+    smoothed = gaussian_filter1d(aligned, sigma_frames, axis=1, mode="nearest", radius=radius)
     if keep is None:
-        return gaussian_filter1d(aligned, sigma_frames, axis=1, mode="nearest", radius=radius)
-    # Weighted average: a joint that does not move on a frame neither contributes
-    # to nor receives from its neighbours, so a planted leg survives untouched.
-    weight = np.asarray(keep, dtype=np.float64)
+        return smoothed
+    # Weight 0 holds the joint exactly, 1 takes the smoothed pose, and the frames
+    # between blend the two, so a protected boundary is a ramp and not a step.
+    weight = np.clip(np.asarray(keep, dtype=np.float64), 0.0, 1.0)
     weight = weight.reshape(weight.shape + (1,) * (aligned.ndim - weight.ndim))
-    averaged = gaussian_filter1d(aligned * weight, sigma_frames, axis=1, mode="nearest", radius=radius)
-    averaged = averaged / np.maximum(
-        gaussian_filter1d(weight, sigma_frames, axis=1, mode="nearest", radius=radius), 1e-8)
-    return np.where(weight > 0, averaged, aligned)
+    return weight * smoothed + (1.0 - weight) * aligned
 
 
 def _sigma_radius(sigma_frames, frames):
@@ -100,9 +98,11 @@ def smooth_motion(motion, sigma_frames, finger_sigma_frames=None, keep=None):
     the fingers untouched.
 
     `keep` is a (batch, frames, joints) weight: 1 smooths a joint normally, 0
-    returns it untouched.  Holding the lower body of a planted foot - and the
-    root with it, whose weight also drives the translation - is what stops a
-    longer sigma from turning the plants into a slide.
+    returns it exactly as it was, and anything between blends the two.  Holding
+    the lower body of a planted foot - and the root with it, whose weight also
+    drives the translation - is what stops a longer sigma from turning the
+    plants into a slide; a weight that ramps in and out keeps the handover from
+    being a step of its own.
     """
     body_sigma = float(sigma_frames)
     if not math.isfinite(body_sigma) or body_sigma < 0:
@@ -142,17 +142,13 @@ def smooth_motion(motion, sigma_frames, finger_sigma_frames=None, keep=None):
     translation = motion.get("trans")
     if translation is not None and translation.shape[1] > 1 and body_radius > 0:
         values = translation.detach().float().cpu().numpy()
-        if keep is None:
-            smoothed = gaussian_filter1d(values, body_sigma, axis=1, mode="nearest", radius=body_radius)
-        else:
-            # The root's own weight drives the translation: holding it on a
-            # planted frame is what keeps the foot from sliding under a body the
-            # filter moved on its own.
-            root = keep[:, :, 0].astype(np.float64)[:, :, None]
-            smoothed = gaussian_filter1d(values * root, body_sigma, axis=1, mode="nearest",
-                                         radius=body_radius) / np.maximum(
-                gaussian_filter1d(root, body_sigma, axis=1, mode="nearest", radius=body_radius), 1e-8)
-            smoothed = np.where(root > 0, smoothed, values)
+        smoothed = gaussian_filter1d(values, body_sigma, axis=1, mode="nearest", radius=body_radius)
+        if keep is not None:
+            # The root's own weight drives the translation: a weight of 0 holds
+            # the frame's translation exactly, which is what keeps the foot from
+            # sliding under a body the filter moved on its own.
+            root = np.clip(keep[:, :, 0], 0.0, 1.0)[:, :, None]
+            smoothed = root * smoothed + (1.0 - root) * values
         result["trans"] = torch.as_tensor(smoothed, dtype=translation.dtype, device=translation.device)
     for key in DERIVED_KEYS:
         result.pop(key, None)
@@ -183,23 +179,27 @@ def align_floor(motion, joints, target_height=0.0, mode="median", ground=None):
     median   one constant, the median of the lowest 5 cm of samples: upstream's
              answer, and the one that leaves part of a clip hovering.
     min      one constant from the clip's lowest point, so nothing sinks.
-    series   one shift per frame from the ground track, so every frame lands on
-             its own ground.  Needs one sample per frame, not a sample set.
+    series   one shift per frame that puts the ground track at target_height.
+             Reads the track alone, so joints may be None.
 
-    No mode moves the ground track: it is the floor the scene stands on, so
-    shifting the body onto it leaves it exactly where it was, and series can
-    pull a resized or floated clip back down instead of following it.
+    The ground track moves with the body: series leaves it at target_height on
+    every frame, and the constant modes carry it by their shift.  A foot planted
+    on the track therefore lands on the target, while a frame in the air keeps
+    the height it had above the track.
     """
-    heights = joints[..., 1]
+    heights = None if joints is None else joints[..., 1]
+    translation = motion.get("trans")
     if mode == "series":
         if ground is None:
             raise ValueError("mode='series' needs a ground track on the motion: run Foot Contact IK first")
-        if heights.shape[1] != ground.shape[1]:
+        if ground.dim() == 1:
+            ground = ground.unsqueeze(0)
+        if joints is not None and heights.shape[1] != ground.shape[1]:
             raise ValueError(f"series align needs one sample per frame, got {heights.shape[1]} "
                              f"samples for {ground.shape[1]} ground values")
-        lowest = heights.amin(dim=-1).reshape(-1, ground.shape[1]).to(torch.float64)
-        track = ground.to(device=lowest.device, dtype=torch.float64).reshape(lowest.shape)
-        shift = float(target_height) + track - lowest
+        device = translation.device if translation is not None else ground.device
+        plane = ground.to(device=device, dtype=torch.float64)
+        shift = float(target_height) - plane
         applied = float(shift.median())
     elif mode == "min":
         shift = float(target_height) - float(heights.min())
@@ -211,20 +211,25 @@ def align_floor(motion, joints, target_height=0.0, mode="median", ground=None):
         raise ValueError(f"Unknown floor mode {mode!r}; expected one of {FLOOR_MODES}")
 
     result = dict(motion)
-    translation = motion.get("trans")
     if translation is not None:
         if mode == "series":
             delta = torch.zeros((*shift.shape, 3), dtype=translation.dtype, device=translation.device)
-            delta[..., 1] = shift.to(translation.dtype)
+            delta[..., 1] = shift.to(device=translation.device, dtype=translation.dtype)
         else:
             delta = torch.zeros_like(translation)
             delta[..., 1] = shift
         result["trans"] = translation + delta
-    # The track is the floor the scene stands on: shifting the body onto it does
-    # not move it, which is what lets series pull a resized or floated clip back
-    # down instead of following it.
+    # The track is the floor the scene stands on, and it moves with the body:
+    # series has just put it at target_height frame by frame, while a constant
+    # shift slides it by the same amount.
+    track = motion.get(GROUND_KEY)
+    if track is not None:
+        if mode == "series":
+            result[GROUND_KEY] = torch.full_like(track, float(target_height))
+        else:
+            result[GROUND_KEY] = track + float(shift)
     info = {"mode": mode, "shift": applied, "target_height": float(target_height),
-            "ground": motion.get(GROUND_KEY) is not None}
+            "ground": track is not None}
     if mode == "series":
         info["shift_min"] = float(shift.min())
         info["shift_max"] = float(shift.max())
@@ -233,14 +238,32 @@ def align_floor(motion, joints, target_height=0.0, mode="median", ground=None):
     return result, info
 
 
-def scale_body(motion, body, factor=1.0):
+def _rest_surface(body):
+    """The rest template and shape directions a height is measured on.
+
+    The crown and the soles are vertices, not joints: the head joint sits ~20 cm
+    under the crown and the ankle joints leave the foot below them out, so the
+    joint skeleton reads about 1.50 m for a 1.717 m body.  A minimal body that
+    only carries joints still has to answer, and it measures on those.
+    """
+    if getattr(body, "v_template", None) is not None and getattr(body, "shapedirs", None) is not None:
+        return body.v_template, body.shapedirs
+    return body.j_template, body.j_shapedirs
+
+
+def scale_body(motion, body, factor=1.0, scale_translation=False):
     """Scale the body itself by growing or shrinking the shape vector.
 
     `scale` only moves the root path, so it cannot change how tall the body
-    looks; this one can.  The shaped rest skeleton is linear in betas, so the
-    height gradient is a constant row and a Newton step along it lands on the
-    wanted height: the prediction keeps its proportions and only its size moves.
-    Two steps, because which joint pair is the tallest changes as the body grows.
+    looks; this one can.  The shaped rest mesh is linear in betas, so the height
+    gradient is a constant row and a Newton step along it lands on the wanted
+    crown-to-sole height: the prediction keeps its proportions and only its size
+    moves.  Two steps, because which vertex pair is the tallest changes as the
+    body grows.
+
+    `scale_translation` carries the resize into the root path and the ground the
+    feet stand on, so stride and height stay proportional; it stays off because
+    a caller fitting the body to a camera has the path where it wants it.
     """
     factor = float(factor)
     if factor <= 0:
@@ -249,19 +272,20 @@ def scale_body(motion, body, factor=1.0):
     betas = shapes.reshape(shapes.shape[0], -1)
     if factor == 1.0:
         return dict(motion)
-    count = min(betas.shape[-1], body.num_betas)
+    template, shapedirs = _rest_surface(body)
+    count = min(betas.shape[-1], shapedirs.shape[-1])
     # A motion read from a file arrives on the CPU while the body may already be
     # on the card: the solve runs where the shape directions live and the result
     # goes back to the motion's device.
-    device = body.j_template.device
-    kind = body.j_template.dtype
-    # j_shapedirs is (joints, xyz, betas); the height is the y row.
-    directions = body.j_shapedirs[:, :, :count]
-    slope_y = body.j_shapedirs[:, 1, :count]
+    device = template.device
+    kind = template.dtype
+    # shapedirs is (vertices, xyz, betas); the height is the y row.
+    directions = shapedirs[:, :, :count]
+    slope_y = shapedirs[:, 1, :count]
     grown = betas[:, :count].to(device=device, dtype=kind).clone()
     wanted = None
     for _ in range(2):
-        rest = body.j_template[None] + blend_shapes(grown.to(body.j_template.dtype), directions)
+        rest = template[None] + blend_shapes(grown.to(template.dtype), directions)
         heights = rest[..., 1]
         top = heights.argmax(dim=-1)
         bottom = heights.argmin(dim=-1)
@@ -277,16 +301,24 @@ def scale_body(motion, body, factor=1.0):
     # align has something to pull the new feet back onto.
     for key in DERIVED_KEYS:
         result.pop(key, None)
+    if scale_translation:
+        translation = result.get("trans")
+        if translation is not None:
+            result["trans"] = translation * factor
+        track = result.get(GROUND_KEY)
+        if track is not None:
+            result[GROUND_KEY] = track * factor
     return result
 
 
 def body_height(motion, body):
-    """Rest-pose height of the motion's body in metres, from the shaped skeleton."""
+    """Crown-to-sole height of the motion's shaped rest mesh, in metres."""
+    template, shapedirs = _rest_surface(body)
     betas = motion["shapes"].reshape(motion["shapes"].shape[0], -1)
-    count = min(betas.shape[-1], body.num_betas)
-    rest = body.j_template[None] + blend_shapes(
-        betas[:, :count].to(device=body.j_template.device, dtype=body.j_template.dtype),
-        body.j_shapedirs[:, :, :count])
+    count = min(betas.shape[-1], shapedirs.shape[-1])
+    rest = template[None] + blend_shapes(
+        betas[:, :count].to(device=template.device, dtype=template.dtype),
+        shapedirs[:, :, :count])
     heights = rest[..., 1]
     return round(float((heights.amax(dim=-1) - heights.amin(dim=-1)).mean()), 4)
 

@@ -199,8 +199,10 @@ class FlowHMRPersonTracker(io.ComfyNode):
                 io.Float.Input("low_threshold", default=0.1, min=0.01, max=0.9, step=0.01),
                 io.Float.Input("iou_threshold", default=0.3, min=0.05, max=0.95, step=0.01),
                 io.Int.Input("max_age", default=30, min=1, max=300, step=1),
-                io.Combo.Input("select", options=["longest", "highest_score", "index"], default="longest"),
+                io.Combo.Input("select", options=["longest", "highest_score", "center_tallest", "index"], default="longest"),
                 io.Int.Input("index", default=0, min=0, max=63, step=1),
+                io.Int.Input("smooth_kernel", default=0, min=0, max=15, step=1, optional=True,
+                             tooltip="Temporal median+smoothing window on tracked boxes to suppress single-frame jumps. 0 disables smoothing."),
             ],
             outputs=[
                 BOXES.Output("boxes"),
@@ -210,11 +212,13 @@ class FlowHMRPersonTracker(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, detections, high_threshold, low_threshold, iou_threshold, max_age, select, index) -> io.NodeOutput:
+    def execute(cls, detections, high_threshold, low_threshold, iou_threshold, max_age, select, index,
+                smooth_kernel=0) -> io.NodeOutput:
         tracks = person_tracker.associate(
             detections, high_threshold=high_threshold, low_threshold=low_threshold,
             iou_threshold=iou_threshold, max_age=int(max_age))
-        boxes, track_id, report = person_tracker.pick(tracks, len(detections), select, int(index))
+        boxes, track_id, report = person_tracker.pick(
+            tracks, len(detections), select, int(index), smooth_kernel=int(smooth_kernel))
         return io.NodeOutput(boxes, track_id, json.dumps(report))
 
 
@@ -328,7 +332,7 @@ def _boxes_for_sam3d(boxes, width, height):
     return _support.boxes_to_xyxy(raw, width, height, clamp=not outside)
 
 
-def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offload_after=False):
+def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offload_after=False, masks=None):
     """S3 seam: the token pass runs in the worker child, or here when it cannot.
 
     flowhmr_core/worker (docs/contracts/worker.md) owns the process: progress
@@ -341,7 +345,7 @@ def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offl
     printed once.
     """
     device = sam3d.device if sam3d.device.type != "cpu" else _support.torch_device("auto")
-    if worker_enabled():
+    if worker_enabled() and masks is None:
         sam3d.cpu()
         try:
             with worker_jobs.sam3d(sam3d, frames, boxes, camera, hand_stride,
@@ -353,8 +357,11 @@ def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offl
         except WorkerUnavailable as error:
             _worker_problem("sam3d tokens", error)
     sam3d.activate(device)
+    if masks is None:
+        return extract_tokens(sam3d, frames, boxes, camera, hand_stride=hand_stride,
+                              progress_callback=on_progress)
     return extract_tokens(sam3d, frames, boxes, camera, hand_stride=hand_stride,
-                          progress_callback=on_progress)
+                          progress_callback=on_progress, masks=masks)
 
 
 class SAM3DFeatureExtract(io.ComfyNode):
@@ -373,6 +380,8 @@ class SAM3DFeatureExtract(io.ComfyNode):
                 INTRINSICS.Input("intrinsics", optional=True),
                 io.Boolean.Input("offload_after", default=False, optional=True,
                                  tooltip="Move SAM 3D Body weights back to CPU after extracting tokens."),
+                io.Mask.Input("mask", optional=True,
+                              tooltip="Optional per-frame person silhouette mask (e.g. from SAM 2.1) passed to SAM 3D Body to isolate the subject from nearby dancers."),
             ],
             outputs=[
                 TENSOR.Output("tokens"),
@@ -381,15 +390,20 @@ class SAM3DFeatureExtract(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, sam3d, image, boxes, hand_stride, intrinsics=None, offload_after=False) -> io.NodeOutput:
+    def execute(cls, sam3d, image, boxes, hand_stride, intrinsics=None, offload_after=False, mask=None) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         boxes = _boxes_for_sam3d(boxes, width, height).numpy()
         camera = _camera_array(image, intrinsics, len(frames))
+        person_masks = None
+        if mask is not None:
+            person_masks = mask.unsqueeze(0) if mask.dim() == 2 else mask
+            if person_masks.shape[0] == 1 and len(frames) > 1:
+                person_masks = person_masks.expand(len(frames), -1, -1)
         pbar = _support.Progress(len(frames))
         try:
             result = _extract_tokens(sam3d, frames, boxes, camera, hand_stride, pbar.update,
-                                     offload_after)
+                                     offload_after, masks=person_masks)
         finally:
             if offload_after:
                 sam3d.cpu()
@@ -566,6 +580,8 @@ class FlowHMRStaticCameraCheck(io.ComfyNode):
                                tooltip="Background drift allowed, as a percentage of the shorter frame side."),
                 BOXES.Input("box", optional=True,
                             tooltip="Person box; corners inside it are ignored. Without it the outer 10% border is sampled."),
+                DETECTIONS.Input("detections", optional=True,
+                                 tooltip="All per-frame person detections; every detected person is masked out so side dancers do not read as camera motion."),
             ],
             outputs=[
                 io.Boolean.Output("is_static"),
@@ -575,12 +591,12 @@ class FlowHMRStaticCameraCheck(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, image, threshold_pct=1.5, box=None) -> io.NodeOutput:
+    def execute(cls, image, threshold_pct=1.5, box=None, detections=None) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         if box is not None:
             box = _support.boxes_to_xyxy(box, width, height).numpy()
-        shift = static_check.background_shift(frames, threshold_pct=threshold_pct, box=box)
+        shift = static_check.background_shift(frames, threshold_pct=threshold_pct, box=box, detections=detections)
         if shift["status"] == "insufficient":
             report = "insufficient background corners: widen the shot or feed the person box"
         else:
@@ -588,6 +604,8 @@ class FlowHMRStaticCameraCheck(io.ComfyNode):
                       f"(limit {threshold_pct:.1f}% of {min(height, width)}px), "
                       f"{shift['fraction_moving'] * 100:.0f}% of frames moving: "
                       f"{'static' if shift['is_static'] else 'moving'}")
+        if shift["has_cut"]:
+            report += f" | scene cut at frames {shift['cut_frames']}"
         return io.NodeOutput(shift["is_static"], float(shift["p95_px"]), report)
 
 

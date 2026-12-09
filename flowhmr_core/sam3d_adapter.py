@@ -62,10 +62,10 @@ class Sam3DBody:
         return self.tokens([image], [box], [camera], hands=False)["hand_boxes"]
 
     def tokens(self, images, boxes, cameras, hands=True, hand_stride=1,
-               progress_callback=None, return_aux=False):
+               progress_callback=None, return_aux=False, masks=None):
         """The module-level extract_tokens bound to this loaded model."""
         return extract_tokens(self, images, boxes, cameras, hands=hands, hand_stride=hand_stride,
-                              progress_callback=progress_callback, return_aux=return_aux)
+                              progress_callback=progress_callback, return_aux=return_aux, masks=masks)
 
     def activate(self, device):
         target = torch.device(device)
@@ -122,11 +122,11 @@ class LazySam3DBody:
         return self._ensure_loaded().hand_boxes(image, box, camera)
 
     def tokens(self, images, boxes, cameras, hands=True, hand_stride=1,
-               progress_callback=None, return_aux=False):
+               progress_callback=None, return_aux=False, masks=None):
         return self._ensure_loaded().tokens(images, boxes, cameras, hands=hands,
                                             hand_stride=hand_stride,
                                             progress_callback=progress_callback,
-                                            return_aux=return_aux)
+                                            return_aux=return_aux, masks=masks)
 
     def activate(self, device):
         target = torch.device(device)
@@ -176,6 +176,21 @@ def _interpolate_rows(sampled, positions, total):
     return sampled[left] * (1 - weight)[:, None] + sampled[right] * weight[:, None]
 
 
+def _frame_mask(mask):
+    """One frame's person mask as a (H, W) uint8 plane of 0/1.
+
+    prepare_batch's no-mask fallback adds a trailing unit axis, but the prompt
+    encoder's mask_downscaling is a Conv2d: it takes the (B, 1, H, W) the batch
+    collapses to, and a (H, W, 1) plane would arrive 5D.
+    """
+    array = mask.detach().cpu().numpy() if torch.is_tensor(mask) else np.asarray(mask)
+    if array.ndim == 3 and array.shape[-1] == 1:
+        array = array[..., 0]
+    if array.ndim != 2:
+        raise ValueError(f"Expected (H, W) or (H, W, 1) masks, got {array.shape}")
+    return (array > 0).astype(np.uint8)
+
+
 def _pin_batch(batch):
     return {
         key: value.pin_memory() if isinstance(value, torch.Tensor) and value.device.type == "cpu" else value
@@ -214,7 +229,7 @@ def _hand_batches(device, total):
 
 @torch.inference_mode()
 def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1,
-                   progress_callback=None, return_aux=False):
+                   progress_callback=None, return_aux=False, masks=None):
     """RGB uint8 frames + one xyxy box and 3x3 intrinsic per frame -> tokens.
 
     Returns ``{"tokens": (T, 3072), "hand_boxes": (T, 2, 4), "ladder": [...]}``,
@@ -228,6 +243,13 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     wants a visibility mask pays nothing extra at inference.  With the default
     ``False`` the returned key set is exactly the historical one, including for
     the tuple-shaped stub in tests/test_sam3d_batching.py.
+
+    ``masks`` is one person mask per frame - a sequence of (H, W) or (H, W, 1)
+    arrays, or a single (T, H, W) / (T, H, W, 1) array - and reaches the body
+    pass only: the hand crops are already driven by their own boxes.  A frame
+    with no foreground pixel is still handed over, with ``mask_score`` 0 so the
+    prompt encoder falls back to its no-mask embedding instead of an empty
+    silhouette.
     """
     from sam_3d_body.data.utils.prepare_batch import prepare_batch
 
@@ -240,6 +262,10 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     estimator = body_model.estimator
     total = len(images)
     pin = device.type == "cuda"
+    if masks is not None:
+        if len(masks) != total:
+            raise ValueError(f"Expected {total} masks, got {len(masks)}")
+        masks = [_frame_mask(mask) for mask in masks]
 
     body_tokens, hand_tokens = [], []
     aux_keypoints = np.full((total, 70, 2), np.nan, dtype=np.float32)
@@ -258,8 +284,13 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     state_names = ("_batch_size", "_max_num_person", "_person_valid", "body_batch_idx", "hand_batch_idx")
     state = {name: getattr(model, name) for name in state_names if hasattr(model, name)}
 
-    def prepare_frame(image, box, camera, transform):
-        batch = prepare_batch(image, transform, box[None], cam_int=camera[None])
+    def prepare_frame(image, box, camera, transform, mask=None):
+        if mask is None:
+            batch = prepare_batch(image, transform, box[None], cam_int=camera[None])
+        else:
+            score = np.array([1.0 if mask.any() else 0.0], dtype=np.float32)
+            batch = prepare_batch(image, transform, box[None], masks=mask[None],
+                                  masks_score=score, cam_int=camera[None])
         return _pin_batch(batch) if pin else batch
 
     stride = max(int(hand_stride), 1)
@@ -289,7 +320,8 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
         progress["done"], progress["total"] = 0, len(batches) + len(hand_frames)
         with context, ThreadPoolExecutor(max_workers=2) as pool:
             def _prep_body(indices):
-                prepared = [prepare_frame(images[idx], boxes[idx], cameras[idx], estimator.transform)
+                prepared = [prepare_frame(images[idx], boxes[idx], cameras[idx], estimator.transform,
+                                          None if masks is None else masks[idx])
                             for idx in indices]
                 merged = prepared[0] if len(prepared) == 1 else _merge_frames(*prepared)
                 return _pin_batch(merged) if pin and len(prepared) > 1 else merged

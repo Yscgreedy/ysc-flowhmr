@@ -121,6 +121,24 @@ class InpaintFloorRefTest(unittest.TestCase):
         self.assertEqual(floors["select"], 0.12)
         self.assertIn("floor +0.120", report)
 
+    def test_sampler_vram_weights_bytes_accepts_offloaded_model(self):
+        class DummyNet(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.zeros(16, dtype=torch.float32))
+
+        class OffloadedModel:
+            def __init__(self):
+                self.net = DummyNet()
+                self.device = torch.device("cpu")
+                self.fps = 30.0
+                self.max_frame = 360
+
+            def parameters(self):
+                return self.net.parameters()
+
+        self.assertEqual(motion_nodes._weights_bytes([OffloadedModel()]), 16 * 4)
+
 
 if __name__ == "__main__":
     unittest.main()

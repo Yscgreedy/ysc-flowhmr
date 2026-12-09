@@ -78,7 +78,7 @@ class FlowHMRMotionSampler(io.ComfyNode):
             if model.device.type != "cuda":
                 # The weights are the floor; what a seed batch adds on top is what the
                 # ladder below trades away.
-                vram.require(_weights_bytes(model.parameters()), "the FlowHMR MMDiT weights", target)
+                vram.require(_weights_bytes([model]), "the FlowHMR MMDiT weights", target)
         model.activate(target)
         pbar = _support.Progress(steps)
         notes = []

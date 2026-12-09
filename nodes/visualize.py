@@ -1,5 +1,7 @@
 """Preview nodes: overlays and plots rendered straight back into IMAGE."""
 
+import math
+
 import cv2
 import numpy as np
 import torch
@@ -17,6 +19,10 @@ BONES = (
     (0, 3), (3, 6), (6, 9), (9, 12), (12, 15), (9, 13), (9, 14),
     (13, 16), (14, 17), (16, 18), (17, 19), (18, 20), (19, 21),
 )
+
+BONE_RGB = (240, 60, 60)
+JOINT_RGB = (30, 110, 220)
+GRID_RGB = (80, 80, 80)
 
 JOINTS = io.Custom("JOINTS")
 BOXES = io.Custom("FLOWHMR_BOXES")
@@ -40,6 +46,8 @@ class FlowHMRDrawSkeleton(io.ComfyNode):
                 io.Combo.Input("mode", options=["orthographic", "camera"], default="orthographic"),
                 io.Float.Input("distance", default=2.5, min=0.5, max=20.0, step=0.1),
                 CAMERA.Input("camera", optional=True),
+                BOXES.Input("boxes", optional=True,
+                            tooltip="Optional tracked person boxes; fits the skeleton to each frame's box height and bottom instead of locking the pelvis at frame center."),
             ],
             outputs=[
                 io.Image.Output("image"),
@@ -47,22 +55,75 @@ class FlowHMRDrawSkeleton(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, image, joints, index, thickness, radius, mode, distance, camera=None) -> io.NodeOutput:
+    def execute(cls, image, joints, index, thickness, radius, mode, distance,
+                camera=None, boxes=None) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         track = joints[index] if joints.dim() == 4 else joints
         track = track.detach().cpu().numpy()
-        projected = _project(track, width, height, camera if mode == "camera" else None, distance)
+        if boxes is not None and mode == "orthographic":
+            projected = _fit_to_boxes(track, boxes, width, height)
+        else:
+            projected = _project(track, width, height, camera if mode == "camera" else None, distance)
         out = []
         for frame_index, frame in enumerate(frames):
             canvas = frame.copy()
-            points = projected[min(frame_index, projected.shape[0] - 1)]
-            for start, end in BONES:
-                _line(canvas, points[start], points[end], thickness)
-            if radius:
-                for point in points[:22]:
-                    _disc(canvas, point, radius)
+            _draw_skeleton(canvas, projected[min(frame_index, projected.shape[0] - 1)], thickness, radius)
             out.append(canvas)
+        return io.NodeOutput(_support.frames_to_image(out))
+
+
+class FlowHMRPreview3D(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRPreview3D",
+            display_name="Preview 3D Skeleton",
+            category=CATEGORY,
+            inputs=[
+                io.Image.Input("image"),
+                JOINTS.Input("joints"),
+                BOXES.Input("boxes", optional=True,
+                            tooltip="Tracked person boxes; the left panel fits the skeleton to them the way Draw Skeleton does."),
+                io.Int.Input("index", default=0, min=0, max=63, step=1, optional=True),
+                io.Float.Input("yaw_start_deg", default=15.0, min=-360.0, max=360.0, step=1.0, optional=True),
+                io.Float.Input("yaw_step_deg", default=5.0, min=-45.0, max=45.0, step=0.5, optional=True),
+                io.Int.Input("height", default=720, min=256, max=1440, step=16, optional=True),
+            ],
+            outputs=[
+                io.Image.Output("image"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, image, joints, boxes=None, index=0, yaw_start_deg=15.0,
+                yaw_step_deg=5.0, height=720) -> io.NodeOutput:
+        frames = _support.frames_view(image)
+        source_height, source_width = frames[0].shape[:2]
+        track = joints[index] if joints.dim() == 4 else joints
+        track = track.detach().cpu().numpy()
+        if boxes is not None:
+            overlay = _fit_to_boxes(track, boxes, source_width, source_height)
+        else:
+            overlay = _orthographic(track, source_width, source_height)
+        # Round to an even width so H.264 / VHS_VideoCombine encoders accept the output.
+        left_width = max(2, int(round(source_width * height / source_height / 2.0)) * 2)
+        left_scale = np.array([left_width / source_width, height / source_height], dtype=np.float32)
+        body_y = track[:, :22, 1]
+        clip_span = max(float(np.percentile(body_y.max(axis=1) - body_y.min(axis=1), 90)), 1.4)
+        clip_min = float(np.percentile(body_y.min(axis=1), 10))
+        floor_offset = 0.0 if abs(clip_min) < 0.5 else clip_min
+        out = []
+        for frame_index, frame in enumerate(frames):
+            canvas = cv2.resize(frame, (left_width, height))
+            _draw_skeleton(canvas, overlay[min(frame_index, overlay.shape[0] - 1)] * left_scale,
+                           max(1, height // 256), max(2, height // 160))
+            yaw = math.radians(yaw_start_deg + frame_index * yaw_step_deg)
+            out.append(np.hstack([
+                canvas,
+                _skeleton_view(track[min(frame_index, len(track) - 1)], yaw, height,
+                               clip_span=clip_span, floor_offset=floor_offset),
+            ]))
         return io.NodeOutput(_support.frames_to_image(out))
 
 
@@ -180,17 +241,97 @@ class FlowHMRRootTrajectory(io.ComfyNode):
         return io.NodeOutput(torch.from_numpy(canvas.astype(np.float32) / 255.0)[None], travel)
 
 
+def _orthographic(track, width, height):
+    """Root-relative weak perspective that fits the body to the frame."""
+    centred = track - track[:, 0:1]
+    span = float(np.abs(centred[..., [0, 1]]).max()) or 1.0
+    scale = min(width, height) * 0.42 / span
+    # Internal FlowHMR coordinates face -Z (+X is body-right, -X is body-left),
+    # so a front orthographic overlay maps +X to screen-left.
+    x = width / 2 - centred[..., 0] * scale
+    y = height / 2 - centred[..., 1] * scale
+    return np.stack([x, y], axis=-1)
+
+
+def _fit_to_boxes(track, boxes, width, height):
+    """Scale each frame's skeleton into its person box and stand it on the box bottom."""
+    boxes = _support.boxes_to_xyxy(boxes, width, height).numpy()
+    out = []
+    for index, points in enumerate(track):
+        box = boxes[min(index, len(boxes) - 1)]
+        # The head and ankle joints sit inside the body, so reach past them for
+        # the crown and the sole: only those two heights span the box.
+        top = max(float(points[15, 1]) + 0.22, float(points[:, 1].max()) + 0.05)
+        bottom = min(float(min(points[7, 1], points[8, 1])) - 0.07, float(points[:, 1].min()))
+        scale = (box[3] - box[1]) / max(top - bottom, 1e-3)
+        middle = (float(points[:, 0].min()) + float(points[:, 0].max())) * 0.5
+        x = (box[0] + box[2]) * 0.5 - (points[:, 0] - middle) * scale
+        y = box[3] - (points[:, 1] - bottom) * scale
+        out.append(np.stack([x, y], axis=-1))
+    return np.stack(out, axis=0)
+
+
+def _skeleton_view(points, yaw, size, *, clip_span=None, floor_offset=0.0):
+    """One square panel: a frame's skeleton turned to yaw, standing on a tilted 1 m grid."""
+    canvas = np.full((size, size, 3), 24, dtype=np.uint8)
+    ground = size * 0.80
+    span = clip_span if clip_span is not None else max(float(points[:22, 1].max() - points[:22, 1].min()), 1.4)
+    scale = size * 0.62 / max(span, 1e-3)
+    # FlowHMR faces -Z, so add pi to yaw so yaw=0 looks at the dancer's front.
+    cos_y, sin_y = math.cos(yaw + math.pi), math.sin(yaw + math.pi)
+    elev = math.radians(16.0)
+    cos_e, sin_e = math.cos(elev), math.sin(elev)
+
+    def screen(batch):
+        """Turn about Y, tilt by camera elevation, and project orthographically."""
+        rx = batch[:, 0] * cos_y + batch[:, 2] * sin_y
+        rz = -batch[:, 0] * sin_y + batch[:, 2] * cos_y
+        up = batch[:, 1] * cos_e - rz * sin_e
+        return np.stack([size * 0.5 + rx * scale, ground - up * scale], axis=-1)
+
+    # Scroll the 0.25 m floor grid opposite root XZ travel so stepping reads clearly.
+    step = 0.25
+    ox = -(float(points[0, 0]) % step)
+    oz = -(float(points[0, 2]) % step)
+    xs = [k * step + ox for k in range(-4, 5)]
+    zs = [k * step + oz for k in range(-4, 5)]
+    segments = ([[[x, 0.0, -1.0], [x, 0.0, 1.0]] for x in xs]
+                + [[[-1.0, 0.0, z], [1.0, 0.0, z]] for z in zs])
+    for start, end in screen(np.asarray(segments, dtype=np.float32).reshape(-1, 3)).reshape(-1, 2, 2):
+        _line(canvas, start, end, 1, color=GRID_RGB)
+
+    body = points[:22].copy()
+    body[:, 0] -= points[0, 0]
+    body[:, 2] -= points[0, 2]
+    body[:, 1] -= floor_offset
+    depth = -body[:, 0] * sin_y + body[:, 2] * cos_y
+    shade = 0.45 + 0.55 * (depth - depth.min()) / max(float(depth.max() - depth.min()), 1e-3)
+    points_2d = screen(body)
+    thickness = max(2, size // 220)
+    for start, end in sorted(BONES, key=lambda bone: (depth[bone[0]] + depth[bone[1]]) * 0.5):
+        _line(canvas, points_2d[start], points_2d[end], thickness,
+              color=_shade(BONE_RGB, float(shade[start] + shade[end]) * 0.5))
+    for joint in range(22):
+        _disc(canvas, points_2d[joint], max(2, size // 160), color=_shade(JOINT_RGB, float(shade[joint])))
+    return canvas
+
+
+def _draw_skeleton(canvas, points, thickness, radius):
+    for start, end in BONES:
+        _line(canvas, points[start], points[end], thickness)
+    if radius:
+        for point in points[:22]:
+            _disc(canvas, point, radius)
+
+
+def _shade(color, shade):
+    return tuple(int(round(value * shade)) for value in color)
+
+
 def _project(track, width, height, camera, distance):
     """Root-relative weak perspective, or a pinhole projection through the camera."""
     if camera is None:
-        centred = track - track[:, 0:1]
-        span = float(np.abs(centred[..., [0, 1]]).max()) or 1.0
-        scale = min(width, height) * 0.42 / span
-        # Internal FlowHMR coordinates face -Z (+X is body-right, -X is body-left),
-        # so a front orthographic overlay maps +X to screen-left.
-        x = width / 2 - centred[..., 0] * scale
-        y = height / 2 - centred[..., 1] * scale
-        return np.stack([x, y], axis=-1)
+        return _orthographic(track, width, height)
 
     rotation = camera["rotation"]
     rotation = rotation if isinstance(rotation, np.ndarray) else rotation.numpy()
@@ -216,19 +357,20 @@ def _project(track, width, height, camera, distance):
     camera_space = np.einsum("fij,fkj->fki", rotation, centred)
     camera_space[..., 2] += distance
     depth = np.maximum(camera_space[..., 2], 1e-3)
-    x = intrinsic[0, 0] * camera_space[..., 0] / depth + intrinsic[0, 2]
+    # The same -Z facing as the orthographic view puts body-right (+X) on the left.
+    x = intrinsic[0, 0] * -camera_space[..., 0] / depth + intrinsic[0, 2]
     # SMPL-H is Y-up; image rows grow downward, so the vertical axis flips here.
     y = intrinsic[1, 1] * -camera_space[..., 1] / depth + intrinsic[1, 2]
     return np.stack([x, y], axis=-1)
 
 
-def _line(canvas, start, end, thickness, color=(240, 60, 60)):
+def _line(canvas, start, end, thickness, color=BONE_RGB):
     p0 = (int(round(float(start[0]))), int(round(float(start[1]))))
     p1 = (int(round(float(end[0]))), int(round(float(end[1]))))
     cv2.line(canvas, p0, p1, tuple(int(c) for c in color), max(1, int(thickness)), lineType=cv2.LINE_AA)
 
 
-def _disc(canvas, point, radius, color=(30, 110, 220)):
+def _disc(canvas, point, radius, color=JOINT_RGB):
     center = (int(round(float(point[0]))), int(round(float(point[1]))))
     cv2.circle(canvas, center, max(1, int(radius)), tuple(int(c) for c in color), -1, lineType=cv2.LINE_AA)
 

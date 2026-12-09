@@ -59,12 +59,15 @@ class FlowHMRSAM2Segment(io.ComfyNode):
             inputs=[
                 SAM2.Input("sam2"),
                 io.Image.Input("image"),
-                DETECTIONS.Input("detections"),
+                DETECTIONS.Input("detections", optional=True,
+                                 tooltip="All-person detections, read when boxes is not wired."),
                 io.Int.Input("anchor_frame", default=-1, min=-1, max=4095, step=1,
                              tooltip="-1 picks the opening frame where the people are furthest apart."),
                 io.Int.Input("people", default=0, min=0, max=len(PALETTE), step=1,
                              tooltip="0 keeps every person found in the opening frames, up to the limit."),
                 io.Combo.Input("precision", options=["bfloat16", "float32"], default="bfloat16"),
+                BOXES.Input("boxes", optional=True,
+                            tooltip="Tracked subject boxes from Person Tracker. When wired, only this subject is segmented as person 0 (faster and avoids multi-person index mismatch)."),
                 io.Boolean.Input("offload_after", default=False, optional=True,
                                  tooltip="Move SAM 2.1 weights back to CPU after segmentation."),
             ],
@@ -75,14 +78,27 @@ class FlowHMRSAM2Segment(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, sam2, image, detections, anchor_frame, people, precision, offload_after=False) -> io.NodeOutput:
+    def execute(cls, sam2, image, detections=None, anchor_frame=-1, people=0,
+                precision="bfloat16", boxes=None, offload_after=False) -> io.NodeOutput:
         frames = _support.frames_view(image)
-        count = min(len(frames), len(detections))
-        boxes_by_frame = [detections[index]["boxes"].detach().cpu().numpy() for index in range(count)]
-        wanted = int(people) or _people(boxes_by_frame)
-        anchor = int(anchor_frame) if anchor_frame >= 0 else _auto_anchor(boxes_by_frame, wanted)
-        anchor = min(max(anchor, 0), count - 1)
-        prompts = _prompts(boxes_by_frame[anchor], wanted)
+        if boxes is not None:
+            height, width = frames[0].shape[:2]
+            box_arr = _support.boxes_to_xyxy(boxes, width, height).numpy()
+            count = len(frames)
+            anchor = 0 if int(anchor_frame) < 0 else min(max(int(anchor_frame), 0), count - 1)
+            row = min(anchor, len(box_arr) - 1)
+            prompts = box_arr[row:row + 1].astype(np.float32)
+            anchor_boxes = prompts
+        elif detections is not None:
+            count = min(len(frames), len(detections))
+            boxes_by_frame = [detections[index]["boxes"].detach().cpu().numpy() for index in range(count)]
+            wanted = int(people) or _people(boxes_by_frame)
+            anchor = int(anchor_frame) if anchor_frame >= 0 else _auto_anchor(boxes_by_frame, wanted)
+            anchor = min(max(anchor, 0), count - 1)
+            prompts = _prompts(boxes_by_frame[anchor], wanted)
+            anchor_boxes = boxes_by_frame[anchor]
+        else:
+            raise ValueError("FlowHMRSAM2Segment needs either boxes (tracked subject) or detections")
         if len(prompts) == 0:
             raise RuntimeError(f"no person detected on frame {anchor}: nothing to segment")
         if len(prompts) > sam2_adapter.MAX_PEOPLE:
@@ -98,7 +114,7 @@ class FlowHMRSAM2Segment(io.ComfyNode):
                 sam2.to("cpu")
                 _support.free_memory()
         guard = sam2_adapter.guard_collisions(segments)
-        segments["detection_boxes"] = boxes_by_frame[anchor]
+        segments["detection_boxes"] = anchor_boxes
         lines = [f"people {len(prompts)} | anchor {segments['anchor']}/{count} | "
                  f"size {segments['width']}x{segments['height']} | {segments['precision']} | "
                  f"worst overlap {guard['worst_iou']:.2f}/{guard['worst_cover']:.2f} | "

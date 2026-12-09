@@ -124,9 +124,10 @@ class CutReport(unittest.TestCase):
         full_shot = texture(HEIGHT, WIDTH, 61)
         close_up = texture(HEIGHT, WIDTH, 62)
         image = np.stack([full_shot] * 4 + [close_up] * 4) / 255.0
-        is_static, _, report = perception.FlowHMRStaticCameraCheck.execute(
+        is_static, _, report, first_cut = perception.FlowHMRStaticCameraCheck.execute(
             torch.from_numpy(image).float()).args
         self.assertFalse(is_static)
+        self.assertEqual(first_cut, 4)
         self.assertIn("scene cut at frames [4]", report)
 
 

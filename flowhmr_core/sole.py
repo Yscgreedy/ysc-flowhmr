@@ -242,6 +242,7 @@ def level_soles(motion, body, strength=0.6, max_residual_deg=6.0, guard=True, vi
     if strength <= 0 or frames < 2:
         return dict(motion), metrics
 
+    body = body.to(rotations.device)
     fps = float(motion.get("fps", 30.0))
     skin = body.v_template.dtype
     shapes = motion["shapes"].to(skin)

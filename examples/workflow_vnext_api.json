@@ -190,11 +190,12 @@
   }
  },
  "20": {
-  "class_type": "FlowHMRBaseModelLoader",
+  "class_type": "FlowHMRModelLoader",
   "inputs": {
    "checkpoint": "flowhmr_base.ckpt",
    "precision": "bfloat16",
-   "device": "auto"
+   "device": "auto",
+   "use_sibling_config": true
   }
  },
  "21": {
@@ -524,33 +525,6 @@
    ]
   }
  },
- "44": {
-  "class_type": "FlowHMRLatentInfo",
-  "inputs": {
-   "latent": [
-    "12",
-    0
-   ]
-  }
- },
- "45": {
-  "class_type": "FlowHMRModelReport",
-  "inputs": {
-   "model": [
-    "11",
-    0
-   ]
-  }
- },
- "46": {
-  "class_type": "FlowHMRMotionBodyShape",
-  "inputs": {
-   "motion": [
-    "27",
-    0
-   ]
-  }
- },
  "47": {
   "class_type": "PreviewAny",
   "inputs": {
@@ -578,30 +552,12 @@
    ]
   }
  },
- "50": {
-  "class_type": "PreviewAny",
-  "inputs": {
-   "source": [
-    "44",
-    2
-   ]
-  }
- },
  "51": {
   "class_type": "PreviewAny",
   "inputs": {
    "source": [
-    "45",
-    0
-   ]
-  }
- },
- "52": {
-  "class_type": "PreviewAny",
-  "inputs": {
-   "source": [
-    "46",
-    2
+    "11",
+    1
    ]
   }
  },

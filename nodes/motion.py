@@ -8,7 +8,6 @@ from ..flowhmr_core import inpainting, motionops, paths as core_paths, sources, 
 from ..flowhmr_core.worker import enabled as worker_enabled, offload as worker_offload
 from ..flowhmr_core.motion_pipeline import FPS_MODES, SOLVERS, frame_budget
 from ..flowhmr_core.hamer_adapter import load_hamer, merge_fingers, refine_hands
-from ..flowhmr_core.smpl import JOINT_NAMES
 from . import _cache, _support
 
 CATEGORY = "YSC/FlowHMR/Motion"
@@ -232,106 +231,6 @@ class FlowHMRMotionDecode(io.ComfyNode):
         return io.NodeOutput(motion, _summary(motion))
 
 
-class FlowHMRLatentInfo(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRLatentInfo",
-            display_name="FlowHMR Latent Info",
-            category=CATEGORY,
-            inputs=[
-                LATENT.Input("latent"),
-            ],
-            outputs=[
-                io.Int.Output("batch"),
-                io.Int.Output("frames"),
-                io.String.Output("report"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, latent) -> io.NodeOutput:
-        report = (f"latent {tuple(latent.shape)}  dim {latent.shape[-1]}  "
-                  f"min {latent.min():.4f}  max {latent.max():.4f}  mean {latent.mean():.4f}")
-        return io.NodeOutput(latent.shape[0], latent.shape[1], report)
-
-
-class FlowHMRLatentResample(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRLatentResample",
-            display_name="FlowHMR Latent Resample",
-            category=CATEGORY,
-            inputs=[
-                LATENT.Input("latent"),
-                io.Int.Input("frames", default=90, min=2, max=360, step=1),
-            ],
-            outputs=[
-                LATENT.Output("latent"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, latent, frames) -> io.NodeOutput:
-        source = latent.shape[1]
-        index = torch.linspace(0, source - 1, frames, device=latent.device)
-        low = index.floor().long().clamp(0, source - 1)
-        high = index.ceil().long().clamp(0, source - 1)
-        weight = (index - low.to(index.dtype))[None, :, None]
-        return io.NodeOutput(latent[:, low] * (1 - weight) + latent[:, high] * weight)
-
-
-class FlowHMRLatentBlend(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRLatentBlend",
-            display_name="FlowHMR Latent Blend",
-            category=CATEGORY,
-            inputs=[
-                LATENT.Input("latent_a"),
-                LATENT.Input("latent_b"),
-                io.Float.Input("alpha", default=0.5, min=0.0, max=1.0, step=0.01),
-            ],
-            outputs=[
-                LATENT.Output("latent"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, latent_a, latent_b, alpha) -> io.NodeOutput:
-        frames = min(latent_a.shape[1], latent_b.shape[1])
-        a, b = latent_a[:, :frames], latent_b[:, :frames]
-        if a.shape[0] != b.shape[0]:
-            count = min(a.shape[0], b.shape[0])
-            a, b = a[:count], b[:count]
-        return io.NodeOutput(a * (1 - alpha) + b * alpha)
-
-
-class FlowHMRLatentPick(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRLatentPick",
-            display_name="FlowHMR Latent Pick",
-            category=CATEGORY,
-            inputs=[
-                LATENT.Input("latent"),
-                io.Int.Input("index", default=0, min=0, max=63, step=1),
-            ],
-            outputs=[
-                LATENT.Output("latent"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, latent, index) -> io.NodeOutput:
-        if index >= latent.shape[0]:
-            raise IndexError(f"latent batch is {latent.shape[0]}, cannot pick {index}")
-        return io.NodeOutput(latent[index:index + 1])
-
-
 class FlowHMRTorsoOptimize(io.ComfyNode):
     """Keep the base checkpoint torso, restore the standard feet with leg IK."""
 
@@ -456,26 +355,6 @@ class FlowHMRMotionInfo(io.ComfyNode):
     def execute(cls, motion) -> io.NodeOutput:
         stats = motionops.summarize(motion, float(motion.get("fps", 30.0)))
         return io.NodeOutput(stats["frames"], stats["seconds"], _summary(motion))
-
-
-class FlowHMRJointNames(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRJointNames",
-            display_name="FlowHMR Joint Name",
-            category=CATEGORY,
-            inputs=[
-                io.Int.Input("index", default=0, min=0, max=51, step=1),
-            ],
-            outputs=[
-                io.String.Output("name"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, index) -> io.NodeOutput:
-        return io.NodeOutput(JOINT_NAMES[index])
 
 
 def _halving(level):

@@ -28,10 +28,6 @@
     "class_type": "LoadImage",
     "inputs": {"image": "example.png", "upload": "image"}
   },
-  "6": {
-    "class_type": "FlowHMRFrameCount",
-    "inputs": {"image": ["5", 0]}
-  },
   "7": {
     "class_type": "FlowHMRPersonDetections",
     "inputs": {
@@ -50,8 +46,9 @@
       "low_threshold": 0.1,
       "iou_threshold": 0.3,
       "max_age": 30,
-      "select": "longest",
-      "index": 0
+      "select": "center_tallest",
+      "index": 0,
+      "smooth_kernel": 3
     }
   },
   "8": {
@@ -63,17 +60,9 @@
       "hand_stride": 2
     }
   },
-  "9": {
-    "class_type": "FlowHMRStaticCamera",
-    "inputs": {"frame_count": ["6", 0]}
-  },
-  "10": {
-    "class_type": "FlowHMRCameraFeature",
-    "inputs": {"camera": ["9", 0]}
-  },
   "11": {
     "class_type": "FlowHMRFeatureAssemble",
-    "inputs": {"tokens": ["8", 0], "camera_R": ["10", 0]}
+    "inputs": {"tokens": ["8", 0]}
   },
   "12": {
     "class_type": "FlowHMRMotionSampler",
@@ -94,8 +83,8 @@
     "inputs": {"model": ["1", 0], "latent": ["12", 0], "body": ["2", 0]}
   },
   "20": {
-    "class_type": "FlowHMRBaseModelLoader",
-    "inputs": {"checkpoint": "flowhmr_base.ckpt", "precision": "bfloat16", "device": "auto"}
+    "class_type": "FlowHMRModelLoader",
+    "inputs": {"checkpoint": "flowhmr_base.ckpt", "precision": "bfloat16", "device": "auto", "use_sibling_config": true}
   },
   "21": {
     "class_type": "FlowHMRMotionSampler",
@@ -132,17 +121,17 @@
       "device": "auto"
     }
   },
-  "14": {
-    "class_type": "FlowHMRMotionFilter",
-    "inputs": {"motion": ["24", 0], "sigma_seconds": 0.12}
-  },
   "15": {
-    "class_type": "FlowHMRFloorAlign",
+    "class_type": "FlowHMRPostprocess",
     "inputs": {
-      "motion": ["14", 0],
+      "motion": ["24", 0],
       "body": ["2", 0],
-      "target_height": 0.0,
-      "samples": 24
+      "filter_sigma_seconds": 0.12,
+      "contact_ik": true,
+      "sole_level": true,
+      "finger_limits": true,
+      "floor_mode": "series",
+      "target_height": 0.0
     }
   },
   "16": {
@@ -154,6 +143,7 @@
     "inputs": {
       "image": ["5", 0],
       "joints": ["16", 0],
+      "boxes": ["7.1", 0],
       "index": 0,
       "thickness": 2,
       "radius": 3,

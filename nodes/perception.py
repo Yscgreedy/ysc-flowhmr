@@ -1,5 +1,6 @@
 """Perception nodes: person boxes, SAM 3D tokens, and source camera."""
 
+import hashlib
 import json
 import os
 
@@ -24,7 +25,6 @@ from ..flowhmr_core.worker import run as worker_run
 from . import _cache, _support
 
 CATEGORY = "YSC/FlowHMR/Perception"
-SELECTION = ("largest", "highest_score", "first")
 
 YOLOX = io.Custom("FLOWHMR_YOLOX")
 DETECTIONS = io.Custom("FLOWHMR_DETECTIONS")
@@ -108,51 +108,6 @@ class FlowHMRPersonDetections(io.ComfyNode):
         results = _detect_all(detector, image, score_threshold, iou_threshold, input_size)
         counts = [int(result["boxes"].shape[0]) for result in results]
         return io.NodeOutput(results, " ".join(str(count) for count in counts))
-
-
-class PersonDetector(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="PersonDetector",
-            display_name="Person Detector (YOLOX-L)",
-            category=CATEGORY,
-            inputs=[
-                YOLOX.Input("detector"),
-                io.Image.Input("image"),
-                io.Float.Input("score_threshold", default=0.35, min=0.01, max=1.0, step=0.01),
-                io.Float.Input("iou_threshold", default=0.45, min=0.01, max=1.0, step=0.01),
-                io.Combo.Input("select", options=list(SELECTION), default="largest"),
-                io.Int.Input("input_size", default=640, min=320, max=1280, step=32),
-            ],
-            outputs=[
-                BOXES.Output("boxes"),
-                io.String.Output("detections_json"),
-                io.Int.Output("frame_count"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, detector, image, score_threshold, iou_threshold, select, input_size) -> io.NodeOutput:
-        results = _detect_all(detector, image, score_threshold, iou_threshold, input_size)
-        height, width = image.shape[1], image.shape[2]
-        selected, summary = [], []
-        for index, result in enumerate(results):
-            boxes, scores = result["boxes"], result["scores"]
-            summary.append({"frame": index, "count": int(boxes.shape[0]),
-                            "scores": [round(float(value), 3) for value in scores[:8]]})
-            if boxes.shape[0] == 0:
-                selected.append([0.0, 0.0, float(width), float(height)])
-                continue
-            if select == "largest":
-                areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-                pick = int(areas.argmax())
-            elif select == "highest_score":
-                pick = int(scores.argmax())
-            else:
-                pick = 0
-            selected.append(boxes[pick].tolist())
-        return io.NodeOutput(torch.tensor(selected, dtype=torch.float32), json.dumps(summary), len(selected))
 
 
 class FlowHMRManualBoxes(io.ComfyNode):
@@ -364,6 +319,14 @@ def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offl
                           progress_callback=on_progress, masks=masks)
 
 
+def _person_masks(mask, frame_count):
+    """One (T, H, W) mask per frame: a single mask covers the whole clip."""
+    masks = mask.unsqueeze(0) if mask.dim() == 2 else mask
+    if masks.shape[0] == 1 and frame_count > 1:
+        masks = masks.expand(frame_count, -1, -1)
+    return masks
+
+
 class SAM3DFeatureExtract(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -395,11 +358,7 @@ class SAM3DFeatureExtract(io.ComfyNode):
         height, width = frames[0].shape[:2]
         boxes = _boxes_for_sam3d(boxes, width, height).numpy()
         camera = _camera_array(image, intrinsics, len(frames))
-        person_masks = None
-        if mask is not None:
-            person_masks = mask.unsqueeze(0) if mask.dim() == 2 else mask
-            if person_masks.shape[0] == 1 and len(frames) > 1:
-                person_masks = person_masks.expand(len(frames), -1, -1)
+        person_masks = None if mask is None else _person_masks(mask, len(frames))
         pbar = _support.Progress(len(frames))
         try:
             result = _extract_tokens(sam3d, frames, boxes, camera, hand_stride, pbar.update,
@@ -444,6 +403,8 @@ class FlowHMRTokenCache(io.ComfyNode):
                 INTRINSICS.Input("intrinsics", optional=True),
                 io.Boolean.Input("offload_after", default=False, optional=True,
                                  tooltip="Move SAM 3D Body weights back to CPU after computing tokens."),
+                io.Mask.Input("mask", optional=True,
+                              tooltip="Optional per-frame person mask passed to SAM 3D Body and folded into the cache key."),
             ],
             outputs=[
                 TENSOR.Output("tokens"),
@@ -453,12 +414,19 @@ class FlowHMRTokenCache(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, image, boxes, hand_stride, cache_key, sam3d=None, intrinsics=None, offload_after=False) -> io.NodeOutput:
+    def execute(cls, image, boxes, hand_stride, cache_key, sam3d=None, intrinsics=None, offload_after=False,
+                mask=None) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
         box_array = _boxes_for_sam3d(boxes, width, height).numpy()
         camera = _camera_array(image, intrinsics, len(frames))
-        names = token_files.keys(frames, box_array, camera, _checkpoint(sam3d), hand_stride, cache_key)
+        person_masks = None
+        salt = cache_key
+        if mask is not None:
+            person_masks = _person_masks(mask, len(frames))
+            silhouette = (person_masks.detach().cpu().numpy() > 0).astype(np.uint8)
+            salt = f"{cache_key}|mask:{hashlib.sha256(silhouette.tobytes()).hexdigest()[:16]}"
+        names = token_files.keys(frames, box_array, camera, _checkpoint(sam3d), hand_stride, salt)
         path = os.path.join(folder_paths.get_output_directory(), token_files.CACHE_DIR, f"{names['key']}.npz")
         # The second line of every report: which build asked, for which key, and what
         # came of it.  Without the build in the line a hit and a stale hit read alike.
@@ -482,7 +450,7 @@ class FlowHMRTokenCache(io.ComfyNode):
         pbar = _support.Progress(len(frames))
         try:
             result = _extract_tokens(sam3d, frames, box_array, camera, hand_stride, pbar.update,
-                                     offload_after)
+                                     offload_after, masks=person_masks)
         finally:
             if offload_after:
                 sam3d.cpu()
@@ -587,6 +555,7 @@ class FlowHMRStaticCameraCheck(io.ComfyNode):
                 io.Boolean.Output("is_static"),
                 io.Float.Output("shift_p95_px"),
                 io.String.Output("report"),
+                io.Int.Output("first_cut_frame"),
             ],
         )
 
@@ -606,7 +575,8 @@ class FlowHMRStaticCameraCheck(io.ComfyNode):
                       f"{'static' if shift['is_static'] else 'moving'}")
         if shift["has_cut"]:
             report += f" | scene cut at frames {shift['cut_frames']}"
-        return io.NodeOutput(shift["is_static"], float(shift["p95_px"]), report)
+        first_cut = int(shift["cut_frames"][0]) if shift["has_cut"] else 0
+        return io.NodeOutput(shift["is_static"], float(shift["p95_px"]), report, first_cut)
 
 
 class FlowHMRVGGTCamera(io.ComfyNode):
@@ -728,7 +698,9 @@ class FlowHMRFeatureAssemble(io.ComfyNode):
             category=CATEGORY,
             inputs=[
                 TENSOR.Input("tokens"),
-                TENSOR.Input("camera_R"),
+                TENSOR.Input("camera_R", optional=True),
+                CAMERA.Input("camera", optional=True,
+                             tooltip="Optional FLOWHMR_CAMERA (e.g. VGGT). When both camera and camera_R are unwired, a static camera is built automatically for tokens' frame count."),
             ],
             outputs=[
                 FEATURE.Output("feature"),
@@ -736,52 +708,20 @@ class FlowHMRFeatureAssemble(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, tokens, camera_R) -> io.NodeOutput:
+    def execute(cls, tokens, camera_R=None, camera=None) -> io.NodeOutput:
         tokens = tokens.float()
         if tokens.dim() == 3:
             tokens = tokens[0]
         frames = tokens.shape[0]
+        if camera_R is None:
+            source = camera if camera is not None else vggt_adapter.static_camera(frames)
+            camera_R = vggt_adapter.camera_conditioning(source)[0][None]
         camera = camera_R.float()
         if camera.dim() == 2:
             camera = camera.unsqueeze(0)
         if camera.shape[1] != frames:
             raise ValueError(f"camera_R has {camera.shape[1]} frames but tokens have {frames}")
         return io.NodeOutput({"feature": tokens.unsqueeze(0), "camera_R": camera})
-
-
-class FlowHMRPersonCrop(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRPersonCrop",
-            display_name="Person Crop",
-            category=CATEGORY,
-            inputs=[
-                io.Image.Input("image"),
-                BOXES.Input("boxes"),
-                io.Int.Input("size", default=512, min=64, max=2048, step=32),
-                io.Float.Input("expand", default=1.2, min=1.0, max=3.0, step=0.05),
-            ],
-            outputs=[
-                io.Image.Output("crops"),
-                BOXES.Output("crop_boxes"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, image, boxes, size, expand) -> io.NodeOutput:
-        height, width = image.shape[1], image.shape[2]
-        boxes = _support.boxes_to_xyxy(boxes, width, height)
-        crops, used = [], []
-        for index in range(image.shape[0]):
-            box = _support.expand_box(boxes[min(index, boxes.shape[0] - 1)], expand, width, height)
-            left, top = int(box[0]), int(box[1])
-            right, bottom = max(int(box[2]), left + 1), max(int(box[3]), top + 1)
-            patch = image[index, top:bottom, left:right].permute(2, 0, 1)[None]
-            patch = torch.nn.functional.interpolate(patch, size=(size, size), mode="bilinear", align_corners=False)
-            crops.append(patch[0])
-            used.append(box)
-        return io.NodeOutput(torch.stack(crops, dim=0).permute(0, 2, 3, 1), torch.tensor(used, dtype=torch.float32))
 
 
 class FlowHMRIntrinsics(io.ComfyNode):

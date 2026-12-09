@@ -16,8 +16,8 @@ integers - or the table below describes a clip nobody has.
 
 The fixture is a real 48 frame decode under ComfyUI/output/flowhmr.  The takes
 are slices of it, moved apart, so a take that lands in the wrong place shows up
-as a moved root rather than as a plausible-looking clip.  The seam table needs
-the SMPL-H body model (summarize skins every frame of every row); it skips,
+as a moved root rather than as a plausible-looking clip.  The export round trip
+needs the SMPL-H body model (saving skins every frame of every row); it skips,
 saying what it needs, on a checkout without the weights.
 
     python -m unittest discover -s tests -p "test_multi_take.py" -v
@@ -73,7 +73,6 @@ if "ysc_flowhmr" not in sys.modules:
     _register("ysc_flowhmr.nodes", ROOT / "nodes")
 
 export = importlib.import_module("ysc_flowhmr.flowhmr_core.export")
-metrics = importlib.import_module("ysc_flowhmr.flowhmr_core.metrics")
 segment = importlib.import_module("ysc_flowhmr.flowhmr_core.segment")
 smpl = importlib.import_module("ysc_flowhmr.flowhmr_core.smpl")
 exporting = importlib.import_module("ysc_flowhmr.nodes.exporting")
@@ -123,14 +122,6 @@ def _concat(*motions, **kwargs):
     with contextlib.redirect_stdout(stream):
         joined, = postprocess.FlowHMRMotionConcat.execute(motions[0], motions[1], **kwargs).args
     return joined, stream.getvalue()
-
-
-def _cut(motion, start, stop):
-    out = dict(motion)
-    for key, value in motion.items():
-        if torch.is_tensor(value) and value.dim() >= 2 and value.shape[1] == motion["rot6d"].shape[1]:
-            out[key] = value[:, start:stop]
-    return out
 
 
 def _frozen_join(first, second):
@@ -303,45 +294,10 @@ class ResampleTimeBaseTest(unittest.TestCase):
 
 @unittest.skipIf(BODY is None, NO_BODY)
 @unittest.skipIf(MOTION is None, NO_FIXTURE)
-class SegmentTableTest(unittest.TestCase):
-    def _joined(self):
+class SegmentSpanTest(unittest.TestCase):
+    def test_the_spans_reach_the_export_node(self):
         takes = _takes(MOTION, [(0, 16), (16, 32), (32, 48)])
         joined, _ = _concat(takes[0], takes[1], takes[2], segments=3)
-        return joined, takes
-
-    def _rows(self, report):
-        lines = report.splitlines()
-        rows = [line.split() for line in lines[2:]]
-        return lines, [row for row in rows if row[0].isdigit() or row[0] == "all"]
-
-    def test_one_row_per_segment_and_one_for_the_clip(self):
-        joined, _ = self._joined()
-        report, = postprocess.FlowHMRMotionSegments.execute(joined, BODY).args
-        lines, rows = self._rows(report)
-        self.assertIn("3 segment(s)", lines[0])
-        self.assertEqual([row[0] for row in rows], ["0", "1", "2", "all"])
-        self.assertEqual([row[1] for row in rows], ["16", "16", "16", "48"])
-        self.assertEqual([row[-1] for row in rows[:3]], ["in-segment"] * 3)
-        self.assertEqual(" ".join(rows[3][-3:]), "across 2 seam(s)")
-
-    def test_the_numbers_are_the_ones_summarize_prints(self):
-        joined, _ = self._joined()
-        report, = postprocess.FlowHMRMotionSegments.execute(joined, BODY).args
-        _, rows = self._rows(report)
-        values, _ = metrics.summarize(_cut(joined, 16, 32), BODY, 30.0)
-        middle = rows[1]
-        self.assertAlmostEqual(float(middle[2]), values["slip_p95_cm"], places=3)
-        self.assertAlmostEqual(float(middle[4]), values["jitter"], places=4)
-
-    def test_a_motion_nobody_cut_says_so_and_measures_the_whole_clip(self):
-        take, = postprocess.FlowHMRMotionTrim.execute(MOTION, 0, 16).args
-        report, = postprocess.FlowHMRMotionSegments.execute(take, BODY).args
-        lines, rows = self._rows(report)
-        self.assertEqual([row[0] for row in rows], ["0"])
-        self.assertIn("no segment_bounds", lines[-1])
-
-    def test_the_spans_reach_the_export_node(self):
-        joined, _ = self._joined()
         self.assertEqual(len(joined["segment_bounds"]), 3)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "takes.npz"

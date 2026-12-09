@@ -8,8 +8,7 @@ entry point that forgets the move dies in blend_shapes with
 
     RuntimeError: Expected all tensors to be on the same device
 
-(G2 section 8, P3: the first S2 run went down on exactly that).  Motion Metrics
-and Scale To IoU carried the statement; Motion Segment Table did not.
+(G2 section 8, P3: the first S2 run went down on exactly that).
 
 Every combination is pinned here, in both directions, because the node layer
 owns this: whichever side the body was loaded on, the report comes out.
@@ -103,16 +102,28 @@ class DeviceBoundaryTest(unittest.TestCase):
                         _motion(motion_device), body).args[0]
                     self.assertIn("FlowHMR motion metrics | 1x6 frames", report)
 
-    def test_segment_table_measures_whichever_device_the_body_was_loaded_on(self):
+    def test_floor_align_measures_whichever_device_the_body_was_loaded_on(self):
         for body_device in DEVICES:
             body = BODY.to(body_device)
             for motion_device in DEVICES:
                 with self.subTest(body=body_device, motion=motion_device):
-                    report = postprocess.FlowHMRMotionSegments.execute(
-                        _motion(motion_device), body).args[0]
-                    self.assertIn("seam table | take 0 | 2 segment(s), 6 frames", report)
-                    self.assertIn("spans [0,3) [3,6)", report)
-                    self.assertIn("across 1 seam(s)", report)
+                    aligned, _, report = postprocess.FlowHMRFloorAlign.execute(
+                        _motion(motion_device), body, 0.0).args
+                    self.assertIn("floor align | 6 frames on 6 samples", report)
+                    self.assertEqual(aligned["trans"].device.type, motion_device,
+                                     "the shift is applied where the motion lives")
+
+    def test_postprocess_pipeline_runs_whichever_device_the_body_was_loaded_on(self):
+        for body_device in DEVICES:
+            body = BODY.to(body_device)
+            for motion_device in DEVICES:
+                with self.subTest(body=body_device, motion=motion_device):
+                    result, report = postprocess.FlowHMRPostprocess.execute(
+                        _motion(motion_device), body).args
+                    self.assertIn("sole level |", report)
+                    self.assertIn("floor align |", report)
+                    self.assertEqual(result["trans"].device.type, motion_device,
+                                     "the pipeline keeps the motion on its input device")
 
 
 if __name__ == "__main__":

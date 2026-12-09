@@ -186,7 +186,9 @@ def _project(track, width, height, camera, distance):
         centred = track - track[:, 0:1]
         span = float(np.abs(centred[..., [0, 1]]).max()) or 1.0
         scale = min(width, height) * 0.42 / span
-        x = width / 2 + centred[..., 0] * scale
+        # Internal FlowHMR coordinates face -Z (+X is body-right, -X is body-left),
+        # so a front orthographic overlay maps +X to screen-left.
+        x = width / 2 - centred[..., 0] * scale
         y = height / 2 - centred[..., 1] * scale
         return np.stack([x, y], axis=-1)
 

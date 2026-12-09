@@ -15,7 +15,9 @@ Four things are this module's to guarantee, and each is one path below:
 - a result arrives whole or not at all - the child writes an npz through
   os.replace and payload.read checks the shapes the event declared;
 - an interrupt stops the job - a cancel line first, a killed process tree after
-  CANCEL_GRACE, and no '.part' file left in the job's directory;
+  CANCEL_GRACE, and no '.part' file left in the job's directory.  A caller's
+  on_event that raises is an interrupt too: the job is converged before the
+  caller's stack unwinds into the context manager that removes its directory;
 - a child that died takes nothing with it - its exit code and the last lines of
   stderr become the error, and the next call spawns a new child.  A child that
   never managed to emit an event is Unavailable instead, which is the answer the
@@ -53,6 +55,10 @@ IDLE_SECONDS = 300.0
 # has to fit in two seconds, so the grace is what is left of that budget once
 # taskkill and reaping have taken their part.
 CANCEL_GRACE = 1.5
+# How long an offload request may take before the child is taken down.  An
+# offload answers once its models are off the device, which can take longer than
+# a cancel; a request that never answers must not leave a stale ready behind it.
+OFFLOAD_TIMEOUT = max(CANCEL_GRACE, 5.0)
 POLL = 0.1
 STDERR_LINES = 40
 # How long a fresh child has to say it is ready.  A first import inside a new
@@ -92,9 +98,13 @@ class Child:
         self.decoder = None
         self.stderr = collections.deque(maxlen=STDERR_LINES)
         self.seen = 0
+        # One monotonic counter numbers every request - jobs and offloads alike -
+        # so an answer can be matched to the request that asked for it.
+        self.request = 0
         self.job_id = 0
         self.ready_limit = ready_timeout()
         self.fresh = True
+        self._in_flight = False
         self._lock = threading.Lock()
 
     def alive(self):
@@ -152,55 +162,87 @@ class Child:
                 return self
             if event.kind == protocol.FAILED:
                 self.seen += 1
-                raise WorkerUnavailable(f"{self.name}: the child could not start: "
-                                        + self._failure(event.payload) + self._tail())
+                detail = (f"{self.name}: the child could not start: "
+                          + self._failure(event.payload) + self._tail())
+                # It said it cannot start; take down whatever is left of it
+                # rather than holding a process that will never answer.
+                self.kill()
+                raise WorkerUnavailable(detail)
+            # An event that is not READY or FAILED before one of them cannot be
+            # trusted as readiness: drop it and keep waiting.
 
     def run(self, job, on_event=None, cancel=None):
         """Run one job in the child and return its result dict.
 
         on_event sees every progress/compute_plan event as it arrives; if it
-        raises, the job is cancelled and the exception is the caller's.
+        raises, the job is stopped (cancel, then CANCEL_GRACE, then the tree)
+        before the caller's exception reaches it.
         """
         with self._lock:
             try:
                 return self._run(job, on_event, cancel)
             except BaseException:
-                self._discard(job)
+                # Whatever ended the wait - the caller's on_event, a kill, an
+                # interrupt in this process - the child must not still be inside
+                # the job while the caller's context managers remove its files.
+                try:
+                    self._converge()
+                finally:
+                    self._discard(job)
                 raise
 
     def offload(self, scope=None):
-        """Move resident models in a running child off CUDA without killing the child."""
+        """Move resident models in a running child off CUDA without killing the child.
+
+        Numbered like a job, and the answer must carry that number: a ready left
+        over from an earlier request is discarded instead of being read as this
+        one's.  A request that does not answer in OFFLOAD_TIMEOUT takes the child
+        down, because a late answer would be exactly such a leftover.
+        """
         with self._lock:
             if not self.alive():
                 return False
             try:
-                self._send({"op": "offload", "scope": scope})
-                deadline = time.monotonic() + max(CANCEL_GRACE, 5.0)
-                while time.monotonic() < deadline:
+                self.request += 1
+                request_id = self.request
+                self._send({"op": "offload", "id": request_id, "scope": scope})
+                deadline = time.monotonic() + OFFLOAD_TIMEOUT
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        self.kill()
+                        return False
                     try:
-                        event = self.events.get(timeout=POLL)
+                        event = self.events.get(timeout=min(POLL, left))
                     except queue.Empty:
                         continue
-                    if event is None or event.kind == protocol.FAILED:
+                    if event is None:
+                        self.kill()
+                        return False
+                    if event.id is not None and event.id != request_id:
+                        continue
+                    if event.kind == protocol.FAILED:
                         return False
                     if event.kind == protocol.READY:
                         return True
             except WorkerUnavailable:
                 return False
-        return False
 
     def close(self):
         """Ask the child to stop, then take the tree down if it did not."""
-        if self.alive():
-            try:
-                self._send({"op": "stop"})
-                self.process.wait(timeout=CANCEL_GRACE)
-            except (WorkerUnavailable, subprocess.TimeoutExpired):
-                self.kill()
-        self._drop()
+        with self._lock:
+            self._in_flight = False
+            if self.alive():
+                try:
+                    self._send({"op": "stop"})
+                    self.process.wait(timeout=CANCEL_GRACE)
+                except (WorkerUnavailable, subprocess.TimeoutExpired):
+                    self.kill()
+            self._drop()
 
     def kill(self):
         """killpg / taskkill /T over the child, then reap and close it; True when it was up."""
+        self._in_flight = False
         process, self.process = self.process, None
         if process is None:
             return False
@@ -224,41 +266,56 @@ class Child:
     def _run(self, job, on_event, cancel):
         self._ensure()
         self.seen = 0
-        # Every job is numbered: a cancel names one, so a cancel that crosses its
-        # own result on the wire cannot stop the job after it.
-        self.job_id += 1
+        # Every request is numbered: a cancel names one, so a cancel that crosses
+        # its own result on the wire cannot stop the job after it, and an offload
+        # answer cannot be read as a job's.
+        self.request += 1
+        self.job_id = self.request
         sent = time.monotonic()
+        self._in_flight = True
         self._send({"op": "job", "id": self.job_id, "job": job})
         deadline = None
         while True:
-            try:
-                event = self.events.get(timeout=POLL)
-            except queue.Empty:
-                now = time.monotonic()
-                if deadline is None:
-                    # A child that never got ready can still swallow the first job
-                    # whole - the import that stalls happens inside the stage - so
-                    # the same budget covers the first answer it owes.
-                    if self.fresh and self.ready_limit > 0 and now - sent > self.ready_limit:
-                        self.kill()
-                        raise WorkerNotReady(
-                            f"{self.name}: no event in {self.ready_limit:g} s on its first job, "
-                            f"killed the process tree{self._tail()}")
-                    if cancel is not None and cancel():
-                        deadline = self._ask_to_cancel()
-                elif now >= deadline:
+            # Cancel and the kill deadline are checked every time round, not only
+            # when the queue is empty: a stage that emits faster than POLL must
+            # not be able to starve either of them.
+            now = time.monotonic()
+            if deadline is not None:
+                if now >= deadline:
                     self.kill()
                     raise Cancelled(f"{self.name}: no answer to cancel in {CANCEL_GRACE:g} s,"
                                     " killed the process tree")
+            else:
+                # A child that never got ready can still swallow the first job
+                # whole - the import that stalls happens inside the stage - so the
+                # same budget covers the first answer it owes.  It is a budget on
+                # silence: once any event has been seen the child is alive and the
+                # pass is allowed to be long.
+                if (self.fresh and self.seen == 0 and self.ready_limit > 0
+                        and now - sent > self.ready_limit):
+                    self.kill()
+                    raise WorkerNotReady(
+                        f"{self.name}: no event in {self.ready_limit:g} s on its first job, "
+                        f"killed the process tree{self._tail()}")
+                if cancel is not None and cancel():
+                    deadline = self._ask_to_cancel()
+            left = POLL if deadline is None else min(POLL, max(deadline - time.monotonic(), 0.0))
+            try:
+                event = self.events.get(timeout=left)
+            except queue.Empty:
                 continue
             if event is None:
                 raise self._died()
+            if not self._mine(event):
+                continue                    # another request's event: never this job's
             self.seen += 1
+            # It has spoken: from here the first-job budget no longer applies.
+            self.fresh = False
             if event.kind == protocol.RESULT:
-                self.fresh = False
+                self._in_flight = False
                 return event.payload
             if event.kind == protocol.FAILED:
-                self.fresh = False
+                self._in_flight = False
                 if event.payload.get("reason") == "cancelled":
                     raise Cancelled(f"{self.name}: cancelled")
                 raise WorkerFailed(self._failure(event.payload))
@@ -266,9 +323,64 @@ class Child:
                 try:
                     on_event(event)
                 except BaseException:
-                    # The caller gave up mid-job; the child must not keep going.
-                    self._ask_to_cancel()
+                    # The caller gave up mid-job; the child is still inside it.
+                    # Converge synchronously, then let the caller's exception
+                    # through: run() converges again (a no-op once this is done).
+                    self._converge()
                     raise
+
+    def _converge(self):
+        """Make an abandoned job stop before the caller's stack unwinds.
+
+        A cancel line, then up to CANCEL_GRACE for this job's terminal event, then
+        the process tree.  Only this job's events count: another request's event
+        is discarded, and once the job is over the queue is drained, so the next
+        job or offload can never read a stale answer from it.  That also means
+        the job directory the caller is about to remove has no writer left.
+        """
+        if not self._in_flight:
+            self._drain()
+            return
+        self._in_flight = False
+        deadline = self._ask_to_cancel()
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                self.kill()
+                self._drain()
+                return
+            try:
+                event = self.events.get(timeout=min(POLL, left))
+            except queue.Empty:
+                continue
+            if event is None:
+                self._drop()
+                self._drain()
+                return
+            if not self._mine(event):
+                continue
+            if event.kind in (protocol.RESULT, protocol.FAILED):
+                self._drain()
+                return
+
+    def _mine(self, event):
+        """Whether an event answers the request in flight; a legacy child sends no id."""
+        return event.id is None or event.id == self.job_id
+
+    def _drain(self):
+        """Discard whatever is already queued from a request that is over."""
+        if self.events is None:
+            return
+        dead = False
+        while True:
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if event is None:
+                dead = True
+        if dead:
+            self._drop()
 
     def _ensure(self):
         if not self.alive():
@@ -332,6 +444,7 @@ class Child:
             payload.sweep(directory)
 
     def _drop(self):
+        self._in_flight = False
         process, self.process = self.process, None
         if process is not None:
             self._close(process)

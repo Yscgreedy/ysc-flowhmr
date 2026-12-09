@@ -73,6 +73,19 @@ parent.  `decode(line)` refuses a line without the prefix, a body that is not an
 object, an unknown kind and a non-object payload, and raises `ProtocolError`
 (a `ValueError`).
 
+An event may also carry `"id"`: the job or offload request it answers, as an
+integer in the top-level object.  `Event.id` is a field of its own, never a key
+inside the payload - a handler comparing payloads sees exactly what the stage
+wrote - and `encode()` omits it when it is `None`, so a one-shot job and a child
+that predates ids write the same bytes they always did:
+
+    @@FLOWHMR@@{"id":7,"kind":"progress","payload":{"step":3,"total":16}}
+
+`decode()` accepts a missing or `null` id as `None` and refuses an id that is not
+an integer.  In serve mode every event written for a request carries that
+request's id; that is what lets the parent match an answer to the request that
+asked for it and discard one that belongs to another.
+
 ## The reader
 
 `StreamDecoder.feed(chunk)` takes raw bytes and returns the events completed by
@@ -96,9 +109,10 @@ them in an error when the child dies.
 
 One JSON object per line, no prefix, one job at a time:
 
-    {"op": "job", "id": 7, "job": {...}}   run it; progress/ready/result/failed come back
-    {"op": "cancel", "id": 7}              set the flag the running stage polls
-    {"op": "stop"}                         exit between jobs
+    {"op": "job", "id": 7, "job": {...}}     run it; progress/ready/result/failed come back
+    {"op": "cancel", "id": 7}                set the flag the running stage polls
+    {"op": "offload", "id": 8, "scope": ...}  move resident models off the device
+    {"op": "stop"}                           exit between jobs
 
 A separate thread reads them, so a `cancel` reaches a running stage's flag while
 the main thread is inside the stage.  That thread looks at the pipe instead of
@@ -109,10 +123,31 @@ it - measured here, `import torchmetrics` is 9.8 s on its own and did not finish
 inside 150 s with such a thread present - and the stages import their third-party
 trees *while serving*, so the first job used to sit there for minutes.  The same
 measurement says the parent is not exposed: its reader threads block on the
-child's pipes and the parent's own imports stay fast.  Every job is numbered: a cancel names the job
-it means, so a cancel that crosses its own result on the wire cannot stop the job
-after it, and one that arrives before its job started cancels that job.  A job
-line whose `op` or `job` is malformed answers `failed` with `bad command` /
+child's pipes and the parent's own imports stay fast.
+
+Every request is numbered, and `cancel` is scoped to the job its id names:
+
+- the id of the job in flight sets the flag;
+- an id beyond the last started job is remembered, and answered when that job
+  starts - `begin(id)` clears the flag first and sets it again if the id was
+  pre-cancelled;
+- an id of a job that is already over is dropped: it does not set the flag and is
+  not remembered, so a cancel that crossed its own result on the wire cannot stop
+  the job after it, and cannot leak into a later one.
+
+`begin(id)` / `end(id)` bracket each job and hold the active id, the high-water
+mark of started ids and the pre-cancelled set under one lock, because the cancel
+line is answered by the reader thread while the job runs on the main one.
+
+`offload` runs the stage module's `offload(scope)` hook when it has one, then
+answers `ready` with the request's id.  If the hook raises, the answer is
+`failed` with `reason: offload failed`, the `repr` and the traceback, and the
+process keeps serving: an offload error must not take a resident worker that
+holds the weights with it.  The parent waits `max(CANCEL_GRACE, 5 s)` for the
+numbered answer; a request that does not answer in that budget is taken down, so
+a late `ready` cannot linger and be read as the next request's answer.
+
+A job line whose `op` or `job` is malformed answers `failed` with `bad command` /
 `bad job` and the process keeps serving.  With no command for `--idle` seconds
 (default 300) the process exits 0 and its weights go with it; that timeout is the
 bound on how long a resident model outlives the prompt that loaded it.
@@ -134,8 +169,13 @@ Two reasons it is a budget and not an assumption:
   `scipy.linalg.blas` reached through the SAM 3D tree - is fixed at its source in
   `_Commands`; the budget stays as the backstop for the cases not yet named.)
 - such a stall happens inside the stage, not before it, so the same budget also
-  covers the first answer a fresh child owes its first job.  A child that has
-  answered a job before is not held to it: a long pass is allowed to be long.
+  covers the first answer a fresh child owes its first job.  It is a budget on
+  *silence*: as soon as any event for that job arrives - one `progress` line is
+  enough - the child has proved it is alive and the budget stops applying, so a
+  healthy first pass that streams progress for longer than `READY_TIMEOUT` is
+  not killed.  A child that emits nothing at all in the budget is taken down and
+  latches the lane, as above.  A child that has answered a job before is not
+  held to the budget at all: a long pass is allowed to be long.
 
 A ready failure latches the lane: `worker.run()` remembers the reason per stage and
 answers instantly from then on ("not retrying") instead of paying the budget for
@@ -154,7 +194,19 @@ one long kernel is not interruptible - that is why a stage polls between chunks
 The parent's stop is: send `cancel`, wait `CANCEL_GRACE` (1.5 s) for the child to
 answer, then take the process tree down (`taskkill /F /T` on Windows,
 `killpg(SIGKILL)` on POSIX) and sweep the half-written `.part` files out of the
-job's directory.  The whole stop fits in two seconds.
+job's directory.  The whole stop fits in two seconds.  The parent's cancel
+callback and that deadline are checked on every pass of the wait loop, not only
+when the child is quiet: a stage that emits `progress` faster than the 0.1 s poll
+cannot starve either the cancel line or the hard kill.
+
+When the caller's `on_event` raises - ComfyUI's `InterruptProcessingException`
+is the one this exists for - the job does not outlive the call.  The parent sends
+`cancel`, waits up to `CANCEL_GRACE` for that job's `result` / `failed` (or for
+the child to exit), kills the tree if neither arrives, discards any event that is
+not that job's, and only then re-raises the caller's exception.  The job's
+temporary directory and its shared-memory segment are therefore removed after
+the writer is gone, and the next job or `offload()` cannot read a stale answer
+from the abandoned one.
 
 | code | meaning |
 |---|---|
@@ -207,10 +259,21 @@ does with the bytes it already holds:
   VGGT ~9 GB) while a child is alive.  A machine that cannot afford that should run
   with `FLOWHMR_WORKER=off` and keep the single in-process copy.
 
+## Shared memory
+
+When `payload.shm_enabled()` is true (the default; `FLOWHMR_WORKER_IPC=npz`
+turns it off) a job's input arrays cross in one `SharedMemory` segment and the
+parent owns its lifetime: the child attaches, copies out, validates every
+`offset`/`nbytes` against the declared size, and closes its handle; the parent
+closes and unlinks once the job is over.  On POSIX attaching registers the
+segment with the resource tracker, so the receiver unregisters its own
+attachment: a resident child that attaches a segment per job would otherwise
+report every one of them as leaked when it exits.  If shared memory is
+unavailable the arrays fall back to one atomic npz, which is 284 MB written and
+read for a 48 frame 1080p clip (~0.3 s each way on this box).
+
 ## What this does not ship
 
-- No shared-memory hand-off: a job's arrays cross as a file, which is 284 MB
-  written and read for a 48 frame 1080p clip (~0.3 s each way on this box).
 - No watchdog on later jobs: a child that answered a job once and then wedges in a
   pass is only reachable by cancel.  Progress events are per frame, so a live pass
   keeps talking.

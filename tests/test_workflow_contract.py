@@ -89,7 +89,7 @@ class WorkflowContract(unittest.TestCase):
         return [(path, json.loads(path.read_text(encoding="utf-8"))) for path in files]
 
     def test_registry_size(self):
-        self.assertEqual(len(MAPPINGS), 73, str(len(MAPPINGS)) + " nodes registered")
+        self.assertEqual(len(MAPPINGS), 74, str(len(MAPPINGS)) + " nodes registered")
 
     def test_every_node_is_reachable(self):
         named = set()

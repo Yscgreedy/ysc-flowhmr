@@ -4026,5 +4026,170 @@
    ]
   },
   "hidden": []
+ },
+ "FlowHMRInpaintSampler": {
+  "display": "FlowHMR Inpaint Sampler (Truncation L2)",
+  "category": "YSC/FlowHMR/Motion",
+  "output_node": false,
+  "return_types": [
+   "FLOWHMR_LATENT",
+   "STRING"
+  ],
+  "return_names": [
+   "latent",
+   "report"
+  ],
+  "input_order": [
+   [
+    "model",
+    "feature",
+    "reference_latent",
+    "visibility",
+    "steps",
+    "cfg_scale",
+    "offscreen_cfg_scale",
+    "seed",
+    "num_candidates",
+    "solver",
+    "intent",
+    "guidance_scale",
+    "spine_soft_weight"
+   ],
+   [
+    "subject_profile",
+    "use_floor_ref",
+    "use_lower_prior"
+   ]
+  ],
+  "inputs": {
+   "model": [
+    "FLOWHMR_MODEL"
+   ],
+   "feature": [
+    "FLOWHMR_FEATURE"
+   ],
+   "reference_latent": [
+    "FLOWHMR_LATENT",
+    {
+     "tooltip": "Latent of the same shot (an unmodified sample is enough): its visible dimensions are the measurement the inpaint locks onto."
+    }
+   ],
+   "visibility": [
+    "FLOWHMR_VISIBILITY",
+    {
+     "tooltip": "Part visibility from FlowHMR Part Visibility: the off-screen half is what gets generated."
+    }
+   ],
+   "steps": [
+    "INT",
+    {
+     "default": 20,
+     "min": 1,
+     "max": 100,
+     "step": 1
+    }
+   ],
+   "cfg_scale": [
+    "FLOAT",
+    {
+     "default": 1.0,
+     "min": 1.0,
+     "max": 5.0,
+     "step": 0.05
+    }
+   ],
+   "offscreen_cfg_scale": [
+    "FLOAT",
+    {
+     "tooltip": "CFG strength for the dimensions the mask released. Lower than cfg_scale stops incomplete visual tokens from over-driving the generated half.",
+     "default": 1.0,
+     "min": 0.0,
+     "max": 5.0,
+     "step": 0.05
+    }
+   ],
+   "seed": [
+    "INT",
+    {
+     "default": 0,
+     "min": 0,
+     "max": 18446744073709551615
+    }
+   ],
+   "num_candidates": [
+    "INT",
+    {
+     "tooltip": "Seeds sampled together and scored physically; the best one is returned. Each extra seed is one more pass through the MMDiT.",
+     "default": 1,
+     "min": 1,
+     "max": 16,
+     "step": 1
+    }
+   ],
+   "solver": [
+    [
+     "euler",
+     "midpoint",
+     "heun",
+     "rk4"
+    ],
+    {
+     "default": "euler"
+    }
+   ],
+   "intent": [
+    [
+     "auto",
+     "standing",
+     "sitting",
+     "walking"
+    ],
+    {
+     "tooltip": "Pelvis-height prior for Stage B. auto only guesses when a floor reference is enabled.",
+     "default": "auto"
+    }
+   ],
+   "guidance_scale": [
+    "FLOAT",
+    {
+     "tooltip": "Guided Flow step size in latent units per sampler step; 0 keeps Stage A only (and skips the guidance pass entirely).",
+     "default": 1.0,
+     "min": 0.0,
+     "max": 5.0,
+     "step": 0.05
+    }
+   ],
+   "spine_soft_weight": [
+    "FLOAT",
+    {
+     "tooltip": "Weight of the pelvis/spine boundary joints when the upper and lower halves disagree; 0 is a hard visible/off-screen cut, 1 follows the less visible half.",
+     "default": 0.5,
+     "min": 0.0,
+     "max": 1.0,
+     "step": 0.05
+    }
+   ],
+   "subject_profile": [
+    "FLOWHMR_SUBJECT_PROFILE",
+    {
+     "tooltip": "Locks the shapes slice and, when enabled below, supplies the cross-shot floor and lower-body anchors."
+    }
+   ],
+   "use_floor_ref": [
+    "BOOLEAN",
+    {
+     "tooltip": "Use SubjectProfile.floor_ref as this shot's ground. Off for a new scene/camera, on only for the same scene.",
+     "default": false
+    }
+   ],
+   "use_lower_prior": [
+    "BOOLEAN",
+    {
+     "tooltip": "Use SubjectProfile.lower_prior as a first-frame continuity anchor. On only for temporally adjacent shots.",
+     "default": false
+    }
+   ]
+  },
+  "hidden": []
  }
 }

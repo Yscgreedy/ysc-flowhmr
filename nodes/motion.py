@@ -4,7 +4,7 @@ import torch
 
 from comfy_api.latest import io
 
-from ..flowhmr_core import motionops, paths as core_paths, sources, torso, truncation, vram
+from ..flowhmr_core import inpainting, motionops, paths as core_paths, sources, torso, truncation, vram
 from ..flowhmr_core.worker import enabled as worker_enabled, offload as worker_offload
 from ..flowhmr_core.motion_pipeline import FPS_MODES, SOLVERS, frame_budget
 from ..flowhmr_core.hamer_adapter import load_hamer, merge_fingers, refine_hands
@@ -100,6 +100,98 @@ class FlowHMRMotionSampler(io.ComfyNode):
         if notes:
             report += f"  |  seeds {latent.shape[0]} of {len(seeds)}: " + "; ".join(notes)
         return io.NodeOutput(latent, latent.shape[1], info["effective_fps"], report)
+
+
+class FlowHMRInpaintSampler(io.ComfyNode):
+    """Hold the in-frame half of a truncated shot, inpaint the rest, keep the best seed.
+
+    Stage A anchors the measured dimensions on the rectified-flow trajectory and
+    lets the MMDiT generate the off-screen ones; several seeds are scored on
+    ground penetration, foot slip and balance.  Stage B steers the same
+    integration with a differentiable physical/intent penalty when
+    ``guidance_scale`` is above zero.
+    """
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRInpaintSampler",
+            display_name="FlowHMR Inpaint Sampler (Truncation L2)",
+            category=CATEGORY,
+            inputs=[
+                MODEL.Input("model"),
+                FEATURE.Input("feature"),
+                LATENT.Input("reference_latent",
+                             tooltip="Latent of the same shot (an unmodified sample is enough): its visible dimensions are the measurement the inpaint locks onto."),
+                VISIBILITY.Input("visibility",
+                                 tooltip="Part visibility from FlowHMR Part Visibility: the off-screen half is what gets generated."),
+                io.Int.Input("steps", default=20, min=1, max=100, step=1),
+                io.Float.Input("cfg_scale", default=1.0, min=1.0, max=5.0, step=0.05),
+                io.Float.Input("offscreen_cfg_scale", default=1.0, min=0.0, max=5.0, step=0.05,
+                               tooltip="CFG strength for the dimensions the mask released. Lower than cfg_scale stops incomplete visual tokens from over-driving the generated half."),
+                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF),
+                io.Int.Input("num_candidates", default=1, min=1, max=16, step=1,
+                             tooltip="Seeds sampled together and scored physically; the best one is returned. Each extra seed is one more pass through the MMDiT."),
+                io.Combo.Input("solver", options=list(SOLVERS), default="euler"),
+                io.Combo.Input("intent", options=list(inpainting.INTENTS), default="auto",
+                               tooltip="Pelvis-height prior for Stage B. auto only guesses when a floor reference is enabled."),
+                io.Float.Input("guidance_scale", default=1.0, min=0.0, max=5.0, step=0.05,
+                               tooltip="Guided Flow step size in latent units per sampler step; 0 keeps Stage A only (and skips the guidance pass entirely)."),
+                io.Float.Input("spine_soft_weight", default=0.5, min=0.0, max=1.0, step=0.05,
+                               tooltip="Weight of the pelvis/spine boundary joints when the upper and lower halves disagree; 0 is a hard visible/off-screen cut, 1 follows the less visible half."),
+                SUBJECT_PROFILE.Input("subject_profile", optional=True,
+                                      tooltip="Locks the shapes slice and, when enabled below, supplies the cross-shot floor and lower-body anchors."),
+                io.Boolean.Input("use_floor_ref", default=False, optional=True,
+                                 tooltip="Use SubjectProfile.floor_ref as this shot's ground. Off for a new scene/camera, on only for the same scene."),
+                io.Boolean.Input("use_lower_prior", default=False, optional=True,
+                                 tooltip="Use SubjectProfile.lower_prior as a first-frame continuity anchor. On only for temporally adjacent shots."),
+            ],
+            outputs=[
+                LATENT.Output("latent"),
+                io.String.Output("report"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, model, feature, reference_latent, visibility, steps, cfg_scale,
+                offscreen_cfg_scale, seed, num_candidates, solver, intent, guidance_scale,
+                spine_soft_weight, subject_profile=None, use_floor_ref=False,
+                use_lower_prior=False) -> io.NodeOutput:
+        frames = int(feature["feature"].shape[-2])
+        if frames > model.max_frame:
+            raise ValueError(f"clip is {frames} frames, over the {model.max_frame} the checkpoint "
+                             f"was trained on: cap the source or split the shot")
+        candidates = max(int(num_candidates), 1)
+        seeds = [int(seed) + offset for offset in range(candidates)]
+        reference = reference_latent[:1]
+        lock_shapes = bool(subject_profile and subject_profile.get("shapes") is not None)
+        mask = inpainting.build_latent_mask_491(
+            visibility, spine_soft_weight=float(spine_soft_weight), lock_shapes=lock_shapes,
+            device=torch.device(model.device))
+        if int(mask.shape[1]) != frames:
+            raise ValueError(f"visibility covers {int(mask.shape[1])} frames, the feature has {frames}")
+        # The profile's ground is another scene's ground until the caller opts in;
+        # both the guided penalty and the candidate score have to see the same
+        # number, or the seed ranking would leak across a cut.
+        floor = 0.0
+        if use_floor_ref and isinstance(subject_profile, dict) and profile_floor is not None:
+            floor = profile_floor
+        guidance = None
+        if float(guidance_scale) > 0.0:
+            guidance = inpainting.GuidedFlowConfig(
+                intent=intent, guidance_scale=float(guidance_scale), floor_height=floor,
+                visibility=visibility, subject_profile=subject_profile,
+                use_floor_ref=bool(use_floor_ref), use_lower_prior=bool(use_lower_prior))
+        latents = model.sample(
+            feature, steps=steps, cfg_scale=cfg_scale, seed=seed, batch_seeds=seeds, solver=solver,
+            latent_mask=mask, reference_latent=reference,
+            offscreen_cfg_scale=offscreen_cfg_scale, subject_profile=subject_profile,
+            guidance=guidance)
+        best, index, scores = inpainting.select_best_candidate(
+            latents, model, visibility=visibility, floor_height=floor, fps=model.fps)
+        report = _inpaint_report(candidates, index, scores, mask, intent, guidance_scale,
+                                 floor, use_floor_ref, use_lower_prior, lock_shapes)
+        return io.NodeOutput(best, report)
 
 
 class FlowHMRMotionDecode(io.ComfyNode):
@@ -396,6 +488,24 @@ def _weights_bytes(modules):
     """What these modules take on the device, as a floor and not a prediction."""
     return sum(parameter.numel() * parameter.element_size()
                for module in modules for parameter in module.parameters())
+
+
+def _inpaint_report(candidates, index, scores, mask, intent, guidance_scale, floor,
+                    use_floor_ref, use_lower_prior, lock_shapes):
+    chosen = scores[index]
+    report = (f"inpaint | candidates {candidates} | chosen {index} | total {chosen['total']:.4f} | "
+              f"ground {chosen['ground_penetration']:.4f} | slip {chosen['foot_slip']:.4f} | "
+              f"com {chosen['com_stability']:.4f} | mask visible {float(mask.mean()):.3f} | "
+              f"intent {intent} | guidance {float(guidance_scale):g} | floor {floor:+.3f} | "
+              f"floor_ref {'on' if use_floor_ref else 'off'} | "
+              f"lower_prior {'on' if use_lower_prior else 'off'} | "
+              f"shapes {'locked' if lock_shapes else 'free'}")
+    if candidates > 1:
+        report += "  |  " + " ; ".join(
+            f"#{position} total {score['total']:.4f} ground {score['ground_penetration']:.4f} "
+            f"slip {score['foot_slip']:.4f} com {score['com_stability']:.4f}"
+            for position, score in enumerate(scores))
+    return report
 
 
 def _timebase_report(info, budget):

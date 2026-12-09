@@ -238,14 +238,32 @@ def align_floor(motion, joints, target_height=0.0, mode="median", ground=None):
     return result, info
 
 
-def scale_body(motion, body, factor=1.0):
+def _rest_surface(body):
+    """The rest template and shape directions a height is measured on.
+
+    The crown and the soles are vertices, not joints: the head joint sits ~20 cm
+    under the crown and the ankle joints leave the foot below them out, so the
+    joint skeleton reads about 1.50 m for a 1.717 m body.  A minimal body that
+    only carries joints still has to answer, and it measures on those.
+    """
+    if getattr(body, "v_template", None) is not None and getattr(body, "shapedirs", None) is not None:
+        return body.v_template, body.shapedirs
+    return body.j_template, body.j_shapedirs
+
+
+def scale_body(motion, body, factor=1.0, scale_translation=False):
     """Scale the body itself by growing or shrinking the shape vector.
 
     `scale` only moves the root path, so it cannot change how tall the body
-    looks; this one can.  The shaped rest skeleton is linear in betas, so the
-    height gradient is a constant row and a Newton step along it lands on the
-    wanted height: the prediction keeps its proportions and only its size moves.
-    Two steps, because which joint pair is the tallest changes as the body grows.
+    looks; this one can.  The shaped rest mesh is linear in betas, so the height
+    gradient is a constant row and a Newton step along it lands on the wanted
+    crown-to-sole height: the prediction keeps its proportions and only its size
+    moves.  Two steps, because which vertex pair is the tallest changes as the
+    body grows.
+
+    `scale_translation` carries the resize into the root path and the ground the
+    feet stand on, so stride and height stay proportional; it stays off because
+    a caller fitting the body to a camera has the path where it wants it.
     """
     factor = float(factor)
     if factor <= 0:
@@ -254,19 +272,20 @@ def scale_body(motion, body, factor=1.0):
     betas = shapes.reshape(shapes.shape[0], -1)
     if factor == 1.0:
         return dict(motion)
-    count = min(betas.shape[-1], body.num_betas)
+    template, shapedirs = _rest_surface(body)
+    count = min(betas.shape[-1], shapedirs.shape[-1])
     # A motion read from a file arrives on the CPU while the body may already be
     # on the card: the solve runs where the shape directions live and the result
     # goes back to the motion's device.
-    device = body.j_template.device
-    kind = body.j_template.dtype
-    # j_shapedirs is (joints, xyz, betas); the height is the y row.
-    directions = body.j_shapedirs[:, :, :count]
-    slope_y = body.j_shapedirs[:, 1, :count]
+    device = template.device
+    kind = template.dtype
+    # shapedirs is (vertices, xyz, betas); the height is the y row.
+    directions = shapedirs[:, :, :count]
+    slope_y = shapedirs[:, 1, :count]
     grown = betas[:, :count].to(device=device, dtype=kind).clone()
     wanted = None
     for _ in range(2):
-        rest = body.j_template[None] + blend_shapes(grown.to(body.j_template.dtype), directions)
+        rest = template[None] + blend_shapes(grown.to(template.dtype), directions)
         heights = rest[..., 1]
         top = heights.argmax(dim=-1)
         bottom = heights.argmin(dim=-1)
@@ -282,16 +301,24 @@ def scale_body(motion, body, factor=1.0):
     # align has something to pull the new feet back onto.
     for key in DERIVED_KEYS:
         result.pop(key, None)
+    if scale_translation:
+        translation = result.get("trans")
+        if translation is not None:
+            result["trans"] = translation * factor
+        track = result.get(GROUND_KEY)
+        if track is not None:
+            result[GROUND_KEY] = track * factor
     return result
 
 
 def body_height(motion, body):
-    """Rest-pose height of the motion's body in metres, from the shaped skeleton."""
+    """Crown-to-sole height of the motion's shaped rest mesh, in metres."""
+    template, shapedirs = _rest_surface(body)
     betas = motion["shapes"].reshape(motion["shapes"].shape[0], -1)
-    count = min(betas.shape[-1], body.num_betas)
-    rest = body.j_template[None] + blend_shapes(
-        betas[:, :count].to(device=body.j_template.device, dtype=body.j_template.dtype),
-        body.j_shapedirs[:, :, :count])
+    count = min(betas.shape[-1], shapedirs.shape[-1])
+    rest = template[None] + blend_shapes(
+        betas[:, :count].to(device=template.device, dtype=template.dtype),
+        shapedirs[:, :, :count])
     heights = rest[..., 1]
     return round(float((heights.amax(dim=-1) - heights.amin(dim=-1)).mean()), 4)
 

@@ -113,7 +113,7 @@ def _contact_keep(motion, body, protect_contact, threshold):
     shape = motion["rot6d"].shape[:3]
     fps = float(motion.get("fps", 30.0))
     fade_frames = max(1, round(0.10 * fps))
-    keep = torch.ones(shape, dtype=torch.float32)
+    keep = torch.ones(shape, dtype=torch.float32, device=motion["rot6d"].device)
     if body is not None:
         body = body.to(motion["rot6d"].device)
         with torch.inference_mode():
@@ -127,7 +127,7 @@ def _contact_keep(motion, body, protect_contact, threshold):
         keep[..., 0] = _feather_keep(stance.any(dim=-1), fade_frames)
         source = "feathered contact mask"
     else:
-        held = contacts.amax(dim=-1) > float(threshold)
+        held = contacts.to(motion["rot6d"].device).amax(dim=-1) > float(threshold)
         keep[:] = _feather_keep(held, fade_frames)[..., None]
         source = "contact channels (saturated clips hold everything: wire body)"
     if bool(keep.all()):
@@ -375,6 +375,8 @@ class FlowHMRMotionTransform(io.ComfyNode):
                                tooltip="Resize the body itself by solving a shape vector for the wanted height, so 0.91 is a 9% shorter person, not a 9% shorter path. Needs body; run Floor Align again afterwards, the feet moved."),
                 Body.Input("body", optional=True,
                            tooltip="Body model, needed by scale_body: its shape directions say how much height one beta buys."),
+                io.Boolean.Input("scale_translation", default=False, optional=True,
+                                 tooltip="Also scale the root translation and ground track by scale_body so stride stays proportional to leg length."),
             ],
             outputs=[
                 Motion.Output("motion"),
@@ -384,7 +386,7 @@ class FlowHMRMotionTransform(io.ComfyNode):
 
     @classmethod
     def execute(cls, motion, scale, yaw_degrees, offset_x, offset_y, offset_z,
-                scale_body=1.0, body=None) -> io.NodeOutput:
+                scale_body=1.0, body=None, scale_translation=False) -> io.NodeOutput:
         resized = abs(float(scale_body) - 1.0) > 1e-6
         if resized and body is None:
             raise ValueError("scale_body resizes the body and needs the body model: "
@@ -393,7 +395,7 @@ class FlowHMRMotionTransform(io.ComfyNode):
         report = f"root path scale {float(scale):g}, yaw {float(yaw_degrees):g} deg"
         if resized:
             before = motionops.body_height(result, body)
-            result = motionops.scale_body(result, body, scale_body)
+            result = motionops.scale_body(result, body, scale_body, scale_translation=bool(scale_translation))
             after = motionops.body_height(result, body)
             report += (f" | body {before:.3f} -> {after:.3f} m at scale_body {float(scale_body):g} "
                        f"(feet moved: re-run Floor Align)")

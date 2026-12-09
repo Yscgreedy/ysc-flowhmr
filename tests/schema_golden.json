@@ -2582,7 +2582,8 @@
    ],
    [
     "scale_body",
-    "body"
+    "body",
+    "scale_translation"
    ]
   ],
   "inputs": {
@@ -2592,11 +2593,11 @@
    "scale": [
     "FLOAT",
     {
+     "tooltip": "Root path only: the translation, the ground track and the world joints scale, the body keeps its size. Use scale_body for the body.",
      "default": 1.0,
      "min": 0.01,
      "max": 10.0,
-     "step": 0.01,
-     "tooltip": "Root path only: the translation, the ground track and the world joints scale, the body keeps its size. Use scale_body for the body."
+     "step": 0.01
     }
    ],
    "yaw_degrees": [
@@ -2638,17 +2639,24 @@
    "scale_body": [
     "FLOAT",
     {
+     "tooltip": "Resize the body itself by solving a shape vector for the wanted height, so 0.91 is a 9% shorter person, not a 9% shorter path. Needs body; run Floor Align again afterwards, the feet moved.",
      "default": 1.0,
      "min": 0.5,
      "max": 1.5,
-     "step": 0.01,
-     "tooltip": "Resize the body itself by solving a shape vector for the wanted height, so 0.91 is a 9% shorter person, not a 9% shorter path. Needs body; run Floor Align again afterwards, the feet moved."
+     "step": 0.01
     }
    ],
    "body": [
     "FLOWHMR_BODY",
     {
      "tooltip": "Body model, needed by scale_body: its shape directions say how much height one beta buys."
+    }
+   ],
+   "scale_translation": [
+    "BOOLEAN",
+    {
+     "tooltip": "Also scale the root translation and ground track by scale_body so stride stays proportional to leg length.",
+     "default": false
     }
    ]
   },
@@ -2862,7 +2870,9 @@
     "select",
     "index"
    ],
-   []
+   [
+    "smooth_kernel"
+   ]
   ],
   "inputs": {
    "detections": [
@@ -2908,6 +2918,7 @@
     [
      "longest",
      "highest_score",
+     "center_tallest",
      "index"
     ],
     {
@@ -2920,6 +2931,16 @@
      "default": 0,
      "min": 0,
      "max": 63,
+     "step": 1
+    }
+   ],
+   "smooth_kernel": [
+    "INT",
+    {
+     "tooltip": "Temporal median+smoothing window on tracked boxes to suppress single-frame jumps. 0 disables smoothing.",
+     "default": 0,
+     "min": 0,
+     "max": 15,
      "step": 1
     }
    ]
@@ -3331,7 +3352,8 @@
    ],
    [
     "threshold_pct",
-    "box"
+    "box",
+    "detections"
    ]
   ],
   "inputs": {
@@ -3341,17 +3363,23 @@
    "threshold_pct": [
     "FLOAT",
     {
+     "tooltip": "Background drift allowed, as a percentage of the shorter frame side.",
      "default": 1.5,
      "min": 0.1,
      "max": 20.0,
-     "step": 0.1,
-     "tooltip": "Background drift allowed, as a percentage of the shorter frame side."
+     "step": 0.1
     }
    ],
    "box": [
     "FLOWHMR_BOXES",
     {
      "tooltip": "Person box; corners inside it are ignored. Without it the outer 10% border is sampled."
+    }
+   ],
+   "detections": [
+    "FLOWHMR_DETECTIONS",
+    {
+     "tooltip": "All per-frame person detections; every detected person is masked out so side dancers do not read as camera motion."
     }
    ]
   },
@@ -3855,7 +3883,8 @@
    ],
    [
     "intrinsics",
-    "offload_after"
+    "offload_after",
+    "mask"
    ]
   ],
   "inputs": {
@@ -3875,8 +3904,8 @@
      4
     ],
     {
-     "default": 1,
-     "tooltip": "Run the two hand decoders every N frames and interpolate the rest. 2-4 roughly halves to quarters the token cost on long clips."
+     "tooltip": "Run the two hand decoders every N frames and interpolate the rest. 2-4 roughly halves to quarters the token cost on long clips.",
+     "default": 1
     }
    ],
    "intrinsics": [
@@ -3885,8 +3914,14 @@
    "offload_after": [
     "BOOLEAN",
     {
-     "default": false,
-     "tooltip": "Move SAM 3D Body weights back to CPU after extracting tokens."
+     "tooltip": "Move SAM 3D Body weights back to CPU after extracting tokens.",
+     "default": false
+    }
+   ],
+   "mask": [
+    "MASK",
+    {
+     "tooltip": "Optional per-frame person silhouette mask (e.g. from SAM 2.1) passed to SAM 3D Body to isolate the subject from nearby dancers."
     }
    ]
   },

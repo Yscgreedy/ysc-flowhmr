@@ -192,14 +192,20 @@ class FlowHMRFloorAlign(io.ComfyNode):
         count = frames if (mode != "median" or samples <= 0) else min(frames, int(samples))
         picks = torch.arange(frames) if count >= frames else torch.linspace(0, frames - 1, count).round().long().unique()
         with torch.inference_mode():
-            # The foot joints sit a few centimetres above the sole, so align on
-            # skinned vertices.
-            translation = motion.get("trans")
-            if translation is not None and translation.shape[1] == 1:
-                translation = translation.expand(-1, frames, -1)
-            points = body.vertices(motion["rot6d"][:, picks], motion["shapes"],
-                                   None if translation is None else translation[:, picks])
-            result, info = motionops.align_floor(motion, points, target_height, mode, ground)
+            if mode == "series":
+                # The ground track already has one value per frame, and series
+                # reads nothing else: skinning the mesh only to discard it is the
+                # whole cost of this pass.
+                result, info = motionops.align_floor(motion, None, target_height, mode, ground)
+            else:
+                # The foot joints sit a few centimetres above the sole, so align
+                # on skinned vertices.
+                translation = motion.get("trans")
+                if translation is not None and translation.shape[1] == 1:
+                    translation = translation.expand(-1, frames, -1)
+                points = body.vertices(motion["rot6d"][:, picks], motion["shapes"],
+                                       None if translation is None else translation[:, picks])
+                result, info = motionops.align_floor(motion, points, target_height, mode, ground)
         if mode == "series":
             applied = f"{info['shift_min']:+.4f}..{info['shift_max']:+.4f} m (median {info['shift']:+.4f})"
         else:

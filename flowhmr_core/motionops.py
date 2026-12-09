@@ -183,23 +183,27 @@ def align_floor(motion, joints, target_height=0.0, mode="median", ground=None):
     median   one constant, the median of the lowest 5 cm of samples: upstream's
              answer, and the one that leaves part of a clip hovering.
     min      one constant from the clip's lowest point, so nothing sinks.
-    series   one shift per frame from the ground track, so every frame lands on
-             its own ground.  Needs one sample per frame, not a sample set.
+    series   one shift per frame that puts the ground track at target_height.
+             Reads the track alone, so joints may be None.
 
-    No mode moves the ground track: it is the floor the scene stands on, so
-    shifting the body onto it leaves it exactly where it was, and series can
-    pull a resized or floated clip back down instead of following it.
+    The ground track moves with the body: series leaves it at target_height on
+    every frame, and the constant modes carry it by their shift.  A foot planted
+    on the track therefore lands on the target, while a frame in the air keeps
+    the height it had above the track.
     """
-    heights = joints[..., 1]
+    heights = None if joints is None else joints[..., 1]
+    translation = motion.get("trans")
     if mode == "series":
         if ground is None:
             raise ValueError("mode='series' needs a ground track on the motion: run Foot Contact IK first")
-        if heights.shape[1] != ground.shape[1]:
+        if ground.dim() == 1:
+            ground = ground.unsqueeze(0)
+        if joints is not None and heights.shape[1] != ground.shape[1]:
             raise ValueError(f"series align needs one sample per frame, got {heights.shape[1]} "
                              f"samples for {ground.shape[1]} ground values")
-        lowest = heights.amin(dim=-1).reshape(-1, ground.shape[1]).to(torch.float64)
-        track = ground.to(device=lowest.device, dtype=torch.float64).reshape(lowest.shape)
-        shift = float(target_height) + track - lowest
+        device = translation.device if translation is not None else ground.device
+        plane = ground.to(device=device, dtype=torch.float64)
+        shift = float(target_height) - plane
         applied = float(shift.median())
     elif mode == "min":
         shift = float(target_height) - float(heights.min())
@@ -211,20 +215,25 @@ def align_floor(motion, joints, target_height=0.0, mode="median", ground=None):
         raise ValueError(f"Unknown floor mode {mode!r}; expected one of {FLOOR_MODES}")
 
     result = dict(motion)
-    translation = motion.get("trans")
     if translation is not None:
         if mode == "series":
             delta = torch.zeros((*shift.shape, 3), dtype=translation.dtype, device=translation.device)
-            delta[..., 1] = shift.to(translation.dtype)
+            delta[..., 1] = shift.to(device=translation.device, dtype=translation.dtype)
         else:
             delta = torch.zeros_like(translation)
             delta[..., 1] = shift
         result["trans"] = translation + delta
-    # The track is the floor the scene stands on: shifting the body onto it does
-    # not move it, which is what lets series pull a resized or floated clip back
-    # down instead of following it.
+    # The track is the floor the scene stands on, and it moves with the body:
+    # series has just put it at target_height frame by frame, while a constant
+    # shift slides it by the same amount.
+    track = motion.get(GROUND_KEY)
+    if track is not None:
+        if mode == "series":
+            result[GROUND_KEY] = torch.full_like(track, float(target_height))
+        else:
+            result[GROUND_KEY] = track + float(shift)
     info = {"mode": mode, "shift": applied, "target_height": float(target_height),
-            "ground": motion.get(GROUND_KEY) is not None}
+            "ground": track is not None}
     if mode == "series":
         info["shift_min"] = float(shift.min())
         info["shift_max"] = float(shift.max())

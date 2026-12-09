@@ -106,15 +106,24 @@ class FlowHMRPreview3D(io.ComfyNode):
             overlay = _fit_to_boxes(track, boxes, source_width, source_height)
         else:
             overlay = _orthographic(track, source_width, source_height)
-        left_width = max(1, int(round(source_width * height / source_height)))
+        # Round to an even width so H.264 / VHS_VideoCombine encoders accept the output.
+        left_width = max(2, int(round(source_width * height / source_height / 2.0)) * 2)
         left_scale = np.array([left_width / source_width, height / source_height], dtype=np.float32)
+        body_y = track[:, :22, 1]
+        clip_span = max(float(np.percentile(body_y.max(axis=1) - body_y.min(axis=1), 90)), 1.4)
+        clip_min = float(np.percentile(body_y.min(axis=1), 10))
+        floor_offset = 0.0 if abs(clip_min) < 0.5 else clip_min
         out = []
         for frame_index, frame in enumerate(frames):
             canvas = cv2.resize(frame, (left_width, height))
             _draw_skeleton(canvas, overlay[min(frame_index, overlay.shape[0] - 1)] * left_scale,
                            max(1, height // 256), max(2, height // 160))
             yaw = math.radians(yaw_start_deg + frame_index * yaw_step_deg)
-            out.append(np.hstack([canvas, _skeleton_view(track[min(frame_index, len(track) - 1)], yaw, height)]))
+            out.append(np.hstack([
+                canvas,
+                _skeleton_view(track[min(frame_index, len(track) - 1)], yaw, height,
+                               clip_span=clip_span, floor_offset=floor_offset),
+            ]))
         return io.NodeOutput(_support.frames_to_image(out))
 
 
@@ -262,40 +271,48 @@ def _fit_to_boxes(track, boxes, width, height):
     return np.stack(out, axis=0)
 
 
-def _skeleton_view(points, yaw, size):
-    """One square panel: a frame's skeleton turned to yaw, standing on a 1 m grid."""
+def _skeleton_view(points, yaw, size, *, clip_span=None, floor_offset=0.0):
+    """One square panel: a frame's skeleton turned to yaw, standing on a tilted 1 m grid."""
     canvas = np.full((size, size, 3), 24, dtype=np.uint8)
-    ground = size * 0.92
-    scale = size * 0.8 / max(float(points[:, 1].max() - points[:, 1].min()), 1e-3)
-    cos, sin = math.cos(yaw), math.sin(yaw)
+    ground = size * 0.80
+    span = clip_span if clip_span is not None else max(float(points[:22, 1].max() - points[:22, 1].min()), 1.4)
+    scale = size * 0.62 / max(span, 1e-3)
+    # FlowHMR faces -Z, so add pi to yaw so yaw=0 looks at the dancer's front.
+    cos_y, sin_y = math.cos(yaw + math.pi), math.sin(yaw + math.pi)
+    elev = math.radians(16.0)
+    cos_e, sin_e = math.cos(elev), math.sin(elev)
 
     def screen(batch):
-        """Turn about the vertical axis, then an orthographic view of the panel."""
-        x = batch[:, 0] * cos + batch[:, 2] * sin
-        return np.stack([size * 0.5 + x * scale, ground - batch[:, 1] * scale], axis=-1)
+        """Turn about Y, tilt by camera elevation, and project orthographically."""
+        rx = batch[:, 0] * cos_y + batch[:, 2] * sin_y
+        rz = -batch[:, 0] * sin_y + batch[:, 2] * cos_y
+        up = batch[:, 1] * cos_e - rz * sin_e
+        return np.stack([size * 0.5 + rx * scale, ground - up * scale], axis=-1)
 
-    offsets = np.linspace(-1.0, 1.0, 9)
-    segments = np.array([[[offset, 0.0, -1.0], [offset, 0.0, 1.0]] for offset in offsets]
-                        + [[[-1.0, 0.0, offset], [1.0, 0.0, offset]] for offset in offsets])
-    for start, end in screen(segments.reshape(-1, 3)).reshape(-1, 2, 2):
+    # Scroll the 0.25 m floor grid opposite root XZ travel so stepping reads clearly.
+    step = 0.25
+    ox = -(float(points[0, 0]) % step)
+    oz = -(float(points[0, 2]) % step)
+    xs = [k * step + ox for k in range(-4, 5)]
+    zs = [k * step + oz for k in range(-4, 5)]
+    segments = ([[[x, 0.0, -1.0], [x, 0.0, 1.0]] for x in xs]
+                + [[[-1.0, 0.0, z], [1.0, 0.0, z]] for z in zs])
+    for start, end in screen(np.asarray(segments, dtype=np.float32).reshape(-1, 3)).reshape(-1, 2, 2):
         _line(canvas, start, end, 1, color=GRID_RGB)
 
-    body = points.copy()
+    body = points[:22].copy()
     body[:, 0] -= points[0, 0]
     body[:, 2] -= points[0, 2]
-    body[:, 1] -= points[:, 1].min()
-    turned = np.stack([body[:, 0] * cos + body[:, 2] * sin, body[:, 1],
-                       -body[:, 0] * sin + body[:, 2] * cos], axis=-1)
-    # +Z is the near side, so the depth cue brightens the bones closest to the eye.
-    depth = turned[:, 2]
+    body[:, 1] -= floor_offset
+    depth = -body[:, 0] * sin_y + body[:, 2] * cos_y
     shade = 0.45 + 0.55 * (depth - depth.min()) / max(float(depth.max() - depth.min()), 1e-3)
-    points_2d = screen(turned)
-    thickness = max(1, size // 256)
+    points_2d = screen(body)
+    thickness = max(2, size // 220)
     for start, end in sorted(BONES, key=lambda bone: (depth[bone[0]] + depth[bone[1]]) * 0.5):
         _line(canvas, points_2d[start], points_2d[end], thickness,
               color=_shade(BONE_RGB, float(shade[start] + shade[end]) * 0.5))
     for joint in range(22):
-        _disc(canvas, points_2d[joint], max(2, size // 180), color=_shade(JOINT_RGB, float(shade[joint])))
+        _disc(canvas, points_2d[joint], max(2, size // 160), color=_shade(JOINT_RGB, float(shade[joint])))
     return canvas
 
 

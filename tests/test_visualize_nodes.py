@@ -137,7 +137,8 @@ class Preview3DTest(unittest.TestCase):
             image=image, joints=joints, boxes=None, index=0,
             yaw_start_deg=15.0, yaw_step_deg=5.0, height=256).args[0]
 
-        left_width = round(128 * 256 / 96)
+        left_width = max(2, int(round(128 * 256 / 96 / 2.0)) * 2)
+        self.assertEqual(left_width % 2, 0)
         self.assertEqual(tuple(out.shape), (2, 256, left_width + 256, 3))
         self.assertEqual(out.dtype, torch.float32)
         self.assertGreaterEqual(float(out.min()), 0.0)

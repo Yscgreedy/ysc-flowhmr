@@ -128,7 +128,7 @@ matplotlib、opencv-python。
   用哪套 python、torch 的 cu130 变体怎么装、opencv 与 ComfyUI 的冲突、常见坑）。
   独立 venv 自担风险：插件只认上面这些区间，不承诺支持某个具体组合。
 
-## 3 节点（69 个，按类别）
+## 3 节点（58 个，按类别）
 
 菜单位置：`YSC > FlowHMR > 类别`。插件目录名 `ysc-flowhmr`，和 `ysc-dlss5-pro`、
 `ysc-kimodo`、`ysc-motion-bricks`、`ysc-hi3dv1` 统一归在 `YSC` 下。
@@ -136,104 +136,98 @@ matplotlib、opencv-python。
 节点名来自各节点的 `io.Schema(display_name=...)`；括号里的 key 是 `node_id`
 （也就是 `class_type`，工作流 JSON 与 API 里用的是它）。
 
-计数方法：`nodes/__init__.py` 遍历 12 个模块，收集所有 `io.ComfyNode` 子类，由 `comfy_entrypoint()`
-交给 ComfyUI；每个节点的 `define_schema()` 是签名、显示名与类别的唯一来源。实测 69 个。逐模块：
+计数方法：`nodes/__init__.py` 遍历 13 个模块，收集所有 `io.ComfyNode` 子类，由 `comfy_entrypoint()`
+交给 ComfyUI；每个节点的 `define_schema()` 是签名、显示名与类别的唯一来源。实测 58 个。逐模块：
 
 | 模块 | 节点数 | 菜单类别（`CATEGORY`） |
 | --- | --- | --- |
-| `loading.py` | 5 | Loaders |
-| `perception.py` | 16 | Perception |
+| `loading.py` | 3 | Loaders |
+| `perception.py` | 14 | Perception |
 | `segmentation.py` | 4 | Perception 3 + Visualize 1 |
-| `motion.py` | 10 | Motion |
-| `body.py` | 4 | Body |
+| `truncation.py` | 2 | Perception |
+| `motion.py` | 6 | Motion |
+| `body.py` | 3 | Body |
 | `postprocess.py` | 10 | Postprocess |
 | `contact.py` | 1 | Postprocess |
 | `sole.py` | 1 | Postprocess |
-| `exporting.py` | 7 | Export |
-| `visualize.py` | 4 | Visualize |
-| `utilities.py` | 5 | Utils |
+| `exporting.py` | 5 | Export |
+| `visualize.py` | 5 | Visualize |
+| `utilities.py` | 2 | Utils |
 | `metrics.py` | 2 | Metrics |
-| 合计 | 68 | 9 个类别 |
+| 合计 | 58 | 9 个类别 |
 
-5+16+4+10+4+9+1+1+7+4+5+2 = 68。下面 3.1–3.9 按**菜单类别**分节（逐个 `CATEGORY` 抄下来的），
-所以有三节跨模块：Perception = `perception.py` 16 + `segmentation.py` 的 SAM 2.1 三件（19）；
-Postprocess = `postprocess.py` 9 + `contact.py` 1 + `sole.py` 1（11）；
-Visualize = `visualize.py` 4 + `FlowHMRMaskOverlay` 1（5）。
+3+14+4+2+6+3+10+1+1+5+5+2+2 = 58。下面 3.1–3.9 按**菜单类别**分节（逐个 `CATEGORY` 抄下来的），
+所以有三节跨模块：Perception = `perception.py` 14 + `segmentation.py` 3 + `truncation.py` 2（19）；
+Postprocess = `postprocess.py` 10 + `contact.py` 1 + `sole.py` 1（12）；
+Visualize = `visualize.py` 5 + `FlowHMRMaskOverlay` 1（6）。
 
-### 3.1 Loaders（5）
+### 3.1 Loaders（3）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
-| FlowHMR Model Loader `(FlowHMRModelLoader)` | 载入 `flowhmr_latest.ckpt`，建 MMDiT | `checkpoint` `precision` `device`，可选 `use_sibling_config` → `model` `report` |
-| FlowHMR Base Model Loader (Torso) `(FlowHMRBaseModelLoader)` | 载入 `flowhmr_base.ckpt`，只给躯干优化用 | `checkpoint` `precision` `device` → `base_model` |
+| FlowHMR Model Loader `(FlowHMRModelLoader)` | 载入 `flowhmr_latest.ckpt` 或 `flowhmr_base.ckpt`，建 MMDiT | `checkpoint` `precision` `device`，可选 `use_sibling_config` → `model` `report` |
 | SMPL-H Body Loader `(SMPLHBodyLoader)` | 载入 SMPL-H 体型（neutral / male / female） | `variant` `device` → `body` `path` |
-| FlowHMR Model Report `(FlowHMRModelReport)` | 读已载入模型的元信息 | `model` → `report` `latent_dim` `max_frames` `parameter_millions` |
 | FlowHMR Unload Models `(FlowHMRModelUnload)` | 按 scope 释放缓存模型（常放流程末尾） | `scope`，可选 `trigger` → `released` |
 
-### 3.2 Perception（19 = `perception.py` 16 + `segmentation.py` 3）
+### 3.2 Perception（19 = `perception.py` 14 + `segmentation.py` 3 + `truncation.py` 2）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
 | YOLOX-L Loader `(YOLOXLoader)` | 载入 `yolox_l.pth` | `checkpoint` `device` `bn_mode` → `detector` |
-| Person Detector (YOLOX-L) `(PersonDetector)` | 每帧选一个人体框（最大 / 最高分 / 指定序号） | `detector` `image` `score_threshold` `iou_threshold` `select` `input_size` → `boxes` `detections_json` `frame_count` |
-| Person Detections (All) `(FlowHMRPersonDetections)` | 每帧所有人框与分数，给跟踪器而不是单选 | `detector` `image` + 阈值 → `detections` `counts` |
-| Person Tracker (ByteTrack) `(FlowHMRPersonTracker)` | 跨帧关联，锁定同一个人 | `detections` `high_threshold` `low_threshold` `iou_threshold` `max_age` `select` `index` → `boxes` `track_id` `report` |
+| Person Detections (All) `(FlowHMRPersonDetections)` | 每帧所有人框与分数，给跟踪器或 SAM 2.1 | `detector` `image` + 阈值 → `detections` `counts` |
+| Person Tracker (ByteTrack) `(FlowHMRPersonTracker)` | 跨帧关联锁定目标（支持 `center_tallest` / `smooth_kernel`） | `detections` `high_threshold` `low_threshold` `iou_threshold` `max_age` `select` `index`，可选 `smooth_kernel` `min_seen_ratio` → `boxes` `track_id` `report` |
 | Manual Person Box `(FlowHMRManualBoxes)` | 手写框，跳过检测器 | `frame_count` `x1` `y1` `x2` `y2` `width` `height` → `boxes` |
 | Person Box From Mask `(FlowHMRBoxFromMask)` | 由掩码 / 覆盖率通道推逐帧人框 | `mask` `threshold` `padding` → `boxes` |
 | SAM 2.1 Loader `(SAM2Loader)` | 载入 `sam2.1_hiera_small.pt` | `checkpoint` `device` → `sam2` `report` |
-| SAM 2.1 Person Segment `(FlowHMRSAM2Segment)` | 锚点帧起前后传播，每人一条掩码流 | `sam2` `image` `detections` `anchor_frame` `people` `precision`，可选 `offload_after` → `segments` `report` |
-| SAM 2.1 Body Boxes `(FlowHMRMaskBodyBoxes)` | 把某人掩码变成「整个人大小」的裁切框 | `segments` `person`，可选 `detector_boxes` → `boxes` `report` |
+| SAM 2.1 Person Segment `(FlowHMRSAM2Segment)` | 锚点帧起前后传播；接 `boxes` 只分割跟踪目标为 `person 0`，或接 `detections` 分割多人 | `sam2` `image` `anchor_frame` `people` `precision`，可选 `detections` `boxes` `offload_after` → `segments` `report` |
+| SAM 2.1 Body Boxes `(FlowHMRMaskBodyBoxes)` | 把某人掩码变成「整个人大小」的裁切框并输出逐帧二值掩码 | `segments` `person`，可选 `detector_boxes` → `boxes` `report` `mask` |
 | SAM 3D Body Loader `(SAM3DLoader)` | 载入 sam-3d-body（源码树 + `model.ckpt`） | `sam3d_source` `checkpoint` `device` → `sam3d` |
-| SAM 3D Body Tokens `(SAM3DFeatureExtract)` | 提取 `(T,3072)` token 与左右手框 | `sam3d` `image` `boxes` `hand_stride`，可选 `intrinsics` `offload_after` → `tokens` `hand_boxes` |
-| FlowHMR Token Cache `(FlowHMRTokenCache)` | 键命中就跳过 SAM 3D，未命中才跑并落盘 | `image` `boxes` `hand_stride` `cache_key`，可选 `sam3d` `intrinsics` `offload_after` → `tokens` `hand_boxes` `report` |
-| Static Camera `(FlowHMRStaticCamera)` | 固定机位的相机条件 | `frame_count` → `camera` |
+| SAM 3D Body Tokens `(SAM3DFeatureExtract)` | 提取 `(T,3072)` token 与左右手框；可选 `mask` 剔除背景伴舞 | `sam3d` `image` `boxes` `hand_stride`，可选 `intrinsics` `offload_after` `mask` → `tokens` `hand_boxes` |
+| FlowHMR Token Cache `(FlowHMRTokenCache)` | 键命中就跳过 SAM 3D，未命中才跑并落盘（含可选 `mask` 键盐） | `image` `boxes` `hand_stride` `cache_key`，可选 `sam3d` `intrinsics` `offload_after` `mask` → `tokens` `hand_boxes` `report` |
+| Static Camera `(FlowHMRStaticCamera)` | 固定机位的相机条件（仅需在有外部相机节点消费 `camera` 时使用） | `frame_count` → `camera` |
 | VGGT Camera Estimate `(FlowHMRVGGTCamera)` | VGGT-Omega 反求原片机位 | `image` `vggt_source` `checkpoint` `interval` `resolution` `compact` `device` → `camera` `report` |
 | Camera To Feature `(FlowHMRCameraFeature)` | 相机序列编码成相机条件 | `camera` → `camera_R` `report` |
-| Assemble FlowHMR Feature `(FlowHMRFeatureAssemble)` | 拼 token + 相机条件成 MMDiT 输入 | `tokens` `camera_R` → `feature` |
-| Person Crop `(FlowHMRPersonCrop)` | 按框裁人并缩放，供检查或外部模型 | `image` `boxes` `size` `expand` → `crops` `crop_boxes` |
+| Assemble FlowHMR Feature `(FlowHMRFeatureAssemble)` | 拼 token + 相机条件成 MMDiT 输入；不接相机时自动生成固定机位条件，也可直接接 `camera` | `tokens`，可选 `camera_R` `camera` → `feature` |
 | Camera Intrinsics `(FlowHMRIntrinsics)` | 内参（自动或给水平 FOV） | `image` `mode` `horizontal_fov`，可选 `camera` → `intrinsics` |
-| Static Camera Check (background motion) `(FlowHMRStaticCameraCheck)` | 抠掉人后用 LK 判断「声明固定其实在动」 | `image`，可选 `threshold_pct` `box` → `is_static` `shift_p95_px` `report` |
+| Static Camera Check (background motion) `(FlowHMRStaticCameraCheck)` | 抠掉所有检测框后用 LK 检测机位漂移与镜头硬切 | `image`，可选 `threshold_pct` `box` `detections` → `is_static` `shift_p95_px` `report` `first_cut_frame` |
+| FlowHMR Part Visibility `(FlowHMRVisibilityMask)` | 估计各身体部位每帧可见性（截断/出画 L1/L2 修复输入） | `boxes` `image`，可选 `segments` `person` → `visibility` `report` |
+| FlowHMR Subject Profile `(FlowHMRSubjectProfile)` | 汇总同一人物的体型 betas 与地面高度先验 | `motion` `body`，可选 `visibility` → `subject_profile` `report` |
 
-### 3.3 Motion（10）
+### 3.3 Motion（6）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
 | FlowHMR Motion Sampler `(FlowHMRMotionSampler)` | MMDiT 采样，出 latent | `model` `feature` `steps` `solver` `cfg_scale` `seed`，可选 `batch_seeds` `device` `offload_after` → `latent` `frames` |
+| FlowHMR Inpaint Sampler (Truncation L2) `(FlowHMRInpaintSampler)` | 带可见性与地面先验的引导采样（修复出画截断） | `model` `feature` `visibility` `body` `steps` `solver` `cfg_scale` `seed`，可选 `subject_profile` `device` `offload_after` → `latent` `frames` `report` |
 | FlowHMR Decode Latent `(FlowHMRMotionDecode)` | 491 维解码成 SMPL-H 参数（`trans` 在这一步才生成） | `model` `latent` `body` → `motion` `summary` |
-| FlowHMR Latent Info `(FlowHMRLatentInfo)` | 看 batch / 帧数 | `latent` → `batch` `frames` `report` |
-| FlowHMR Latent Resample `(FlowHMRLatentResample)` | 改 latent 帧数（插值） | `latent` `frames` → `latent` |
-| FlowHMR Latent Blend `(FlowHMRLatentBlend)` | 两条 latent 按 alpha 混合 | `latent_a` `latent_b` `alpha` → `latent` |
-| FlowHMR Latent Pick `(FlowHMRLatentPick)` | 从 batch 里挑一条 | `latent` `index` → `latent` |
 | FlowHMR Torso Optimize `(FlowHMRTorsoOptimize)` | 用 base 的躯干旋转 + 腿 IK 保住标准脚踝 | `motion` `base_motion` `body` → `motion` `report` |
 | FlowHMR Hand Refine (HaMeR) `(FlowHMRHandRefine)` | 用 HaMeR 覆盖 30 个手指关节的局部旋转 | `motion` `image` `hand_boxes` `hamer_source` `checkpoint` `stride` `batch_size` `device` → `motion` `report` |
 | FlowHMR Motion Info `(FlowHMRMotionInfo)` | 帧数 / 秒数摘要 | `motion` → `frames` `seconds` `summary` |
-| FlowHMR Joint Name `(FlowHMRJointNames)` | 关节序号 ↔ 名字 | `index` → `name` |
 
-### 3.4 Body（4）
+### 3.4 Body（3）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
 | Motion To Joints `(FlowHMRMotionToJoints)` | 世界坐标关节 | `motion` `body` `index` → `joints` `report` |
 | Motion To Mesh `(FlowHMRMotionToMesh)` | 蒙皮网格顶点与面 | `motion` `body` `index` `chunk` → `vertices` `faces` `report` |
-| Motion Body Shape `(FlowHMRMotionBodyShape)` | 输出 betas 与身高提示 | `motion` → `betas` `height_hint` `report` |
 | Joint Selector `(FlowHMRJointSelector)` | 按名字挑关节子集 | `joints` `names` → `selected` `resolved` |
 
 ### 3.5 Postprocess（12 = `postprocess.py` 10 + `contact.py` 1 + `sole.py` 1）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
-| Motion Filter `(FlowHMRMotionFilter)` | 时间域平滑；`protect_contact` 保护踩地下体链 | `motion` `sigma_seconds`，可选 `finger_sigma_seconds` `protect_contact` `contact_threshold` `body` → `motion` `report` |
+| Motion Postprocess Pipeline `(FlowHMRPostprocess)` | 一站式默认后处理链：羽化滤波 → 脚部接触 IK → 脚掌贴平 → 手指限幅 → 地面轨对齐（单节点替代 5 个串联） | `motion` `body`，可选 `filter_sigma_seconds` `contact_ik` `contact_adv` `sole_level` `finger_limits` `floor_mode` `target_height` `camera` `visibility` → `motion` `report` |
+| Motion Filter `(FlowHMRMotionFilter)` | 时间域平滑；`protect_contact` 用平滑羽化权重保护踩地下体链 | `motion` `sigma_seconds`，可选 `finger_sigma_seconds` `protect_contact` `contact_threshold` `body` → `motion` `report` |
 | Motion Finger Limits `(FlowHMRFingerLimits)` | 手指总旋转角上限 | `motion` `strength` → `motion` |
-| Motion Floor Align `(FlowHMRFloorAlign)` | 贴地：`median` / `min` / `series` | `motion` `body` `target_height` `samples`，可选 `mode` → `motion` `shift` `report` |
-| Motion Foot Lock `(FlowHMRFootLock)` | 接触概率高于 `threshold` 时把根高度钉住（接触修正之前的一版做法） | `motion` `body` `threshold` `strength` → `motion` |
+| Motion Floor Align `(FlowHMRFloorAlign)` | 贴地：`median` / `min` / `series`（`series` 按平滑地面轨对齐，保留腾空高度） | `motion` `body` `target_height` `samples`，可选 `mode` → `motion` `shift` `report` |
+| Motion Gravity Align `(FlowHMRGravityAlign)` | 依据相机/重力方向校正整体世界朝向 | `motion` `body` `camera`，可选参数 → `motion` `report` |
 | Motion Foot Contact IK `(FlowHMRFootContactIK)` | 接触规划 → 去滑 → 两骨腿 IK，并写出 `ground` | `motion` `body`，可选 `release` `strength` `plant` `fix_skate` `floor_mode` `floor_height` `pelvis_drop` `max_knee_flex` → `motion` `report` `ground` |
 | Motion Sole Level `(FlowHMRSoleLevel)` | 支撑脚脚掌贴平（只校 pitch / roll） | `motion` `body`，可选 `strength` `max_residual_deg` `guard` → `motion` `report` |
-| Motion Transform `(FlowHMRMotionTransform)` | 缩放根轨迹 / 旋转 / 平移；`scale_body` 改体型 | `motion` `scale` `yaw_degrees` `offset_x` `offset_y` `offset_z`，可选 `scale_body` `body` → `motion` `report` |
+| Motion Transform `(FlowHMRMotionTransform)` | 缩放根轨迹 / 旋转 / 平移；`scale_body` 改体型，`scale_translation` 同步缩放位移与地面轨 | `motion` `scale` `yaw_degrees` `offset_x` `offset_y` `offset_z`，可选 `scale_body` `body` `scale_translation` → `motion` `report` |
 | Motion Resample `(FlowHMRMotionResample)` | 改 motion 帧数 | `motion` `frames` → `motion` |
 | Motion Blend `(FlowHMRMotionBlend)` | 两段动作按 alpha 混合 | `motion_a` `motion_b` `alpha` → `motion` |
 | Motion Trim `(FlowHMRMotionTrim)` | 截取一段 | `motion` `start` `length` → `motion` |
 | Motion Concat `(FlowHMRMotionConcat)` | 拼接 2–8 段：可选过渡帧、根对齐、重叠接缝；记录每段在合成时间轴上的位置 | `motion_a` `motion_b`，可选 `segments` `take_id` `motion_c`…`motion_h` `blend_frames` `align_root` `segment_policy` `seam_blend` → `motion`（附 `take_id` / `segment_index` / `segment_bounds`） |
-| Motion Segment Table `(FlowHMRMotionSegments)` | 逐段与整段各出一行度量（slip / penetration / jitter），用来判断接缝是否比段内更贵；只读度量，不改 motion | `motion` `body` → `report` |
 
 ### 3.6 Metrics（2）
 
@@ -242,37 +236,33 @@ Visualize = `visualize.py` 4 + `FlowHMRMaskOverlay` 1（5）。
 | FlowHMR Motion Metrics `(FlowHMRMotionMetrics)` | 脚滑 / 穿地 / 浮空 / 抖动 / 倾角 / 骨长 / 重投影 IoU，可与参考片比 delta | `motion` `body`，可选 `reference` `floor_mode` `floor` `camera` `intrinsics` `segments` `person` `boxes` → `report` `slip_p95_cm` `penetration_cm` `jitter` `body_tilt_deg` `reprojection_iou` `reprojection_series` |
 | FlowHMR Scale To IoU `(FlowHMRScaleToIoU)` | 粗扫 + 细化找最贴掩码的身体尺度 | `motion` `body` `segments`，可选 `person` `camera` `intrinsics` `min_scale` `max_scale` `steps` `refine` → `motion` `scale` `iou` `report` |
 
-### 3.7 Export（7）
+### 3.7 Export（5）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
 | Export SMPL-H NPZ `(FlowHMRExportNPZ)` | 写 SMPL-H npz（参数 + 接触 + ground） | `motion` `body` `filename` `index` → `path` |
 | FlowHMR Load Motion NPZ `(FlowHMRLoadMotionNPZ)` | npz 读回 motion，优先用导出时写下的 `rot6d` | `filename`，可选 `fps` `index` `body` → `motion` `report` |
-| FlowHMR Export Tokens `(FlowHMRExportTokens)` | token 落盘，之后可以不再跑 SAM 3D | `tokens` `hand_boxes` `filename` `index`，可选 `fps` → `path` |
-| FlowHMR Load Tokens `(FlowHMRLoadTokens)` | token 读回，出口与 SAM 3D Body Tokens 对齐 | `filename` `index` → `tokens` `hand_boxes` `report` |
 | Export Motion JSON `(FlowHMRExportJSON)` | 参数 + 关节世界坐标 | `motion` `body` `filename` `index` `include_joints` → `path` |
 | Export Joints CSV `(FlowHMRExportCSV)` | 只写关节世界坐标 | `motion` `body` `filename` `index` → `path` |
 | Export Skinned GLB `(FlowHMRExportGLB)` | 蒙皮 GLB，可选 `rig` 改骨骼名 | `motion` `body` `filename` `index` `scale`，可选 `rig` → `path` |
 
-### 3.8 Visualize（5 = `visualize.py` 4 + `segmentation.py` 1）
+### 3.8 Visualize（6 = `visualize.py` 5 + `segmentation.py` 1）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
-| Draw Skeleton `(FlowHMRDrawSkeleton)` | 把关节画回帧上 | `image` `joints` `index` `thickness` `radius` `mode` `distance`，可选 `camera` → `image` |
+| Draw Skeleton `(FlowHMRDrawSkeleton)` | 把关节画回帧上；接 `boxes` 按框顶/框底贴合投影（保留下蹲与移动） | `image` `joints` `index` `thickness` `radius` `mode` `distance`，可选 `camera` `boxes` → `image` |
+| Preview 3D Skeleton `(FlowHMRPreview3D)` | 左原片框贴合叠加 + 右旋转 3D 骨架与 `y=0` 网格并排预览 | `image` `joints`，可选 `boxes` `index` `yaw_start_deg` `yaw_step_deg` `height` → `image` |
 | Draw Person Boxes `(FlowHMRDrawBoxes)` | 画检测 / 跟踪框 | `image` `boxes` `thickness` → `image` |
 | SAM 2.1 Mask Overlay `(FlowHMRMaskOverlay)` | 掩码叠加，肉眼验收身份 | `segments` `image` `person` `alpha` → `image` |
 | Motion Curve Plot `(FlowHMRMotionCurve)` | 通道曲线图 | `motion` `index` `channels` `height` `width` → `image` |
 | Root Trajectory Plot `(FlowHMRRootTrajectory)` | 根轨迹俯视图 + 行程 | `motion` `index` `size` → `image` `travel_m` |
 
-### 3.9 Utils（5）
+### 3.9 Utils（2）
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
 | FlowHMR Model Paths `(FlowHMRModelPaths)` | 逐项列出找到 / 缺失的权重与源码树 | `show_found` → `report` `missing` |
-| FlowHMR Rig Bone Map `(FlowHMRRigBoneMap)` | 打印 SMPL-H → 目标骨架的名字表 | `rig` `only_renamed` → `mapping` |
 | Image Batch Info `(FlowHMRFrameCount)` | 帧数 / 高宽 + 帧率提示 | `image`，可选 `source_fps` → `frames` `height` `width` `report` |
-| Seed `(FlowHMRSeed)` | 整数种子 | `seed` → `seed` |
-| Path Join `(FlowHMRPathJoin)` | 拼路径 | `base` `name` → `path` |
 
 ## 4 用法
 
@@ -281,40 +271,39 @@ Visualize = `visualize.py` 4 + `FlowHMRMaskOverlay` 1（5）。
 ```
 LoadImage / VHS_LoadVideo
         │
-        ├─► Person Detector (YOLOX-L)──────────┐
-        │                                      ▼
-        └─────────────────────────► SAM 3D Body Tokens ─┐
-Image Batch Info ─► Static Camera ─► Camera To Feature ─┤
-                                                        ▼
-                                              Assemble Feature
-                                                        │
-                                          FlowHMR Motion Sampler
-                                                        │
-                                            FlowHMR Decode Latent
-                                                        │
-                                  Motion Filter ─► Motion Floor Align
-                                                        │
-                          ┌─────────────────────────────┼──────────────────────┐
-                          ▼                             ▼                      ▼
-                  Motion To Joints              Export SMPL-H NPZ      Root Trajectory Plot
-                          │
-                Draw Skeleton ─► SaveImage
+        ├─► Person Detections (All) ─► Person Tracker (ByteTrack) ─┐
+        │                                                          ▼
+        └─────────────────────────────────────────► SAM 3D Body Tokens
+                                                           │
+                                              Assemble FlowHMR Feature
+                                             （不接相机默认固定机位）
+                                                           │
+                                              FlowHMR Motion Sampler
+                                                           │
+                                               FlowHMR Decode Latent
+                                                           │
+                                             Motion Postprocess Pipeline
+                                                           │
+                            ┌──────────────────────────────┼──────────────────────┐
+                            ▼                              ▼                      ▼
+                    Motion To Joints               Export Skinned GLB     Root Trajectory Plot
+                            │
+                Preview 3D Skeleton / Draw Skeleton ─► SaveImage
 ```
 
 `examples/workflow_api.json` 是这条链路的可运行 API 工作流（节点线路已按 schema 校验），
-里面另外带了躯干优化的两次采样支路（见 4.4）。
+里面另外带了躯干优化的两次采样支路（见 4.4）；群舞/伴舞防串人模板见 `examples/workflow_group_sam2_api.json`。
 
 ### 4.2 人员跟踪（ByteTrack）
 
-`Person Detector` 每帧独立选最大框，多人走动时会在两个人之间跳。
-要锁定一个人，接 `Person Detections (All)` → `Person Tracker (ByteTrack)`。
+用 `Person Detections (All)` → `Person Tracker (ByteTrack)` 跨帧锁定同一目标，避免多人走动时在两人之间跳帧。
 
 上游用的是 `supervision` 的 `sv.ByteTrack`。为了一个关联器引入新依赖不划算，这里实现了
 等价的精简版（约 120 行）：高分框先认领轨迹，低分框再回收上一帧掉了的轨迹，
 轨迹丢 `max_age` 帧才退休。
 
 - `Person Detections (All)` 输出每帧**所有**人体框和分数；
-- `Person Tracker` 按 `select`（longest / highest_score / index）选定一条轨迹，输出逐帧固定框。
+- `Person Tracker` 按 `select`（`center_tallest` / `longest` / `highest_score` / `index`）选定一条轨迹，并可用 `smooth_kernel` 平滑人框抖动。
 
 实测官方示例 16 帧（两人走动并交错）：
 
@@ -332,17 +321,16 @@ ByteTrack 靠 IoU 关联，两个人真正叠在一起时会断成两条轨迹�
 `SAM 2.1` 用视频分割直接给每个人一条掩码流，身份由掩码自己维持。
 
 ```
-Person Detections (All) ──┐
-SAM 2.1 Loader ───────────┴─→ SAM 2.1 Person Segment ─→ SAM 2.1 Body Boxes ─→ SAM 3D Body Tokens
-                                 └→ SAM 2.1 Mask Overlay（肉眼验收身份）
+Person Detections (All) ─→ Person Tracker (center_tallest) ──┐
+SAM 2.1 Loader ──────────────────────────────────────────────┴─→ SAM 2.1 Person Segment (boxes)
+                                                                       ├─→ SAM 2.1 Body Boxes (person=0) ─→ SAM 3D Body Tokens (boxes + mask)
+                                                                       └─→ SAM 2.1 Mask Overlay（肉眼验收身份）
 ```
 
-- `SAM 2.1 Person Segment` 在**一个锚点帧**给每个人一个框，向前往后各传播一次；
-  `anchor_frame=-1` 时自动挑开场 24 帧里人物彼此最分开的那一帧，避免从重叠帧起手。
+- `SAM 2.1 Person Segment` 推荐在群舞/伴舞场景下直接接 `Person Tracker` 的 `boxes`：只在锚点帧把跟踪目标作为 `person 0` 前后传播，既省 6–10× 推理时间，又避免多人编号错位；多目标同时跟踪仍可改接 `detections`。
 - 掩码按位打包（1 bit/px），300 帧 1080p 约 78 MB，不会把显存或内存吃满。
 - `SAM 2.1 Body Boxes` 不做「抱框」：每帧都跟着当前可见掩码走，只把**尺度**取自最近一次
-  可靠全身观测，宽度按臂展先验（约等于身高）限制。被挡住半身时给 SAM 3D 的仍是整个人
-  大小的裁切，而不是一个贴着可见半边的小框——后者会让估计器编出一段平滑的假动作。
+  可靠全身观测，宽度按臂展先验（约等于身高）限制；同时输出第 3 路逐帧 `mask`，可直接接入 `SAM 3D Body Tokens` 过滤框内伴舞。
 - 可靠性判据（都写在 `sam2_adapter.reliability`）：掩码填充率 > 0.25、宽高比 0.22–1.10、
   相对本人中位身高不短于 80%、别人的掩码在本框内占比 < 30%。
 
@@ -384,7 +372,7 @@ torso matches base: True      others match standard: True
 Model Loader (latest) ─→ Motion Sampler ─→ Decode Latent ─┐
                                                           ├─→ Torso Optimize
 Feature ───────────────→ Motion Sampler ─→ Decode Latent ─┘
-Base Model Loader ─────↗
+Model Loader (base) ───↗
 ```
 
 两个 ckpt 张量完全同构（304 个键，形状一致，strict 载入 0 missing / 0 unexpected），
@@ -406,7 +394,7 @@ ankle error 0.000 mm | bone error 0.0000 mm | pelvis drop 0.0 mm
 肩部 40 mm 级别的位移就是上游说的 hip/shoulder swing：base 的躯干摆动更接近真人，
 脚踝由 IK 钉住不动，骨骼长度不变。运行成本 0.29 秒 / 16 帧（CPU 上的 FK + IK）。
 
-`FlowHMR Base Model Loader (Torso)` 默认 `device: auto`；和 latest 同时常驻约 1.9 GB
+用同一个 `FlowHMR Model Loader` 选择 `flowhmr_base.ckpt` 即可（默认 `device: auto`）；和 latest 同时常驻约 1.9 GB
 显存（bf16 各 0.94 GB），8 GB 卡在 SAM 3D 卸载之后跑没有压力。`SMPL-H Body Loader` 选 cpu
 也不会出错——`to_smplh` 和 `compose_torso` 都把体型相关的计算留在 body 自己的设备上。
 

@@ -1,50 +1,4 @@
 {
- "FlowHMRBaseModelLoader": {
-  "display": "FlowHMR Base Model Loader (Torso)",
-  "category": "YSC/FlowHMR/Loaders",
-  "output_node": false,
-  "return_types": [
-   "FLOWHMR_MODEL"
-  ],
-  "return_names": [
-   "base_model"
-  ],
-  "input_order": [
-   [
-    "checkpoint",
-    "precision",
-    "device"
-   ],
-   []
-  ],
-  "inputs": {
-   "checkpoint": [
-    [
-     "flowhmr_base.ckpt"
-    ]
-   ],
-   "precision": [
-    [
-     "float32",
-     "bfloat16"
-    ],
-    {
-     "default": "bfloat16"
-    }
-   ],
-   "device": [
-    [
-     "auto",
-     "cuda",
-     "cpu"
-    ],
-    {
-     "default": "auto"
-    }
-   ]
-  },
-  "hidden": []
- },
  "FlowHMRBoxFromMask": {
   "display": "Person Box From Mask",
   "category": "YSC/FlowHMR/Perception",
@@ -171,7 +125,8 @@
     "distance"
    ],
    [
-    "camera"
+    "camera",
+    "boxes"
    ]
   ],
   "inputs": {
@@ -228,6 +183,12 @@
    ],
    "camera": [
     "FLOWHMR_CAMERA"
+   ],
+   "boxes": [
+    "FLOWHMR_BOXES",
+    {
+     "tooltip": "Optional tracked person boxes; fits the skeleton to each frame's box height and bottom instead of locking the pelvis at frame center."
+    }
    ]
   },
   "hidden": []
@@ -337,8 +298,8 @@
      "vrm"
     ],
     {
-     "default": "smplh",
-     "tooltip": "Bone names written into the GLB: mixamo / rigify / vrm make a retarget constraint set line up without hand mapping."
+     "tooltip": "Bone names written into the GLB: mixamo / rigify / vrm make a retarget constraint set line up without hand mapping.",
+     "default": "smplh"
     }
    ]
   },
@@ -441,62 +402,6 @@
   },
   "hidden": []
  },
- "FlowHMRExportTokens": {
-  "display": "FlowHMR Export Tokens",
-  "category": "YSC/FlowHMR/Export",
-  "output_node": true,
-  "return_types": [
-   "STRING"
-  ],
-  "return_names": [
-   "path"
-  ],
-  "input_order": [
-   [
-    "tokens",
-    "hand_boxes",
-    "filename",
-    "index"
-   ],
-   [
-    "fps"
-   ]
-  ],
-  "inputs": {
-   "tokens": [
-    "TENSOR"
-   ],
-   "hand_boxes": [
-    "TENSOR"
-   ],
-   "filename": [
-    "STRING",
-    {
-     "default": "tokens"
-    }
-   ],
-   "index": [
-    "INT",
-    {
-     "default": 0,
-     "min": 0,
-     "max": 63,
-     "step": 1
-    }
-   ],
-   "fps": [
-    "FLOAT",
-    {
-     "default": 30.0,
-     "min": 0.0,
-     "max": 240.0,
-     "step": 0.01,
-     "tooltip": "Only recorded in the file: the tokens do not depend on the frame rate."
-    }
-   ]
-  },
-  "hidden": []
- },
  "FlowHMRFeatureAssemble": {
   "display": "Assemble FlowHMR Feature",
   "category": "YSC/FlowHMR/Perception",
@@ -509,10 +414,12 @@
   ],
   "input_order": [
    [
-    "tokens",
-    "camera_R"
+    "tokens"
    ],
-   []
+   [
+    "camera_R",
+    "camera"
+   ]
   ],
   "inputs": {
    "tokens": [
@@ -520,6 +427,12 @@
    ],
    "camera_R": [
     "TENSOR"
+   ],
+   "camera": [
+    "FLOWHMR_CAMERA",
+    {
+     "tooltip": "Optional FLOWHMR_CAMERA (e.g. VGGT). When both camera and camera_R are unwired, a static camera is built automatically for tokens' frame count."
+    }
    ]
   },
   "hidden": []
@@ -677,35 +590,35 @@
    "release": [
     "FLOAT",
     {
+     "tooltip": "Contact confidence a segment must reach to count as a plant. FlowHMR clips are often saturated, so the geometry gates do most of the work.",
      "default": 0.65,
      "min": 0.0,
      "max": 1.0,
-     "step": 0.01,
-     "tooltip": "Contact confidence a segment must reach to count as a plant. FlowHMR clips are often saturated, so the geometry gates do most of the work."
+     "step": 0.01
     }
    ],
    "strength": [
     "FLOAT",
     {
+     "tooltip": "Blend between the input legs and the solved ones. 1.0 plants the foot fully.",
      "default": 1.0,
      "min": 0.0,
      "max": 1.0,
-     "step": 0.05,
-     "tooltip": "Blend between the input legs and the solved ones. 1.0 plants the foot fully."
+     "step": 0.05
     }
    ],
    "plant": [
     "BOOLEAN",
     {
-     "default": true,
-     "tooltip": "Rotate the legs so a planted ankle stays where the segment started."
+     "tooltip": "Rotate the legs so a planted ankle stays where the segment started.",
+     "default": true
     }
    ],
    "fix_skate": [
     "BOOLEAN",
     {
-     "default": false,
-     "tooltip": "Move the root back over its plants (RGBMocap shift: 0.06 s smoothing, 12 cm cap). Leave off for a standing clip: the IK already removes the slide, while the shift follows the weight shift and costs root motion."
+     "tooltip": "Move the root back over its plants (RGBMocap shift: 0.06 s smoothing, 12 cm cap). Leave off for a standing clip: the IK already removes the slide, while the shift follows the weight shift and costs root motion.",
+     "default": false
     }
    ],
    "floor_mode": [
@@ -714,28 +627,28 @@
      "fixed"
     ],
     {
-     "default": "auto",
-     "tooltip": "auto measures the ground from the slow foot samples; fixed uses floor_height for every frame."
+     "tooltip": "auto measures the ground from the slow foot samples; fixed uses floor_height for every frame.",
+     "default": "auto"
     }
    ],
    "floor_height": [
     "FLOAT",
     {
+     "tooltip": "Foot joint height of the ground when floor_mode is fixed, in metres.",
      "default": 0.0,
      "min": -10.0,
      "max": 10.0,
-     "step": 0.01,
-     "tooltip": "Foot joint height of the ground when floor_mode is fixed, in metres."
+     "step": 0.01
     }
    ],
    "pelvis_drop": [
     "FLOAT",
     {
+     "tooltip": "How far the root may sink to keep a plant reachable. 0 leaves out-of-reach plants at their residual error; negative sinks the whole clip instead.",
      "default": 0.05,
      "min": -0.25,
      "max": 0.25,
-     "step": 0.01,
-     "tooltip": "How far the root may sink to keep a plant reachable. 0 leaves out-of-reach plants at their residual error; negative sinks the whole clip instead."
+     "step": 0.01
     }
    ],
    "max_knee_flex": [
@@ -756,63 +669,14 @@
      "full"
     ],
     {
-     "default": "off",
-     "tooltip": "The second half of this pass, one stage at a time. levels: hold the point the prediction says is down, so a toe plant is pinned at the toe (slip p95 -55% on the captured clip, at the cost of letting the ankle roll). root: a root least squares inside a 3 cm/s band, for a long shot whose root drifts. anchor: let a plant the leg cannot reach roll instead of sliding. full: root + levels. off is the pass this node has always run, bit for bit."
+     "tooltip": "The second half of this pass, one stage at a time. levels: hold the point the prediction says is down, so a toe plant is pinned at the toe (slip p95 -55% on the captured clip, at the cost of letting the ankle roll). root: a root least squares inside a 3 cm/s band, for a long shot whose root drifts. anchor: let a plant the leg cannot reach roll instead of sliding. full: root + levels. off is the pass this node has always run, bit for bit.",
+     "default": "off"
     }
    ],
    "visibility": [
     "FLOWHMR_VISIBILITY",
     {
      "tooltip": "Part visibility. A foot below the in-frame gate is not planted and cannot sink the pelvis or pull the root; unwired, the motion's own visibility key is read."
-    }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRFootLock": {
-  "display": "Motion Foot Lock",
-  "category": "YSC/FlowHMR/Postprocess",
-  "output_node": false,
-  "return_types": [
-   "FLOWHMR_MOTION"
-  ],
-  "return_names": [
-   "motion"
-  ],
-  "input_order": [
-   [
-    "motion",
-    "body",
-    "threshold",
-    "strength"
-   ],
-   []
-  ],
-  "inputs": {
-   "motion": [
-    "FLOWHMR_MOTION"
-   ],
-   "body": [
-    "FLOWHMR_BODY"
-   ],
-   "threshold": [
-    "FLOAT",
-    {
-     "default": 0.5,
-     "min": 0.0,
-     "max": 2.0,
-     "step": 0.01,
-     "tooltip": "Contact probability above which a frame counts as planted; FlowHMR contacts average about 0.76."
-    }
-   ],
-   "strength": [
-    "FLOAT",
-    {
-     "default": 0.6,
-     "min": 0.0,
-     "max": 1.0,
-     "step": 0.05,
-     "tooltip": "How hard planted frames hold the root height. 1.0 freezes it completely."
     }
    ]
   },
@@ -849,11 +713,11 @@
    "source_fps": [
     "FLOAT",
     {
+     "tooltip": "Frame rate the clip was shot at, wired from the video loader. Everything downstream assumes 30; anything else plays at the wrong speed, so the mismatch is reported instead of silently ignored. 0 skips the check.",
      "default": 0.0,
      "min": 0.0,
      "max": 240.0,
-     "step": 0.01,
-     "tooltip": "Frame rate the clip was shot at, wired from the video loader. Everything downstream assumes 30; anything else plays at the wrong speed, so the mismatch is reported instead of silently ignored. 0 skips the check."
+     "step": 0.01
     }
    ]
   },
@@ -972,9 +836,8 @@
    "hamer_source": [
     "STRING",
     {
-     "default": "",
-     "multiline": false,
-     "tooltip": "Directory containing the hamer package. Empty uses the bundled third_party/hamer_inference, then the old FlowHMR checkout."
+     "tooltip": "Directory containing the hamer package. Empty uses the bundled third_party/hamer_inference, then the old FlowHMR checkout.",
+     "default": ""
     }
    ],
    "checkpoint": [
@@ -990,8 +853,8 @@
      4
     ],
     {
-     "default": 1,
-     "tooltip": "Run HaMeR every N frames and slerp the rest."
+     "tooltip": "Run HaMeR every N frames and slerp the rest.",
+     "default": 1
     }
    ],
    "batch_size": [
@@ -1016,14 +879,179 @@
    "offload_after": [
     "BOOLEAN",
     {
-     "default": false,
-     "tooltip": "Move HaMeR weights back to CPU after refinement."
+     "tooltip": "Move HaMeR weights back to CPU after refinement.",
+     "default": false
     }
    ],
    "visibility": [
     "FLOWHMR_VISIBILITY",
     {
      "tooltip": "Part visibility; a hand below the in-frame gate fades back to FlowHMR's own fingers instead of being refined from a partial crop."
+    }
+   ]
+  },
+  "hidden": []
+ },
+ "FlowHMRInpaintSampler": {
+  "display": "FlowHMR Inpaint Sampler (Truncation L2)",
+  "category": "YSC/FlowHMR/Motion",
+  "output_node": false,
+  "return_types": [
+   "FLOWHMR_LATENT",
+   "STRING"
+  ],
+  "return_names": [
+   "latent",
+   "report"
+  ],
+  "input_order": [
+   [
+    "model",
+    "feature",
+    "reference_latent",
+    "visibility",
+    "steps",
+    "cfg_scale",
+    "offscreen_cfg_scale",
+    "seed",
+    "num_candidates",
+    "solver",
+    "intent",
+    "guidance_scale",
+    "spine_soft_weight"
+   ],
+   [
+    "subject_profile",
+    "use_floor_ref",
+    "use_lower_prior"
+   ]
+  ],
+  "inputs": {
+   "model": [
+    "FLOWHMR_MODEL"
+   ],
+   "feature": [
+    "FLOWHMR_FEATURE"
+   ],
+   "reference_latent": [
+    "FLOWHMR_LATENT",
+    {
+     "tooltip": "Latent of the same shot (an unmodified sample is enough): its visible dimensions are the measurement the inpaint locks onto."
+    }
+   ],
+   "visibility": [
+    "FLOWHMR_VISIBILITY",
+    {
+     "tooltip": "Part visibility from FlowHMR Part Visibility: the off-screen half is what gets generated."
+    }
+   ],
+   "steps": [
+    "INT",
+    {
+     "default": 20,
+     "min": 1,
+     "max": 100,
+     "step": 1
+    }
+   ],
+   "cfg_scale": [
+    "FLOAT",
+    {
+     "default": 1.0,
+     "min": 1.0,
+     "max": 5.0,
+     "step": 0.05
+    }
+   ],
+   "offscreen_cfg_scale": [
+    "FLOAT",
+    {
+     "tooltip": "CFG strength for the dimensions the mask released. Lower than cfg_scale stops incomplete visual tokens from over-driving the generated half.",
+     "default": 1.0,
+     "min": 0.0,
+     "max": 5.0,
+     "step": 0.05
+    }
+   ],
+   "seed": [
+    "INT",
+    {
+     "default": 0,
+     "min": 0,
+     "max": 18446744073709551615
+    }
+   ],
+   "num_candidates": [
+    "INT",
+    {
+     "tooltip": "Seeds sampled together and scored physically; the best one is returned. Each extra seed is one more pass through the MMDiT.",
+     "default": 1,
+     "min": 1,
+     "max": 16,
+     "step": 1
+    }
+   ],
+   "solver": [
+    [
+     "euler",
+     "midpoint",
+     "heun",
+     "rk4"
+    ],
+    {
+     "default": "euler"
+    }
+   ],
+   "intent": [
+    [
+     "auto",
+     "standing",
+     "sitting",
+     "walking"
+    ],
+    {
+     "tooltip": "Pelvis-height prior for Stage B. auto only guesses when a floor reference is enabled.",
+     "default": "auto"
+    }
+   ],
+   "guidance_scale": [
+    "FLOAT",
+    {
+     "tooltip": "Guided Flow step size in latent units per sampler step; 0 keeps Stage A only (and skips the guidance pass entirely).",
+     "default": 1.0,
+     "min": 0.0,
+     "max": 5.0,
+     "step": 0.05
+    }
+   ],
+   "spine_soft_weight": [
+    "FLOAT",
+    {
+     "tooltip": "Weight of the pelvis/spine boundary joints when the upper and lower halves disagree; 0 is a hard visible/off-screen cut, 1 follows the less visible half.",
+     "default": 0.5,
+     "min": 0.0,
+     "max": 1.0,
+     "step": 0.05
+    }
+   ],
+   "subject_profile": [
+    "FLOWHMR_SUBJECT_PROFILE",
+    {
+     "tooltip": "Locks the shapes slice and, when enabled below, supplies the cross-shot floor and lower-body anchors."
+    }
+   ],
+   "use_floor_ref": [
+    "BOOLEAN",
+    {
+     "tooltip": "Use SubjectProfile.floor_ref as this shot's ground. Off for a new scene/camera, on only for the same scene.",
+     "default": false
+    }
+   ],
+   "use_lower_prior": [
+    "BOOLEAN",
+    {
+     "tooltip": "Use SubjectProfile.lower_prior as a first-frame continuity anchor. On only for temporally adjacent shots.",
+     "default": false
     }
    ]
   },
@@ -1077,35 +1105,6 @@
   },
   "hidden": []
  },
- "FlowHMRJointNames": {
-  "display": "FlowHMR Joint Name",
-  "category": "YSC/FlowHMR/Motion",
-  "output_node": false,
-  "return_types": [
-   "STRING"
-  ],
-  "return_names": [
-   "name"
-  ],
-  "input_order": [
-   [
-    "index"
-   ],
-   []
-  ],
-  "inputs": {
-   "index": [
-    "INT",
-    {
-     "default": 0,
-     "min": 0,
-     "max": 51,
-     "step": 1
-    }
-   ]
-  },
-  "hidden": []
- },
  "FlowHMRJointSelector": {
   "display": "Joint Selector",
   "category": "YSC/FlowHMR/Body",
@@ -1138,136 +1137,6 @@
   },
   "hidden": []
  },
- "FlowHMRLatentBlend": {
-  "display": "FlowHMR Latent Blend",
-  "category": "YSC/FlowHMR/Motion",
-  "output_node": false,
-  "return_types": [
-   "FLOWHMR_LATENT"
-  ],
-  "return_names": [
-   "latent"
-  ],
-  "input_order": [
-   [
-    "latent_a",
-    "latent_b",
-    "alpha"
-   ],
-   []
-  ],
-  "inputs": {
-   "latent_a": [
-    "FLOWHMR_LATENT"
-   ],
-   "latent_b": [
-    "FLOWHMR_LATENT"
-   ],
-   "alpha": [
-    "FLOAT",
-    {
-     "default": 0.5,
-     "min": 0.0,
-     "max": 1.0,
-     "step": 0.01
-    }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRLatentInfo": {
-  "display": "FlowHMR Latent Info",
-  "category": "YSC/FlowHMR/Motion",
-  "output_node": false,
-  "return_types": [
-   "INT",
-   "INT",
-   "STRING"
-  ],
-  "return_names": [
-   "batch",
-   "frames",
-   "report"
-  ],
-  "input_order": [
-   [
-    "latent"
-   ],
-   []
-  ],
-  "inputs": {
-   "latent": [
-    "FLOWHMR_LATENT"
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRLatentPick": {
-  "display": "FlowHMR Latent Pick",
-  "category": "YSC/FlowHMR/Motion",
-  "output_node": false,
-  "return_types": [
-   "FLOWHMR_LATENT"
-  ],
-  "return_names": [
-   "latent"
-  ],
-  "input_order": [
-   [
-    "latent",
-    "index"
-   ],
-   []
-  ],
-  "inputs": {
-   "latent": [
-    "FLOWHMR_LATENT"
-   ],
-   "index": [
-    "INT",
-    {
-     "default": 0,
-     "min": 0,
-     "max": 63,
-     "step": 1
-    }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRLatentResample": {
-  "display": "FlowHMR Latent Resample",
-  "category": "YSC/FlowHMR/Motion",
-  "output_node": false,
-  "return_types": [
-   "FLOWHMR_LATENT"
-  ],
-  "return_names": [
-   "latent"
-  ],
-  "input_order": [
-   [
-    "latent",
-    "frames"
-   ],
-   []
-  ],
-  "inputs": {
-   "latent": [
-    "FLOWHMR_LATENT"
-   ],
-   "frames": [
-    "INT",
-    {
-     "default": 90,
-     "min": 2,
-     "max": 360,
-     "step": 1
-    }
-   ]
-  },
-  "hidden": []
- },
  "FlowHMRLoadMotionNPZ": {
   "display": "FlowHMR Load Motion NPZ",
   "category": "YSC/FlowHMR/Export",
@@ -1294,75 +1163,34 @@
    "filename": [
     "STRING",
     {
-     "default": "flowhmr_motion.npz",
-     "tooltip": "Absolute path, or a name looked up under input/, output/, or their flowhmr/ subfolder."
+     "tooltip": "Absolute path, or a name looked up under input/, output/, or their flowhmr/ subfolder.",
+     "default": "flowhmr_motion.npz"
     }
    ],
    "fps": [
     "FLOAT",
     {
+     "tooltip": "0 keeps the rate stored in the file.",
      "default": 0.0,
      "min": 0.0,
      "max": 240.0,
-     "step": 0.01,
-     "tooltip": "0 keeps the rate stored in the file."
+     "step": 0.01
     }
    ],
    "index": [
     "INT",
     {
+     "tooltip": "Which motion to take when the file holds a batch.",
      "default": 0,
      "min": 0,
      "max": 63,
-     "step": 1,
-     "tooltip": "Which motion to take when the file holds a batch."
+     "step": 1
     }
    ],
    "body": [
     "FLOWHMR_BODY",
     {
      "tooltip": "Body model this motion will be deformed with. Wire it and the report says whether the file's body_reference matches the loader's variant instead of leaving you to guess."
-    }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRLoadTokens": {
-  "display": "FlowHMR Load Tokens",
-  "category": "YSC/FlowHMR/Export",
-  "output_node": false,
-  "return_types": [
-   "TENSOR",
-   "TENSOR",
-   "STRING"
-  ],
-  "return_names": [
-   "tokens",
-   "hand_boxes",
-   "report"
-  ],
-  "input_order": [
-   [
-    "filename",
-    "index"
-   ],
-   []
-  ],
-  "inputs": {
-   "filename": [
-    "STRING",
-    {
-     "default": "tokens.npz",
-     "tooltip": "Absolute path, or a name looked up under input/, output/, or their flowhmr_tokens/ folder."
-    }
-   ],
-   "index": [
-    "INT",
-    {
-     "default": 0,
-     "min": 0,
-     "max": 63,
-     "step": 1
     }
    ]
   },
@@ -1615,15 +1443,15 @@
    "use_sibling_config": [
     "BOOLEAN",
     {
-     "default": true,
-     "tooltip": "Read config.yml next to the checkpoint when present."
+     "tooltip": "Read config.yml next to the checkpoint when present.",
+     "default": true
     }
    ],
    "compile": [
     "BOOLEAN",
     {
-     "default": false,
-     "tooltip": "Compile the MMDiT network with torch.compile (reduce-overhead, dynamic) for faster sampling."
+     "tooltip": "Compile the MMDiT network with torch.compile (reduce-overhead, dynamic) for faster sampling.",
+     "default": false
     }
    ]
   },
@@ -1653,35 +1481,6 @@
     {
      "default": true
     }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRModelReport": {
-  "display": "FlowHMR Model Report",
-  "category": "YSC/FlowHMR/Loaders",
-  "output_node": false,
-  "return_types": [
-   "STRING",
-   "INT",
-   "INT",
-   "INT"
-  ],
-  "return_names": [
-   "report",
-   "latent_dim",
-   "max_frames",
-   "parameter_millions"
-  ],
-  "input_order": [
-   [
-    "model"
-   ],
-   []
-  ],
-  "inputs": {
-   "model": [
-    "FLOWHMR_MODEL"
    ]
   },
   "hidden": []
@@ -1767,33 +1566,6 @@
   },
   "hidden": []
  },
- "FlowHMRMotionBodyShape": {
-  "display": "Motion Body Shape",
-  "category": "YSC/FlowHMR/Body",
-  "output_node": false,
-  "return_types": [
-   "TENSOR",
-   "FLOAT",
-   "STRING"
-  ],
-  "return_names": [
-   "betas",
-   "height_hint",
-   "report"
-  ],
-  "input_order": [
-   [
-    "motion"
-   ],
-   []
-  ],
-  "inputs": {
-   "motion": [
-    "FLOWHMR_MOTION"
-   ]
-  },
-  "hidden": []
- },
  "FlowHMRMotionConcat": {
   "display": "Motion Concat",
   "category": "YSC/FlowHMR/Postprocess",
@@ -1843,8 +1615,8 @@
    "align_root": [
     "BOOLEAN",
     {
-     "default": false,
-     "tooltip": "Align motion_b starting XZ translation to motion_a end so segments do not jump back to the origin."
+     "tooltip": "Align motion_b starting XZ translation to motion_a end so segments do not jump back to the origin.",
+     "default": false
     }
    ],
    "segment_policy": [
@@ -1853,38 +1625,38 @@
      "auto"
     ],
     {
-     "default": "off",
-     "tooltip": "auto: the two inputs are adjacent segments of one shot and their last/first seam_blend frames are the same moment, so the seam pass crossfades them and pins the two root paths together. off: blend_frames of crossfade, or a straight join."
+     "tooltip": "auto: the two inputs are adjacent segments of one shot and their last/first seam_blend frames are the same moment, so the seam pass crossfades them and pins the two root paths together. off: blend_frames of crossfade, or a straight join.",
+     "default": "off"
     }
    ],
    "seam_blend": [
     "INT",
     {
+     "tooltip": "Frames the two segments share, read only by segment_policy auto. 12 is the overlap Long Shot Segment plans; below 8 the velocity correction has little room to work.",
      "default": 12,
      "min": 0,
      "max": 60,
-     "step": 1,
-     "tooltip": "Frames the two segments share, read only by segment_policy auto. 12 is the overlap Long Shot Segment plans; below 8 the velocity correction has little room to work."
+     "step": 1
     }
    ],
    "segments": [
     "INT",
     {
+     "tooltip": "How many takes this call joins: motion_c..motion_h are read only up to this count. Three takes in one call and two chained calls record the same spans.",
      "default": 2,
      "min": 2,
      "max": 8,
-     "step": 1,
-     "tooltip": "How many takes this call joins: motion_c..motion_h are read only up to this count. Three takes in one call and two chained calls record the same spans."
+     "step": 1
     }
    ],
    "take_id": [
     "INT",
     {
+     "tooltip": "Take number stamped on the result, the N of an export named __takeN__. -1 keeps the number the first input carries, which is 0 for a freshly decoded take.",
      "default": -1,
      "min": -1,
      "max": 63,
-     "step": 1,
-     "tooltip": "Take number stamped on the result, the N of an export named __takeN__. -1 keeps the number the first input carries, which is 0 for a freshly decoded take."
+     "step": 1
     }
    ],
    "motion_c": [
@@ -2027,11 +1799,11 @@
    "fps": [
     "FLOAT",
     {
+     "tooltip": "Effective frame rate, wired from Motion Sampler's effective_fps. 0 keeps the checkpoint rate. The root track is integrated at this rate, so a clip the sampler left at 24 fps has to be decoded at 24.",
      "default": 0.0,
      "min": 0.0,
      "max": 240.0,
-     "step": 0.01,
-     "tooltip": "Effective frame rate, wired from Motion Sampler's effective_fps. 0 keeps the checkpoint rate. The root track is integrated at this rate, so a clip the sampler left at 24 fps has to be decoded at 24."
+     "step": 0.01
     }
    ],
    "subject_profile": [
@@ -2074,38 +1846,38 @@
    "sigma_seconds": [
     "FLOAT",
     {
+     "tooltip": "Gaussian sigma in seconds. Upstream's own default is 0.12 frames (about 0.004 s at 30 fps), i.e. almost none; 0.012 s keeps a light touch. With protect_contact on, a longer sigma only smooths the swing phase.",
      "default": 0.012,
      "min": 0.0,
      "max": 2.0,
-     "step": 0.001,
-     "tooltip": "Gaussian sigma in seconds. Upstream's own default is 0.12 frames (about 0.004 s at 30 fps), i.e. almost none; 0.012 s keeps a light touch. With protect_contact on, a longer sigma only smooths the swing phase."
+     "step": 0.001
     }
    ],
    "finger_sigma_seconds": [
     "FLOAT",
     {
+     "tooltip": "Smooth the 30 finger joints separately. -1 follows the body value, 0 disables finger smoothing.",
      "default": -1.0,
      "min": -1.0,
      "max": 2.0,
-     "step": 0.01,
-     "tooltip": "Smooth the 30 finger joints separately. -1 follows the body value, 0 disables finger smoothing."
+     "step": 0.01
     }
    ],
    "protect_contact": [
     "BOOLEAN",
     {
-     "default": true,
-     "tooltip": "Hold the lower body of a planted foot - its leg chain and the root that carries it - exactly as it was, and smooth the rest. A frame level mask would hold every frame of a walk, since one foot is almost always down. Without this a sigma long enough to clean the shake blurs the plants into a slide."
+     "tooltip": "Hold the lower body of a planted foot - its leg chain and the root that carries it - exactly as it was, and smooth the rest. A frame level mask would hold every frame of a walk, since one foot is almost always down. Without this a sigma long enough to clean the shake blurs the plants into a slide.",
+     "default": true
     }
    ],
    "contact_threshold": [
     "FLOAT",
     {
+     "tooltip": "Contact probability above which a frame is held, taken from the strongest of the four foot channels.",
      "default": 0.5,
      "min": 0.0,
      "max": 1.0,
-     "step": 0.01,
-     "tooltip": "Contact probability above which a frame is held, taken from the strongest of the four foot channels."
+     "step": 0.01
     }
    ],
    "body": [
@@ -2207,18 +1979,18 @@
      "motion"
     ],
     {
-     "default": "auto",
-     "tooltip": "auto measures against the clip's own support plane, so an un-aligned clip does not read as underground; fixed uses floor; motion uses the per-frame ground track Foot Contact IK writes, which is the only plane that stays right when the ground moves."
+     "tooltip": "auto measures against the clip's own support plane, so an un-aligned clip does not read as underground; fixed uses floor; motion uses the per-frame ground track Foot Contact IK writes, which is the only plane that stays right when the ground moves.",
+     "default": "auto"
     }
    ],
    "floor": [
     "FLOAT",
     {
+     "tooltip": "Ground height in metres, read only when floor_mode is fixed.",
      "default": 0.0,
      "min": -10.0,
      "max": 10.0,
-     "step": 0.01,
-     "tooltip": "Ground height in metres, read only when floor_mode is fixed."
+     "step": 0.01
     }
    ],
    "camera": [
@@ -2254,16 +2026,16 @@
      "tooltip": "Tracked person boxes, the fallback when there are no masks: overlap of the projected silhouette box instead of a mask IoU."
     }
    ],
-   "subject_profile": [
-    "FLOWHMR_SUBJECT_PROFILE",
-    {
-     "tooltip": "Cross-shot subject profile; its measured height becomes the reprojection reference instead of 1.70 m."
-    }
-   ],
    "visibility": [
     "FLOWHMR_VISIBILITY",
     {
      "tooltip": "Part visibility. Adds an in-frame metric row and restricts the reprojection IoU to frames the whole body is in."
+    }
+   ],
+   "subject_profile": [
+    "FLOWHMR_SUBJECT_PROFILE",
+    {
+     "tooltip": "Cross-shot subject profile; its measured height becomes the reprojection reference instead of 1.70 m."
     }
    ]
   },
@@ -2304,11 +2076,11 @@
    "fps": [
     "FLOAT",
     {
+     "tooltip": "Rate the new frames sit at. 0 keeps the clip's duration: 90 frames at 30 fps resampled to 180 comes out at 60 fps and still lasts 3 s. Above 0 retimes it instead, which is what a deliberately slow or fast take wants.",
      "default": 0.0,
      "min": 0.0,
      "max": 240.0,
-     "step": 0.01,
-     "tooltip": "Rate the new frames sit at. 0 keeps the clip's duration: 90 frames at 30 fps resampled to 180 comes out at 60 fps and still lasts 3 s. Above 0 retimes it instead, which is what a deliberately slow or fast take wants."
+     "step": 0.01
     }
    ]
   },
@@ -2371,8 +2143,8 @@
      "rk4"
     ],
     {
-     "default": "euler",
-     "tooltip": "euler is what the checkpoint was validated with. heun/midpoint cost two model calls per step, rk4 four; cut steps in half to keep the runtime."
+     "tooltip": "euler is what the checkpoint was validated with. heun/midpoint cost two model calls per step, rk4 four; cut steps in half to keep the runtime.",
+     "default": "euler"
     }
    ],
    "cfg_scale": [
@@ -2395,9 +2167,8 @@
    "batch_seeds": [
     "STRING",
     {
-     "default": "",
-     "multiline": false,
-     "tooltip": "Comma separated seeds to sample together, e.g. 1,2,3. Overrides seed."
+     "tooltip": "Comma separated seeds to sample together, e.g. 1,2,3. Overrides seed.",
+     "default": ""
     }
    ],
    "device": [
@@ -2413,18 +2184,18 @@
    "offload_after": [
     "BOOLEAN",
     {
-     "default": false,
-     "tooltip": "Send the weights back to system memory after sampling."
+     "tooltip": "Send the weights back to system memory after sampling.",
+     "default": false
     }
    ],
    "source_fps": [
     "FLOAT",
     {
+     "tooltip": "Frame rate the clip was shot at, wired from the video loader. Over 30 the frames are subsampled onto the trained grid; 24-30 they go in as shot and the result carries the real rate. 0 assumes 30 and the report says so.",
      "default": 0.0,
      "min": 0.0,
      "max": 240.0,
-     "step": 0.01,
-     "tooltip": "Frame rate the clip was shot at, wired from the video loader. Over 30 the frames are subsampled onto the trained grid; 24-30 they go in as shot and the result carries the real rate. 0 assumes 30 and the report says so."
+     "step": 0.01
     }
    ],
    "fps_mode": [
@@ -2434,38 +2205,8 @@
      "off"
     ],
     {
-     "default": "auto",
-     "tooltip": "auto subsamples above 30 and keeps everything below; off stamps the trained rate whatever the source was, which is what every graph did before this input existed; strict would also refit clips below 30, and that half is not implemented yet."
-    }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRMotionSegments": {
-  "display": "Motion Segment Table",
-  "category": "YSC/FlowHMR/Postprocess",
-  "output_node": false,
-  "return_types": [
-   "STRING"
-  ],
-  "return_names": [
-   "report"
-  ],
-  "input_order": [
-   [
-    "motion",
-    "body"
-   ],
-   []
-  ],
-  "inputs": {
-   "motion": [
-    "FLOWHMR_MOTION"
-   ],
-   "body": [
-    "FLOWHMR_BODY",
-    {
-     "tooltip": "Body model the rows are measured with: summarize skins every frame of every row."
+     "tooltip": "auto subsamples above 30 and keeps everything below; off stamps the trained rate whatever the source was, which is what every graph did before this input existed; strict would also refit clips below 30, and that half is not implemented yet.",
+     "default": "auto"
     }
    ]
   },
@@ -2707,88 +2448,6 @@
   },
   "hidden": []
  },
- "FlowHMRPathJoin": {
-  "display": "Path Join",
-  "category": "YSC/FlowHMR/Utils",
-  "output_node": false,
-  "return_types": [
-   "STRING"
-  ],
-  "return_names": [
-   "path"
-  ],
-  "input_order": [
-   [
-    "base",
-    "name"
-   ],
-   []
-  ],
-  "inputs": {
-   "base": [
-    "STRING",
-    {
-     "default": ""
-    }
-   ],
-   "name": [
-    "STRING",
-    {
-     "default": "motion"
-    }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRPersonCrop": {
-  "display": "Person Crop",
-  "category": "YSC/FlowHMR/Perception",
-  "output_node": false,
-  "return_types": [
-   "IMAGE",
-   "FLOWHMR_BOXES"
-  ],
-  "return_names": [
-   "crops",
-   "crop_boxes"
-  ],
-  "input_order": [
-   [
-    "image",
-    "boxes",
-    "size",
-    "expand"
-   ],
-   []
-  ],
-  "inputs": {
-   "image": [
-    "IMAGE"
-   ],
-   "boxes": [
-    "FLOWHMR_BOXES"
-   ],
-   "size": [
-    "INT",
-    {
-     "default": 512,
-     "min": 64,
-     "max": 2048,
-     "step": 32
-    }
-   ],
-   "expand": [
-    "FLOAT",
-    {
-     "default": 1.2,
-     "min": 1.0,
-     "max": 3.0,
-     "step": 0.05
-    }
-   ]
-  },
-  "hidden": []
- },
  "FlowHMRPersonDetections": {
   "display": "Person Detections (All)",
   "category": "YSC/FlowHMR/Perception",
@@ -2949,39 +2608,199 @@
   },
   "hidden": []
  },
- "FlowHMRRigBoneMap": {
-  "display": "FlowHMR Rig Bone Map",
-  "category": "YSC/FlowHMR/Utils",
+ "FlowHMRPostprocess": {
+  "display": "Motion Postprocess Pipeline",
+  "category": "YSC/FlowHMR/Postprocess",
   "output_node": false,
   "return_types": [
+   "FLOWHMR_MOTION",
    "STRING"
   ],
   "return_names": [
-   "mapping"
+   "motion",
+   "report"
   ],
   "input_order": [
    [
-    "rig",
-    "only_renamed"
+    "motion",
+    "body"
    ],
-   []
+   [
+    "filter_sigma_seconds",
+    "contact_ik",
+    "contact_adv",
+    "sole_level",
+    "finger_limits",
+    "floor_mode",
+    "target_height",
+    "camera",
+    "visibility"
+   ]
   ],
   "inputs": {
-   "rig": [
-    [
-     "smplh",
-     "mixamo",
-     "rigify",
-     "vrm"
-    ],
+   "motion": [
+    "FLOWHMR_MOTION",
     {
-     "default": "mixamo"
+     "tooltip": "Decoded motion from FlowHMR Decode Latent (or Load Motion NPZ); every pass in the chain reads its rot6d, shapes and trans."
     }
    ],
-   "only_renamed": [
+   "body": [
+    "FLOWHMR_BODY",
+    {
+     "tooltip": "SMPL-H body of that motion: the IK, the sole probes and the floor all measure against it."
+    }
+   ],
+   "filter_sigma_seconds": [
+    "FLOAT",
+    {
+     "tooltip": "Gaussian sigma in seconds for the clip, fingers included. 0 skips the filter pass.",
+     "default": 0.12,
+     "min": 0.0,
+     "max": 2.0,
+     "step": 0.01
+    }
+   ],
+   "contact_ik": [
     "BOOLEAN",
     {
+     "tooltip": "Plan the plants, deskate the root, solve the legs. Off leaves the root track as decoded.",
      "default": true
+    }
+   ],
+   "contact_adv": [
+    [
+     "off",
+     "root",
+     "anchor",
+     "levels",
+     "full"
+    ],
+    {
+     "tooltip": "The second half of the IK pass, one level at a time. off is the pass on its own, bit for bit.",
+     "default": "off"
+    }
+   ],
+   "sole_level": [
+    "BOOLEAN",
+    {
+     "tooltip": "Turn the planted soles onto the ground plane the IK wrote.",
+     "default": true
+    }
+   ],
+   "finger_limits": [
+    "BOOLEAN",
+    {
+     "tooltip": "Cap finger joints at their anatomical maxima, for the single-frame flips the decoder emits.",
+     "default": true
+    }
+   ],
+   "floor_mode": [
+    [
+     "series",
+     "min",
+     "median",
+     "off"
+    ],
+    {
+     "tooltip": "series lands every frame on the IK's own ground track; min and median shift the clip by one constant; off skips the floor pass.",
+     "default": "series"
+    }
+   ],
+   "target_height": [
+    "FLOAT",
+    {
+     "tooltip": "Where the floor should land, in metres.",
+     "default": 0.0,
+     "min": -10.0,
+     "max": 10.0,
+     "step": 0.01
+    }
+   ],
+   "camera": [
+    "FLOWHMR_CAMERA",
+    {
+     "tooltip": "Optional camera carrying GeoCalib gravity_R: a tilted shot is levelled before the floor."
+    }
+   ],
+   "visibility": [
+    "FLOWHMR_VISIBILITY",
+    {
+     "tooltip": "Part visibility. A foot below the in-frame gate is not planted; unwired, the motion's own visibility key is read."
+    }
+   ]
+  },
+  "hidden": []
+ },
+ "FlowHMRPreview3D": {
+  "display": "Preview 3D Skeleton",
+  "category": "YSC/FlowHMR/Visualize",
+  "output_node": false,
+  "return_types": [
+   "IMAGE"
+  ],
+  "return_names": [
+   "image"
+  ],
+  "input_order": [
+   [
+    "image",
+    "joints"
+   ],
+   [
+    "boxes",
+    "index",
+    "yaw_start_deg",
+    "yaw_step_deg",
+    "height"
+   ]
+  ],
+  "inputs": {
+   "image": [
+    "IMAGE"
+   ],
+   "joints": [
+    "JOINTS"
+   ],
+   "boxes": [
+    "FLOWHMR_BOXES",
+    {
+     "tooltip": "Tracked person boxes; the left panel fits the skeleton to them the way Draw Skeleton does."
+    }
+   ],
+   "index": [
+    "INT",
+    {
+     "default": 0,
+     "min": 0,
+     "max": 63,
+     "step": 1
+    }
+   ],
+   "yaw_start_deg": [
+    "FLOAT",
+    {
+     "default": 15.0,
+     "min": -360.0,
+     "max": 360.0,
+     "step": 1.0
+    }
+   ],
+   "yaw_step_deg": [
+    "FLOAT",
+    {
+     "default": 5.0,
+     "min": -45.0,
+     "max": 45.0,
+     "step": 0.5
+    }
+   ],
+   "height": [
+    "INT",
+    {
+     "default": 720,
+     "min": 256,
+     "max": 1440,
+     "step": 16
     }
    ]
   },
@@ -3048,12 +2867,13 @@
    [
     "sam2",
     "image",
-    "detections",
     "anchor_frame",
     "people",
     "precision"
    ],
    [
+    "detections",
+    "boxes",
     "offload_after"
    ]
   ],
@@ -3065,26 +2885,29 @@
     "IMAGE"
    ],
    "detections": [
-    "FLOWHMR_DETECTIONS"
+    "FLOWHMR_DETECTIONS",
+    {
+     "tooltip": "All-person detections, read when boxes is not wired."
+    }
    ],
    "anchor_frame": [
     "INT",
     {
+     "tooltip": "-1 picks the opening frame where the people are furthest apart.",
      "default": -1,
      "min": -1,
      "max": 4095,
-     "step": 1,
-     "tooltip": "-1 picks the opening frame where the people are furthest apart."
+     "step": 1
     }
    ],
    "people": [
     "INT",
     {
+     "tooltip": "0 keeps every person found in the opening frames, up to the limit.",
      "default": 0,
      "min": 0,
      "max": 6,
-     "step": 1,
-     "tooltip": "0 keeps every person found in the opening frames, up to the limit."
+     "step": 1
     }
    ],
    "precision": [
@@ -3096,11 +2919,17 @@
      "default": "bfloat16"
     }
    ],
+   "boxes": [
+    "FLOWHMR_BOXES",
+    {
+     "tooltip": "Tracked subject boxes from Person Tracker. When wired, only this subject is segmented as person 0 (faster and avoids multi-person index mismatch)."
+    }
+   ],
    "offload_after": [
     "BOOLEAN",
     {
-     "default": false,
-     "tooltip": "Move SAM 2.1 weights back to CPU after segmentation."
+     "tooltip": "Move SAM 2.1 weights back to CPU after segmentation.",
+     "default": false
     }
    ]
   },
@@ -3184,49 +3013,21 @@
    "steps": [
     "INT",
     {
+     "tooltip": "Coarse grid over the range; the best cell is then bisected by refine.",
      "default": 7,
      "min": 3,
      "max": 21,
-     "step": 2,
-     "tooltip": "Coarse grid over the range; the best cell is then bisected by refine."
+     "step": 2
     }
    ],
    "refine": [
     "INT",
     {
+     "tooltip": "Ternary search steps around the best coarse cell; 0 keeps the grid answer.",
      "default": 4,
      "min": 0,
      "max": 10,
-     "step": 1,
-     "tooltip": "Ternary search steps around the best coarse cell; 0 keeps the grid answer."
-    }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRSeed": {
-  "display": "Seed",
-  "category": "YSC/FlowHMR/Utils",
-  "output_node": false,
-  "return_types": [
-   "INT"
-  ],
-  "return_names": [
-   "seed"
-  ],
-  "input_order": [
-   [
-    "seed"
-   ],
-   []
-  ],
-  "inputs": {
-   "seed": [
-    "INT",
-    {
-     "default": 0,
-     "min": 0,
-     "max": 18446744073709551615
+     "step": 1
     }
    ]
   },
@@ -3272,28 +3073,28 @@
    "strength": [
     "FLOAT",
     {
+     "tooltip": "How far the sole is turned onto the ground plane. 0 returns the input untouched.",
      "default": 0.6,
      "min": 0.0,
      "max": 1.0,
-     "step": 0.05,
-     "tooltip": "How far the sole is turned onto the ground plane. 0 returns the input untouched."
+     "step": 0.05
     }
    ],
    "max_residual_deg": [
     "FLOAT",
     {
+     "tooltip": "Pitch cap for the heel-toe gap left above strength 0.6.",
      "default": 6.0,
      "min": 0.0,
      "max": 20.0,
-     "step": 0.5,
-     "tooltip": "Pitch cap for the heel-toe gap left above strength 0.6."
+     "step": 0.5
     }
    ],
    "guard": [
     "BOOLEAN",
     {
-     "default": true,
-     "tooltip": "Re-check the contact mask after leveling and revert any span it changes. Only turn this off when the feet are deliberately rolled."
+     "tooltip": "Re-check the contact mask after leveling and revert any span it changes. Only turn this off when the feet are deliberately rolled.",
+     "default": true
     }
    ],
    "visibility": [
@@ -3341,12 +3142,14 @@
   "return_types": [
    "BOOLEAN",
    "FLOAT",
-   "STRING"
+   "STRING",
+   "INT"
   ],
   "return_names": [
    "is_static",
    "shift_p95_px",
-   "report"
+   "report",
+   "first_cut_frame"
   ],
   "input_order": [
    [
@@ -3411,30 +3214,16 @@
    ]
   ],
   "inputs": {
-   "body": [
-    "FLOWHMR_BODY",
-    {
-     "tooltip": "SMPL-H body the motion was decoded with: the proportions come from its shaped neutral template."
-    }
-   ],
-   "include_floor_ref": [
-    "BOOLEAN",
-    {
-     "default": true,
-     "tooltip": "Carry the motion's ground track median as the cross-shot floor reference."
-    }
-   ],
-   "include_lower_prior": [
-    "BOOLEAN",
-    {
-     "default": true,
-     "tooltip": "Carry the first and last lower-body-visible pose as the lower-body seed."
-    }
-   ],
    "motion": [
     "FLOWHMR_MOTION",
     {
      "tooltip": "Decoded motion whose shapes carry the subject's betas."
+    }
+   ],
+   "body": [
+    "FLOWHMR_BODY",
+    {
+     "tooltip": "SMPL-H body the motion was decoded with: the proportions come from its shaped neutral template."
     }
    ],
    "visibility": [
@@ -3442,48 +3231,19 @@
     {
      "tooltip": "Part visibility; only in-frame / high-confidence frames vote on the median shape. Unwired, the whole clip votes."
     }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRToSMPLH": {
-  "display": "Motion To SMPL-H",
-  "category": "YSC/FlowHMR/Body",
-  "output_node": false,
-  "return_types": [
-   "FLOWHMR_MOTION",
-   "STRING"
-  ],
-  "return_names": [
-   "motion",
-   "report"
-  ],
-  "input_order": [
-   [
-    "motion",
-    "body"
    ],
-   [
-    "subject_profile"
-   ]
-  ],
-  "inputs": {
-   "body": [
-    "FLOWHMR_BODY",
+   "include_floor_ref": [
+    "BOOLEAN",
     {
-     "tooltip": "SMPL-H body the betas are shaped against."
+     "tooltip": "Carry the motion's ground track median as the cross-shot floor reference.",
+     "default": true
     }
    ],
-   "motion": [
-    "FLOWHMR_MOTION",
+   "include_lower_prior": [
+    "BOOLEAN",
     {
-     "tooltip": "Decoded motion; its pelvis_world track is turned into the root translation."
-    }
-   ],
-   "subject_profile": [
-    "FLOWHMR_SUBJECT_PROFILE",
-    {
-     "tooltip": "Lock the betas to another shot's subject before the rest joints and trans are rebuilt."
+     "tooltip": "Carry the first and last lower-body-visible pose as the lower-body seed.",
+     "default": true
     }
    ]
   },
@@ -3513,7 +3273,8 @@
    [
     "sam3d",
     "intrinsics",
-    "offload_after"
+    "offload_after",
+    "mask"
    ]
   ],
   "inputs": {
@@ -3530,16 +3291,15 @@
      4
     ],
     {
-     "default": 1,
-     "tooltip": "Run the two hand decoders every N frames and interpolate the rest. Part of the key: 1 and 2 give different tokens."
+     "tooltip": "Run the two hand decoders every N frames and interpolate the rest. Part of the key: 1 and 2 give different tokens.",
+     "default": 1
     }
    ],
    "cache_key": [
     "STRING",
     {
-     "default": "",
-     "multiline": false,
-     "tooltip": "Extra salt for the cache. Set it when two different graphs would otherwise share a shot."
+     "tooltip": "Extra salt for the cache. Set it when two different graphs would otherwise share a shot.",
+     "default": ""
     }
    ],
    "sam3d": [
@@ -3554,8 +3314,14 @@
    "offload_after": [
     "BOOLEAN",
     {
-     "default": false,
-     "tooltip": "Move SAM 3D Body weights back to CPU after computing tokens."
+     "tooltip": "Move SAM 3D Body weights back to CPU after computing tokens.",
+     "default": false
+    }
+   ],
+   "mask": [
+    "MASK",
+    {
+     "tooltip": "Optional per-frame person mask passed to SAM 3D Body and folded into the cache key."
     }
    ]
   },
@@ -3714,35 +3480,10 @@
    ]
   ],
   "inputs": {
-   "boxes": [
-    "FLOWHMR_BOXES",
-    {
-     "tooltip": "Tracked or virtual full-body boxes, the fallback when no SAM 2 mask is wired."
-    }
-   ],
    "image": [
     "IMAGE",
     {
      "tooltip": "Frames the boxes were tracked on; its resolution is the boundary reference."
-    }
-   ],
-   "margin_ratio": [
-    "FLOAT",
-    {
-     "default": 0.02,
-     "max": 0.25,
-     "min": 0.0,
-     "step": 0.005,
-     "tooltip": "Boundary band as a fraction of image width/height; a box inside it is treated as truncated."
-    }
-   ],
-   "person": [
-    "INT",
-    {
-     "default": 0,
-     "max": 5,
-     "min": 0,
-     "step": 1
     }
    ],
    "segments": [
@@ -3750,77 +3491,30 @@
     {
      "tooltip": "SAM 2.1 person masks. Feed this or boxes, not both; the person selector picks the subject."
     }
-   ]
-  },
-  "hidden": []
- },
- "PersonDetector": {
-  "display": "Person Detector (YOLOX-L)",
-  "category": "YSC/FlowHMR/Perception",
-  "output_node": false,
-  "return_types": [
-   "FLOWHMR_BOXES",
-   "STRING",
-   "INT"
-  ],
-  "return_names": [
-   "boxes",
-   "detections_json",
-   "frame_count"
-  ],
-  "input_order": [
-   [
-    "detector",
-    "image",
-    "score_threshold",
-    "iou_threshold",
-    "select",
-    "input_size"
    ],
-   []
-  ],
-  "inputs": {
-   "detector": [
-    "FLOWHMR_YOLOX"
-   ],
-   "image": [
-    "IMAGE"
-   ],
-   "score_threshold": [
-    "FLOAT",
+   "boxes": [
+    "FLOWHMR_BOXES",
     {
-     "default": 0.35,
-     "min": 0.01,
-     "max": 1.0,
-     "step": 0.01
+     "tooltip": "Tracked or virtual full-body boxes, the fallback when no SAM 2 mask is wired."
     }
    ],
-   "iou_threshold": [
-    "FLOAT",
-    {
-     "default": 0.45,
-     "min": 0.01,
-     "max": 1.0,
-     "step": 0.01
-    }
-   ],
-   "select": [
-    [
-     "largest",
-     "highest_score",
-     "first"
-    ],
-    {
-     "default": "largest"
-    }
-   ],
-   "input_size": [
+   "person": [
     "INT",
     {
-     "default": 640,
-     "min": 320,
-     "max": 1280,
-     "step": 32
+     "default": 0,
+     "min": 0,
+     "max": 5,
+     "step": 1
+    }
+   ],
+   "margin_ratio": [
+    "FLOAT",
+    {
+     "tooltip": "Boundary band as a fraction of image width/height; a box inside it is treated as truncated.",
+     "default": 0.02,
+     "min": 0.0,
+     "max": 0.25,
+     "step": 0.005
     }
    ]
   },
@@ -3951,9 +3645,8 @@
    "sam3d_source": [
     "STRING",
     {
-     "default": "",
-     "multiline": false,
-     "tooltip": "Directory containing the sam_3d_body package. Empty uses the bundled third_party/sam-3d-body, then the old FlowHMR checkout."
+     "tooltip": "Directory containing the sam_3d_body package. Empty uses the bundled third_party/sam-3d-body, then the old FlowHMR checkout.",
+     "default": ""
     }
    ],
    "checkpoint": [
@@ -4057,173 +3750,8 @@
      "batch"
     ],
     {
-     "default": "running",
-     "tooltip": "running: the checkpoint's own BatchNorm statistics (correct and faster). batch: normalize per batch, only for mismatched checkpoints."
-    }
-   ]
-  },
-  "hidden": []
- },
- "FlowHMRInpaintSampler": {
-  "display": "FlowHMR Inpaint Sampler (Truncation L2)",
-  "category": "YSC/FlowHMR/Motion",
-  "output_node": false,
-  "return_types": [
-   "FLOWHMR_LATENT",
-   "STRING"
-  ],
-  "return_names": [
-   "latent",
-   "report"
-  ],
-  "input_order": [
-   [
-    "model",
-    "feature",
-    "reference_latent",
-    "visibility",
-    "steps",
-    "cfg_scale",
-    "offscreen_cfg_scale",
-    "seed",
-    "num_candidates",
-    "solver",
-    "intent",
-    "guidance_scale",
-    "spine_soft_weight"
-   ],
-   [
-    "subject_profile",
-    "use_floor_ref",
-    "use_lower_prior"
-   ]
-  ],
-  "inputs": {
-   "model": [
-    "FLOWHMR_MODEL"
-   ],
-   "feature": [
-    "FLOWHMR_FEATURE"
-   ],
-   "reference_latent": [
-    "FLOWHMR_LATENT",
-    {
-     "tooltip": "Latent of the same shot (an unmodified sample is enough): its visible dimensions are the measurement the inpaint locks onto."
-    }
-   ],
-   "visibility": [
-    "FLOWHMR_VISIBILITY",
-    {
-     "tooltip": "Part visibility from FlowHMR Part Visibility: the off-screen half is what gets generated."
-    }
-   ],
-   "steps": [
-    "INT",
-    {
-     "default": 20,
-     "min": 1,
-     "max": 100,
-     "step": 1
-    }
-   ],
-   "cfg_scale": [
-    "FLOAT",
-    {
-     "default": 1.0,
-     "min": 1.0,
-     "max": 5.0,
-     "step": 0.05
-    }
-   ],
-   "offscreen_cfg_scale": [
-    "FLOAT",
-    {
-     "tooltip": "CFG strength for the dimensions the mask released. Lower than cfg_scale stops incomplete visual tokens from over-driving the generated half.",
-     "default": 1.0,
-     "min": 0.0,
-     "max": 5.0,
-     "step": 0.05
-    }
-   ],
-   "seed": [
-    "INT",
-    {
-     "default": 0,
-     "min": 0,
-     "max": 18446744073709551615
-    }
-   ],
-   "num_candidates": [
-    "INT",
-    {
-     "tooltip": "Seeds sampled together and scored physically; the best one is returned. Each extra seed is one more pass through the MMDiT.",
-     "default": 1,
-     "min": 1,
-     "max": 16,
-     "step": 1
-    }
-   ],
-   "solver": [
-    [
-     "euler",
-     "midpoint",
-     "heun",
-     "rk4"
-    ],
-    {
-     "default": "euler"
-    }
-   ],
-   "intent": [
-    [
-     "auto",
-     "standing",
-     "sitting",
-     "walking"
-    ],
-    {
-     "tooltip": "Pelvis-height prior for Stage B. auto only guesses when a floor reference is enabled.",
-     "default": "auto"
-    }
-   ],
-   "guidance_scale": [
-    "FLOAT",
-    {
-     "tooltip": "Guided Flow step size in latent units per sampler step; 0 keeps Stage A only (and skips the guidance pass entirely).",
-     "default": 1.0,
-     "min": 0.0,
-     "max": 5.0,
-     "step": 0.05
-    }
-   ],
-   "spine_soft_weight": [
-    "FLOAT",
-    {
-     "tooltip": "Weight of the pelvis/spine boundary joints when the upper and lower halves disagree; 0 is a hard visible/off-screen cut, 1 follows the less visible half.",
-     "default": 0.5,
-     "min": 0.0,
-     "max": 1.0,
-     "step": 0.05
-    }
-   ],
-   "subject_profile": [
-    "FLOWHMR_SUBJECT_PROFILE",
-    {
-     "tooltip": "Locks the shapes slice and, when enabled below, supplies the cross-shot floor and lower-body anchors."
-    }
-   ],
-   "use_floor_ref": [
-    "BOOLEAN",
-    {
-     "tooltip": "Use SubjectProfile.floor_ref as this shot's ground. Off for a new scene/camera, on only for the same scene.",
-     "default": false
-    }
-   ],
-   "use_lower_prior": [
-    "BOOLEAN",
-    {
-     "tooltip": "Use SubjectProfile.lower_prior as a first-frame continuity anchor. On only for temporally adjacent shots.",
-     "default": false
+     "tooltip": "running: the checkpoint's own BatchNorm statistics (correct and faster). batch: normalize per batch, only for mismatched checkpoints.",
+     "default": "running"
     }
    ]
   },

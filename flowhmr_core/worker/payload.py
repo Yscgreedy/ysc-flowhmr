@@ -56,6 +56,7 @@ def write_shm(arrays):
         }
         offset += int(array.nbytes)
     shm = shared_memory.SharedMemory(create=True, size=max(1, offset))
+    buf = None
     try:
         buf = shm.buf
         for key, array in contiguous.items():
@@ -68,6 +69,9 @@ def write_shm(arrays):
                 finally:
                     src.release()
     except BaseException:
+        # Drop the exported buffer before closing: an mmap with live exports
+        # cannot be closed, and the half-written segment would leak instead.
+        buf = None
         close_shm(shm)
         raise
     shapes = {key: list(array.shape) for key, array in contiguous.items()}
@@ -79,29 +83,69 @@ def read_shm(descriptor, shapes=None):
     """Read arrays out of a SharedMemory descriptor into owned NumPy copies.
 
     Only closes this process's handle; the parent owns unlinking the segment.
+    On POSIX, attaching registers the segment with the resource tracker, and a
+    resident child that attaches a segment per job would report every one of
+    them as leaked on exit; the receiver unregisters its own attachment here.
     """
     shm = shared_memory.SharedMemory(name=descriptor["name"], create=False)
+    _unregister(shm)
     arrays = {}
+    buf = None
     try:
         buf = shm.buf
+        # A receiver's mapping is page-rounded on Windows; the declared size is
+        # the exact one the writer laid the arrays out in, so bound both.
+        total = int(shm.size)
+        declared = descriptor.get("size")
+        if declared is not None:
+            total = min(total, int(declared))
         for key, meta in descriptor["layout"].items():
             dtype = np.dtype(meta["dtype"])
             shape = tuple(meta["shape"])
             nbytes = int(meta["nbytes"])
             offset = int(meta["offset"])
+            if offset < 0 or nbytes < 0 or offset + nbytes > total:
+                raise ValueError(f"shm:{descriptor['name']}: {key} at {offset}+{nbytes} "
+                                 f"is outside the {total} byte segment")
             if nbytes:
                 chunk = buf[offset:offset + nbytes]
                 try:
-                    arrays[key] = np.frombuffer(chunk, dtype=dtype).reshape(shape).copy()
+                    # The frombuffer view exports chunk; drop it before release so
+                    # the release (and therefore shm.close) cannot raise BufferError.
+                    view = np.frombuffer(chunk, dtype=dtype)
+                    try:
+                        arrays[key] = view.reshape(shape).copy()
+                    finally:
+                        del view
                 finally:
                     chunk.release()
             else:
                 arrays[key] = np.empty(shape, dtype=dtype)
     finally:
+        buf = None
         shm.close()
     if shapes is not None:
         check(arrays, shapes, f"shm:{descriptor['name']}")
     return arrays
+
+
+def _unregister(shm):
+    """POSIX: this process's attachment is not a segment it leaked.
+
+    Guarded broadly on purpose: the resource tracker's private call and its
+    signature have moved between Python versions, and a segment this tracker
+    never saw must not turn a read into a failure.
+    """
+    if os.name != "posix":
+        return
+    name = getattr(shm, "_name", None)
+    if not name:
+        return
+    try:
+        from multiprocessing import resource_tracker
+        resource_tracker.unregister(name, "shared_memory")
+    except Exception:
+        pass
 
 
 def close_shm(shm):

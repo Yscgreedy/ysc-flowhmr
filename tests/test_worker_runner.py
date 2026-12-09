@@ -10,12 +10,15 @@ process nor a '.part' file behind.
     python -m unittest tests.test_worker_runner
 """
 
+import copy
+import json
 import os
 import shutil
 import sys
 import tempfile
 import time
 import unittest
+from multiprocessing import shared_memory
 from pathlib import Path
 from unittest import mock
 
@@ -25,8 +28,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import worker_boot
+
 from flowhmr_core.worker import (Cancelled, Child, WorkerFailed, WorkerNotReady,
                                  WorkerUnavailable, jobs, payload, protocol, run, shutdown)
+from flowhmr_core.worker import child as child_module
+from flowhmr_core.worker import runner
 
 FAKE = ROOT / "tests" / "worker_fake_stage.py"
 
@@ -292,6 +299,340 @@ class TokenJob(unittest.TestCase):
         event["checkpoint"] = os.path.join(self.root, "other.ckpt")
         with self.assertRaises(WorkerUnavailable):
             jobs.sam3d_result(event, checkpoint=os.path.join(self.root, "wanted.ckpt"))
+
+
+class ResidentCase(unittest.TestCase):
+    """One resident child over the fake stage, addressed directly.
+
+    Direct Child, not worker.run(): the tests here need the request numbering and
+    the job in flight, which the one-per-stage cache hides.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp(prefix="flowhmr-resident-")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutdown()
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def setUp(self):
+        self.output = tempfile.mkdtemp(prefix="flowhmr-resident-out-", dir=self.root)
+        self.child = Child("probe", stages=(str(FAKE),))
+        self.child.start()
+
+    def tearDown(self):
+        self.child.close()
+        shutil.rmtree(self.output, ignore_errors=True)
+
+    def job(self, **fields):
+        job = {"stage": "probe", "output": {"dir": self.output}}
+        job.update(fields)
+        return job
+
+    def parts(self):
+        return sorted(name for name in os.listdir(self.output) if ".part" in name)
+
+
+class Convergence(ResidentCase):
+    """A caller that gives up mid-job must not leave that job behind it."""
+
+    class Interrupt(BaseException):
+        """Stands in for ComfyUI's interrupt: a BaseException, not an Exception."""
+
+    def interrupt(self, event):
+        raise self.Interrupt("the caller gave up")
+
+    def test_an_on_event_that_raises_does_not_leak_into_the_next_job(self):
+        with self.assertRaises(self.Interrupt):
+            self.child.run(self.job(mode="progress", steps=40, delay=0.02, echo="one"),
+                           self.interrupt)
+        self.assertEqual(self.parts(), [], "the aborted job left a part file")
+        result = self.child.run(self.job(mode="count", echo="two"))
+        self.assertEqual(result["echo"], "two",
+                         "the next job read the aborted job's answer")
+        self.assertTrue(self.child.alive(), "a converged child was not reusable")
+
+    def test_a_job_that_ignores_cancel_is_taken_down_before_the_caller_unwinds(self):
+        started = time.monotonic()
+        with self.assertRaises(self.Interrupt):
+            self.child.run(self.job(mode="chatty", steps=1000, delay=0.005), self.interrupt)
+        self.assertLess(time.monotonic() - started, 4.0,
+                        "the abandoned job was not converged before returning")
+        self.assertFalse(self.child.alive(), "the abandoned job kept running")
+        self.assertEqual(self.parts(), [], "the half-written npz outlived the aborted job")
+        result = self.child.run(self.job(mode="count", echo="after"))
+        self.assertEqual(result["echo"], "after", "the killed child was not replaced")
+
+
+class ChattyCancel(ResidentCase):
+    """Events arriving faster than POLL cannot starve cancel or its deadline."""
+
+    def test_cancel_is_seen_while_progress_keeps_arriving(self):
+        started = time.monotonic()
+        asked = []
+
+        def cancel():
+            if not asked and time.monotonic() > started + 0.2:
+                asked.append(time.monotonic())
+            return bool(asked)
+
+        with self.assertRaises(Cancelled):
+            self.child.run(self.job(mode="progress", steps=200, delay=0.02), cancel=cancel)
+        self.assertLess(time.monotonic() - started, 2.0,
+                        "the cancel was not sent while events flowed")
+        self.assertEqual(self.parts(), [])
+
+    def test_a_chatty_job_that_ignores_cancel_is_killed_at_the_grace(self):
+        started = time.monotonic()
+        asked = []
+
+        def cancel():
+            # After the job is running: a cancel that arrives before it starts is
+            # answered by begin(), which is the pre-arrival case tested elsewhere.
+            if not asked and time.monotonic() > started + 0.3:
+                asked.append(time.monotonic())
+            return bool(asked)
+
+        with self.assertRaises(Cancelled):
+            self.child.run(self.job(mode="chatty", steps=1000, delay=0.005), cancel=cancel)
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, child_module.CANCEL_GRACE * 0.9)
+        self.assertLess(elapsed, 4.0, "CANCEL_GRACE was not enforced")
+        self.assertFalse(self.child.alive(), "the chatty child survived the grace")
+        self.assertEqual(self.parts(), [], "the half-written npz outlived the kill")
+
+
+class CommandScope(unittest.TestCase):
+    """The cancel scoping itself, without a process or a clock."""
+
+    def setUp(self):
+        self.flag = runner.CancelFlag()
+        with mock.patch.object(worker_boot.threading, "Thread"):
+            self.commands = worker_boot._Commands(mock.Mock(), self.flag)
+
+    def cancel(self, request_id):
+        self.commands._take(json.dumps({"op": "cancel", "id": request_id}).encode("utf-8"))
+
+    def test_a_cancel_for_a_finished_job_is_dropped(self):
+        self.commands.begin(1)
+        self.cancel(1)
+        self.assertTrue(self.flag.is_set())
+        self.commands.end(1)
+        self.flag.clear()
+        self.commands.begin(2)
+        self.cancel(1)
+        self.assertFalse(self.flag.is_set(), "a stale cancel stopped the next job")
+        self.assertNotIn(1, self.commands.cancelled, "a stale cancel was remembered")
+        self.cancel(2)
+        self.assertTrue(self.flag.is_set())
+
+    def test_a_cancel_before_its_job_is_answered_when_it_starts(self):
+        self.commands.begin(1)
+        self.cancel(2)
+        self.assertFalse(self.flag.is_set(), "a cancel for a future job stopped this one")
+        self.assertIn(2, self.commands.cancelled)
+        self.commands.end(1)
+        self.commands.begin(2)
+        self.assertTrue(self.flag.is_set())
+        self.assertNotIn(2, self.commands.cancelled)
+        self.commands.end(2)
+        self.flag.clear()
+        self.commands.begin(3)
+        self.assertFalse(self.flag.is_set(), "the answered cancel leaked into job 3")
+
+    def test_a_cancel_with_no_id_is_not_a_wildcard(self):
+        self.commands.begin(1)
+        self.cancel(None)
+        self.assertFalse(self.flag.is_set())
+        self.assertEqual(self.commands.cancelled, set())
+
+
+class ScopedCancel(ResidentCase):
+    """A cancel names one job; the job next to it is not the one that dies."""
+
+    def test_a_late_cancel_for_the_previous_job_does_not_stop_this_one(self):
+        first = self.child.run(self.job(mode="count"))
+        self.assertEqual(first["model"], 1)
+        sent = []
+
+        def on_event(event):
+            if not sent:
+                sent.append(True)
+                self.child._send({"op": "cancel", "id": 1})   # job 1 is over
+
+        second = self.child.run(
+            self.job(mode="progress", steps=40, delay=0.02, echo="two"), on_event)
+        self.assertTrue(sent)
+        self.assertEqual(second["echo"], "two", "a stale cancel stopped the wrong job")
+        self.assertTrue(self.child.alive())
+
+    def test_a_cancel_that_arrives_before_its_job_still_cancels_that_job(self):
+        self.child.run(self.job(mode="count"))              # job 1
+        future = self.child.job_id + 1                       # job 2, not started yet
+        self.child._send({"op": "cancel", "id": future})
+        time.sleep(0.2)                                      # let the reader take it
+        with self.assertRaises(Cancelled):
+            self.child.run(self.job(mode="progress", steps=40, delay=0.02))
+        self.assertEqual(self.child.job_id, future)
+        result = self.child.run(self.job(mode="count", echo="after"))
+        self.assertEqual(result["echo"], "after", "the early cancel was not forgotten")
+        self.assertTrue(self.child.alive())
+
+
+class Offload(ResidentCase):
+    """Offload is a numbered request: an error keeps the child, a silence kills it."""
+
+    def test_an_offload_that_raises_keeps_the_resident_worker(self):
+        self.assertFalse(self.child.offload("boom"))
+        self.assertTrue(self.child.alive(), "an offload error killed the worker")
+        result = self.child.run(self.job(mode="count"))
+        self.assertEqual(result["model"], 1,
+                         "the resident child had to reload after an offload error")
+        self.assertTrue(self.child.offload("all"))
+
+    def test_an_offload_that_never_answers_takes_the_child_down(self):
+        with mock.patch.object(child_module, "OFFLOAD_TIMEOUT", 0.3):
+            started = time.monotonic()
+            self.assertFalse(self.child.offload("slow"))
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertFalse(self.child.alive(), "a timed-out offload left its child running")
+        self.assertFalse(self.child.offload("all"),
+                         "an offload answered from a child that was gone")
+        result = self.child.run(self.job(mode="count"))
+        self.assertEqual(result["model"], 1)
+        self.assertTrue(self.child.offload("all"), "the new child could not be offloaded")
+
+
+class SharedMemorySafety(unittest.TestCase):
+    """The receiver side of a SharedMemory hand-off: tracked, bounded, releasable."""
+
+    def setUp(self):
+        self.arrays = {
+            "frames": np.arange(24, dtype=np.uint8).reshape(2, 2, 2, 3),
+            "boxes": np.arange(8, dtype=np.float32).reshape(2, 4),
+        }
+        self.shm, self.descriptor, self.shapes = payload.write_shm(self.arrays)
+
+    def tearDown(self):
+        payload.close_shm(self.shm)
+
+    def test_the_receiver_unregisters_its_attachment_on_posix(self):
+        fake_os = mock.Mock()
+        fake_os.name = "posix"
+        with mock.patch.object(payload, "os", fake_os), \
+                mock.patch("multiprocessing.resource_tracker.unregister") as unregister:
+            got = payload.read_shm(self.descriptor, self.shapes)
+        # On POSIX the tracker's key is the handle's own _name, leading slash and all.
+        unregister.assert_any_call(self.shm._name, "shared_memory")
+        self.assertTrue(np.array_equal(got["frames"], self.arrays["frames"]))
+
+    def test_a_windows_reader_does_not_touch_the_resource_tracker(self):
+        fake_os = mock.Mock()
+        fake_os.name = "nt"
+        with mock.patch.object(payload, "os", fake_os), \
+                mock.patch("multiprocessing.resource_tracker.unregister") as unregister:
+            payload.read_shm(self.descriptor, self.shapes)
+        unregister.assert_not_called()
+
+    def test_an_unregister_the_tracker_cannot_answer_is_harmless(self):
+        fake_os = mock.Mock()
+        fake_os.name = "posix"
+        with mock.patch.object(payload, "os", fake_os), \
+                mock.patch("multiprocessing.resource_tracker.unregister",
+                           side_effect=KeyError("never registered")):
+            got = payload.read_shm(self.descriptor, self.shapes)
+        self.assertTrue(np.array_equal(got["boxes"], self.arrays["boxes"]))
+
+    def test_a_layout_outside_the_segment_is_refused(self):
+        for mutate in ({"offset": -1}, {"nbytes": -1},
+                       {"offset": self.descriptor["size"], "nbytes": 1}):
+            bad = copy.deepcopy(self.descriptor)
+            bad["layout"]["frames"].update(mutate)
+            with self.assertRaises(ValueError, msg=repr(mutate)):
+                payload.read_shm(bad)
+        self.assertTrue(np.array_equal(payload.read_shm(self.descriptor)["frames"],
+                                       self.arrays["frames"]),
+                        "a refused read left the segment unusable")
+
+    def test_a_refused_read_closes_the_handle_it_opened(self):
+        # A BufferError from the handler's finally would replace the ValueError
+        # and leave the attachment open; the bounds error must be what surfaces.
+        bad = copy.deepcopy(self.descriptor)
+        bad["layout"]["boxes"]["offset"] = self.descriptor["size"]
+        with self.assertRaises(ValueError):
+            payload.read_shm(bad)
+
+    def test_write_shm_releases_its_buffer_when_the_copy_fails(self):
+        captured = {}
+
+        def strict_close(shm):
+            captured["shm"] = shm
+            shm.close()             # a BufferError here is the leak this guard is for
+            shm.unlink()
+
+        with mock.patch.object(payload, "memoryview",
+                               side_effect=RuntimeError("copy cut short"), create=True), \
+                mock.patch.object(payload, "close_shm", side_effect=strict_close):
+            with self.assertRaises(RuntimeError):
+                payload.write_shm({"frames": np.zeros((4, 4), np.uint8)})
+        self.assertIn("shm", captured)
+        with self.assertRaises(FileNotFoundError):
+            shared_memory.SharedMemory(name=captured["shm"].name, create=False)
+
+
+class FirstJobProgress(unittest.TestCase):
+    """A healthy first job is not killed for being longer than the ready budget."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp(prefix="flowhmr-first-")
+        cls.stalled = Path(cls.root, "silent_stage.py")
+        cls.stalled.write_text("import time\n\ntime.sleep(60)\n", encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutdown()
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def setUp(self):
+        self.output = tempfile.mkdtemp(prefix="flowhmr-first-out-", dir=self.root)
+
+    def tearDown(self):
+        os.environ.pop("FLOWHMR_WORKER_READY_TIMEOUT", None)
+        shutdown()
+        shutil.rmtree(self.output, ignore_errors=True)
+
+    def job(self, **fields):
+        job = {"stage": "probe", "output": {"dir": self.output}}
+        job.update(fields)
+        return job
+
+    def test_progress_keeps_a_first_job_alive_past_the_ready_budget(self):
+        os.environ["FLOWHMR_WORKER_READY_TIMEOUT"] = "30"       # the boot budget
+        child = Child("probe", stages=(str(FAKE),))
+        child.start()
+        os.environ["FLOWHMR_WORKER_READY_TIMEOUT"] = "0.5"      # the first-job budget
+        child.ready_limit = child_module.ready_timeout()
+        child_module._CHILDREN["probe"] = child
+        result = run(self.job(mode="progress", steps=8, delay=0.1, echo="long"))
+        self.assertEqual(result["echo"], "long")
+        self.assertEqual(result["steps"], 8)
+        self.assertNotIn("probe", child_module._BROKEN, "a healthy lane was latched broken")
+        self.assertIs(child_module._CHILDREN["probe"], child)
+
+    def test_a_first_job_that_never_says_anything_still_times_out(self):
+        os.environ["FLOWHMR_WORKER_READY_TIMEOUT"] = "0.3"
+        child = Child("silent", stages=(str(self.stalled),))
+        started = time.monotonic()
+        with mock.patch.object(Child, "_await_ready", lambda self: self):
+            with self.assertRaises(WorkerNotReady) as caught:
+                child.run(self.job())
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIn("no event in 0.3 s", str(caught.exception))
+        self.assertFalse(child.alive(), "the silent child was left running")
+        shutdown()
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ lose an event, and the cancel contract it relies on.
     python -m unittest tests.test_worker_protocol
 """
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -126,6 +127,42 @@ class SplitUtf8(unittest.TestCase):
             events.extend(reader.feed(stream[index:index + 1]))
         events.extend(reader.close())
         self.assertEqual(events, [event])
+
+
+class CorrelationId(unittest.TestCase):
+    """An event may name the request it answers, and the wire stays compatible."""
+
+    def test_an_event_without_an_id_writes_exactly_the_line_it_used_to(self):
+        event = protocol.Event(protocol.PROGRESS, {"step": 1, "total": 4})
+        expected = (protocol.PREFIX
+                    + '{"kind":"progress","payload":{"step":1,"total":4}}'
+                    + "\n").encode("utf-8")
+        self.assertEqual(protocol.encode(event), expected)
+
+    def test_an_id_survives_the_wire(self):
+        event = protocol.Event(protocol.RESULT, {"frames": 16}, 7)
+        line = protocol.encode(event)
+        self.assertIn(b'"id":7', line)
+        self.assertEqual(protocol.decode(line), event)
+
+    def test_the_id_is_not_injected_into_the_payload(self):
+        line = protocol.encode(protocol.Event(protocol.RESULT, {"frames": 16}, 7))
+        body = json.loads(line[len(protocol.PREFIX):])
+        self.assertEqual(body["payload"], {"frames": 16})
+        self.assertEqual(body["id"], 7)
+
+    def test_a_missing_or_null_id_decodes_as_none(self):
+        for tail in ('{"kind":"progress","payload":{}}',
+                     '{"kind":"progress","payload":{},"id":null}'):
+            event = protocol.decode(protocol.PREFIX + tail)
+            self.assertIsNone(event.id)
+
+    def test_an_id_that_is_not_an_integer_is_refused(self):
+        for tail in ('{"kind":"progress","payload":{},"id":"7"}',
+                     '{"kind":"progress","payload":{},"id":true}',
+                     '{"kind":"progress","payload":{},"id":[]}'):
+            with self.assertRaises(protocol.ProtocolError, msg=tail):
+                protocol.decode(protocol.PREFIX + tail)
 
 
 class Cancel(unittest.TestCase):

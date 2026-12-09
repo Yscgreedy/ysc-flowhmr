@@ -38,14 +38,21 @@ class ProtocolError(ValueError):
 
 @dataclass(frozen=True)
 class Event:
-    """One event: a kind from KINDS and its JSON payload.
+    """One event: a kind from KINDS, its JSON payload and the request it answers.
 
     The payload is the dict that goes over the wire, not a copy of it: handlers
     read it and never mutate it, because a second handler sees the same object.
+
+    'id' is the job or offload request this event belongs to.  It is optional and
+    omitted from the wire when None, so a child that predates it, a one-shot job
+    and every existing construction keep the exact bytes they had before.  The id
+    is a field of its own, never a key inside the payload: a handler comparing
+    payloads sees what the stage wrote, no more.
     """
 
     kind: str
     payload: dict = field(default_factory=dict)
+    id: int | None = None
 
 
 def encode(event):
@@ -53,6 +60,8 @@ def encode(event):
     if event.kind not in KINDS:
         raise ProtocolError(f"unknown event kind {event.kind!r}, expected one of {KINDS}")
     body = {"kind": event.kind, "payload": event.payload}
+    if event.id is not None:
+        body["id"] = event.id
     line = PREFIX + json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return (line + "\n").encode("utf-8")
 
@@ -76,7 +85,10 @@ def decode(line):
     payload = body.get("payload", {})
     if not isinstance(payload, dict):
         raise ProtocolError(f"event payload is {type(payload).__name__}, expected an object")
-    return Event(kind, payload)
+    request_id = body.get("id")
+    if request_id is not None and (not isinstance(request_id, int) or isinstance(request_id, bool)):
+        raise ProtocolError(f"event id is {type(request_id).__name__}, expected an integer")
+    return Event(kind, payload, request_id)
 
 
 class StreamDecoder:

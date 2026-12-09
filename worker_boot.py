@@ -12,7 +12,14 @@ In --serve mode stdin carries one JSON line per command:
 
     {"op": "job", "id": 7, "job": {...}}   run it; progress/ready/result/failed come back
     {"op": "cancel", "id": 7}              set the flag the running stage polls
+    {"op": "offload", "id": 8, "scope": ...}  move resident models off the device
     {"op": "stop"}                         exit between jobs
+
+Every event written for a request carries that request's id in the top-level
+"id" field, so a result or an offload answer can never be mistaken for another
+request's.  A cancel names the job it is for: one that arrives before its job
+started cancels that job, one that names a job already over is dropped instead
+of stopping the job after it.
 
 ready goes out once the stage modules are imported, and is what the parent's
 budget waits for.  The cancel line is answered by the reader thread while the
@@ -123,8 +130,24 @@ def _trace_after():
         faulthandler.dump_traceback_later(float(seconds), repeat=True)
 
 
-def _run_job(job, emit, flag):
+def _tagged(emit, request_id):
+    """The same emit with this request's id on every event it writes.
+
+    None (one-shot mode, or a parent that sends no id) leaves the stream exactly
+    as it was before ids existed.
+    """
+    if request_id is None:
+        return emit
+
+    def tagged(event):
+        emit(protocol.Event(event.kind, event.payload, request_id))
+
+    return tagged
+
+
+def _run_job(job, emit, flag, request_id=None):
     """One job in this process; returns the exit code it stands for."""
+    emit = _tagged(emit, request_id)
     try:
         result = runner.run(job, emit, flag)
     except runner.Cancelled:
@@ -154,24 +177,47 @@ class _Commands:
     def __init__(self, stream, flag):
         self.queue = queue.Queue()
         self.flag = flag
-        self.cancelled = set()
+        # The lock, and the three fields under it, are what scope a cancel to the
+        # job it names.  Without them a cancel that crossed its own result on the
+        # wire reached the next job's flag - the wrong task's job dying.
+        self._lock = threading.Lock()
+        self.active_id = None
+        self.last_started_id = None          # high-water mark of started job ids
+        self.cancelled = set()               # cancels that arrived before their job
         self.fd = stream.fileno()
         threading.Thread(target=self._read, daemon=True).start()
 
     def get(self, timeout):
         return self.queue.get(timeout=timeout)
 
-    def answered(self, job_id):
-        """Whether the parent cancelled this job before it started; forgets the id.
+    def begin(self, job_id):
+        """Make 'job_id' the one a cancel may reach; answer a cancel that came early."""
+        with self._lock:
+            self.active_id = job_id
+            if _is_id(job_id) and (self.last_started_id is None or job_id > self.last_started_id):
+                self.last_started_id = job_id
+            self.flag.clear()
+            if job_id in self.cancelled:
+                self.cancelled.discard(job_id)
+                self.flag.set()
 
-        A cancel that crossed its own result on the wire names the job it meant,
-        so the next job is not cancelled by it.
-        """
-        try:
-            self.cancelled.remove(job_id)
-        except KeyError:
-            return False
-        return True
+    def end(self, job_id):
+        """The job is over: from here a cancel that names it is stale, not pending."""
+        with self._lock:
+            if self.active_id == job_id:
+                self.active_id = None
+            self.cancelled.discard(job_id)
+
+    def cancel(self, job_id):
+        """Set the flag only when the id names the running job or one still to come."""
+        with self._lock:
+            if self.active_id is not None and job_id == self.active_id:
+                self.flag.set()
+            elif _is_id(job_id) and (self.last_started_id is None
+                                     or job_id > self.last_started_id):
+                self.cancelled.add(job_id)
+            # Otherwise the job it names has already finished: dropping it here
+            # is the whole point - it must not reach the next job's flag.
 
     def _read(self):
         buffer = b""
@@ -219,10 +265,14 @@ class _Commands:
         if isinstance(message, dict) and message.get("op") == "cancel":
             # Answered here rather than by the job loop: the stage that has to see
             # this is running, and the loop is not looking.
-            self.cancelled.add(message.get("id"))
-            self.flag.set()
+            self.cancel(message.get("id"))
         else:
             self.queue.put(message)
+
+
+def _is_id(value):
+    """Whether a command's id is a job number (a bool is not one)."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _serve(emit, flag, idle, stages=()):
@@ -240,12 +290,22 @@ def _serve(emit, flag, idle, stages=()):
         if operation == "stop":
             return runner.EXIT_OK
         if operation == "offload":
+            # An offload that raises is an answer, not a reason to end a resident
+            # worker that is holding the weights the next prompt wants.
             scope = message.get("scope")
-            for module in modules:
-                fn = getattr(module, "offload", None)
-                if fn is not None:
-                    fn(scope)
-            emit(protocol.Event(protocol.READY, {"pid": os.getpid(), "offload": scope}))
+            request_id = message.get("id")
+            try:
+                for module in modules:
+                    fn = getattr(module, "offload", None)
+                    if fn is not None:
+                        fn(scope)
+            except Exception as error:
+                emit(protocol.Event(protocol.FAILED,
+                                    {"reason": "offload failed", "error": repr(error),
+                                     "traceback": traceback.format_exc()}, request_id))
+                continue
+            emit(protocol.Event(protocol.READY, {"pid": os.getpid(), "offload": scope},
+                                request_id))
             continue
         if operation != "job":
             emit(protocol.Event(protocol.FAILED, {"reason": "bad command", "error": str(operation)}))
@@ -257,11 +317,14 @@ def _serve(emit, flag, idle, stages=()):
             continue
         # The flag belongs to the job about to run; a cancel that arrived before
         # the job did (the parent gave up while this process was starting) is
-        # answered by that job never finishing.
-        flag.clear()
-        if commands.answered(message.get("id")):
-            flag.set()
-        _run_job(job, emit, flag)
+        # answered by that job never finishing, and one that names an older job
+        # is dropped rather than stopping this one.
+        request_id = message.get("id")
+        commands.begin(request_id)
+        try:
+            _run_job(job, emit, flag, request_id)
+        finally:
+            commands.end(request_id)
 
 
 def _options(argv):

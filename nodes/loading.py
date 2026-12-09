@@ -69,44 +69,6 @@ class FlowHMRModelLoader(io.ComfyNode):
         return io.NodeOutput(model, _report(model))
 
 
-class FlowHMRBaseModelLoader(io.ComfyNode):
-    """The optional torso-optimization checkpoint (flowhmr_base)."""
-
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRBaseModelLoader",
-            display_name="FlowHMR Base Model Loader (Torso)",
-            category=CATEGORY,
-            inputs=[
-                io.Combo.Input("checkpoint",
-                               options=_support.model_choices(core_paths.FOLDER_FLOWHMR, core_paths.FLOWHMR_BASE_CKPT)),
-                io.Combo.Input("precision", options=list(PRECISIONS), default="bfloat16"),
-                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
-            ],
-            outputs=[
-                MODEL.Output("base_model"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, checkpoint, precision, device) -> io.NodeOutput:
-        path = _support.resolve_model_file(core_paths.FOLDER_FLOWHMR, checkpoint, core_paths.FLOWHMR_BASE_CKPT)
-        path = _support.require(path, f"flowhmr_base checkpoint not found under models/{core_paths.FOLDER_FLOWHMR}")
-        dtype = _support.torch_dtype(precision)
-        target = _support.torch_device(device)
-        key = ("flowhmr_base", os.path.abspath(path), precision, str(target))
-        cached = _cache.get(key)
-        if cached is not None:
-            return io.NodeOutput(cached)
-        sibling = os.path.join(os.path.dirname(path), core_paths.FLOWHMR_CONFIG)
-        _admit(path, precision, target)
-        model = load_model(path, config_path=sibling if os.path.isfile(sibling) else None,
-                           device=target, dtype=dtype)
-        _cache.put(key, model)
-        return io.NodeOutput(model)
-
-
 class SMPLHBodyLoader(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -135,30 +97,6 @@ class SMPLHBodyLoader(io.ComfyNode):
         body = load_body(path, device=target, variant=resolved)
         _cache.put(key, body)
         return io.NodeOutput(body, str(path))
-
-
-class FlowHMRModelReport(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRModelReport",
-            display_name="FlowHMR Model Report",
-            category=CATEGORY,
-            inputs=[
-                MODEL.Input("model"),
-            ],
-            outputs=[
-                io.String.Output("report"),
-                io.Int.Output("latent_dim"),
-                io.Int.Output("max_frames"),
-                io.Int.Output("parameter_millions"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, model) -> io.NodeOutput:
-        params = sum(p.numel() for p in model.network.parameters())
-        return io.NodeOutput(_report(model), model.latent_dim, model.max_frame, round(params / 1e6, 2))
 
 
 class FlowHMRModelUnload(io.ComfyNode):

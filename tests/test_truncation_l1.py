@@ -41,7 +41,6 @@ contact_adv = importlib.import_module("ysc_flowhmr.flowhmr_core.contact_adv")
 sole = importlib.import_module("ysc_flowhmr.flowhmr_core.sole")
 metrics = importlib.import_module("ysc_flowhmr.flowhmr_core.metrics")
 hamer = importlib.import_module("ysc_flowhmr.flowhmr_core.hamer_adapter")
-nodes_body = importlib.import_module("ysc_flowhmr.nodes.body")
 nodes_truncation = importlib.import_module("ysc_flowhmr.nodes.truncation")
 
 FPS = 30.0
@@ -493,14 +492,14 @@ class NodeWiringTest(unittest.TestCase):
         self.assertTrue(np.allclose(visibility["in_frame"], 1.0))
         self.assertIn("in-frame", report)
 
-    def test_to_smplh_locks_shapes_and_rebuilds_trans(self):
+    def test_a_subject_profile_locks_the_betas_and_clears_derived_tracks(self):
         motion = _motion(5)
         motion["pelvis_world"] = torch.zeros(1, 5, 3)
-        profile = {"shapes": torch.ones(16)}
-        result, report = nodes_body.FlowHMRToSMPLH.execute(motion, BODY, profile).args
+        result = truncation.apply_subject_profile_shapes(motion, {"shapes": torch.ones(16)})
         self.assertEqual(result["shapes"].shape, (1, 1, 16))
-        self.assertEqual(result["trans"].shape, (1, 5, 3))
-        self.assertIn("locked", report)
+        self.assertTrue(torch.equal(result["shapes"], torch.ones(1, 1, 16)))
+        self.assertNotIn("pelvis_world", result)
+        self.assertIn("pelvis_world", motion)
 
 
 if __name__ == "__main__":

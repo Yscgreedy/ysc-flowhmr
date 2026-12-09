@@ -7,14 +7,12 @@ import folder_paths
 from comfy_api.latest import io
 
 from ..flowhmr_core import export
-from ..flowhmr_core import tokens as token_files
 from . import _support
 
 CATEGORY = "YSC/FlowHMR/Export"
 
 Motion = io.Custom("FLOWHMR_MOTION")
 Body = io.Custom("FLOWHMR_BODY")
-Tensor = io.Custom("TENSOR")
 
 
 def _source(path, primary):
@@ -88,75 +86,6 @@ class FlowHMRExportNPZ(io.ComfyNode):
         if spans:
             report += " | spans " + " ".join(f"[{int(start)},{int(stop)})" for start, stop in spans)
         return io.NodeOutput(path, report)
-
-
-class FlowHMRExportTokens(io.ComfyNode):
-    """Write the SAM 3D tokens so a later graph can skip the perception pass.
-
-    The tokens are the whole of what the MMDiT conditions on: 3072 floats per
-    frame plus the hand boxes Hand Refine crops with.  On a 48 frame shot that
-    is 590 KB against 18.7 s of GPU work and 3.5 GB of weights.
-    """
-
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRExportTokens",
-            display_name="FlowHMR Export Tokens",
-            category=CATEGORY,
-            inputs=[
-                Tensor.Input("tokens"),
-                Tensor.Input("hand_boxes"),
-                io.String.Input("filename", default="tokens"),
-                io.Int.Input("index", default=0, min=0, max=63, step=1),
-                io.Float.Input("fps", default=30.0, min=0.0, max=240.0, step=0.01, optional=True,
-                               tooltip="Only recorded in the file: the tokens do not depend on the frame rate."),
-            ],
-            outputs=[
-                io.String.Output("path"),
-            ],
-            is_output_node=True,
-        )
-
-    @classmethod
-    def execute(cls, tokens, hand_boxes, filename, index, fps=30.0) -> io.NodeOutput:
-        path = _target(filename, token_files.CACHE_DIR, ".npz")
-        return io.NodeOutput(token_files.save(path, tokens, hand_boxes, fps=fps, index=int(index)))
-
-
-class FlowHMRLoadTokens(io.ComfyNode):
-    """The other half: tokens off disk, straight into Assemble FlowHMR Feature.
-
-    Both of SAM 3D Body Tokens' outputs come back, so the load node replaces
-    that one node in an existing graph and nothing downstream notices.
-    """
-
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRLoadTokens",
-            display_name="FlowHMR Load Tokens",
-            category=CATEGORY,
-            inputs=[
-                io.String.Input("filename", default="tokens.npz",
-                                tooltip="Absolute path, or a name looked up under input/, output/, or their flowhmr_tokens/ folder."),
-                io.Int.Input("index", default=0, min=0, max=63, step=1),
-            ],
-            outputs=[
-                Tensor.Output("tokens"),
-                Tensor.Output("hand_boxes"),
-                io.String.Output("report"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, filename, index) -> io.NodeOutput:
-        payload, info = token_files.read(_source(filename, token_files.CACHE_DIR), int(index))
-        report = (f"{info['file']} | {info['frames']} frames x {payload['tokens'].shape[-1]} | "
-                  f"hand_boxes {tuple(payload['hand_boxes'].shape)} | {info['fps']:g} fps | "
-                  f"source {info['source'] or 'unrecorded'} | created {info['created'] or 'unrecorded'} | "
-                  f"{info['size_kb']} KB | keys {', '.join(info['keys'])}")
-        return io.NodeOutput(payload["tokens"], payload["hand_boxes"], report)
 
 
 class FlowHMRExportJSON(io.ComfyNode):

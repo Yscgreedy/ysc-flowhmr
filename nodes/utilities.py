@@ -1,13 +1,10 @@
 """Inspection and small helpers."""
 
-import os
-
 import torch
 
 from comfy_api.latest import io
 
-from ..flowhmr_core import paths as core_paths, rig_names, sources
-from ..flowhmr_core.smpl import JOINT_NAMES
+from ..flowhmr_core import paths as core_paths, sources
 from ..version import __version__
 
 CATEGORY = "YSC/FlowHMR/Utils"
@@ -91,73 +88,3 @@ class FlowHMRFrameCount(io.ComfyNode):
                 report += (f": NOT 30 fps, the encode assumes 30 - retime the export or the clip will "
                            f"play {30.0 / rate:.2f}x off speed")
         return io.NodeOutput(frames, height, width, report)
-
-
-class FlowHMRSeed(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRSeed",
-            display_name="Seed",
-            category=CATEGORY,
-            inputs=[
-                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF),
-            ],
-            outputs=[
-                io.Int.Output("seed"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, seed) -> io.NodeOutput:
-        return io.NodeOutput(seed)
-
-
-class FlowHMRPathJoin(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRPathJoin",
-            display_name="Path Join",
-            category=CATEGORY,
-            inputs=[
-                io.String.Input("base", default=""),
-                io.String.Input("name", default="motion"),
-            ],
-            outputs=[
-                io.String.Output("path"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, base, name) -> io.NodeOutput:
-        return io.NodeOutput(os.path.join(base, name) if base.strip() else name)
-
-
-class FlowHMRRigBoneMap(io.ComfyNode):
-    """Print the smplh -> target bone name table for manual retargeting."""
-
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRRigBoneMap",
-            display_name="FlowHMR Rig Bone Map",
-            category=CATEGORY,
-            inputs=[
-                io.Combo.Input("rig", options=list(rig_names.PROFILES), default="mixamo"),
-                io.Boolean.Input("only_renamed", default=True),
-            ],
-            outputs=[
-                io.String.Output("mapping"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, rig, only_renamed) -> io.NodeOutput:
-        target = rig_names.bone_names(rig, JOINT_NAMES)
-        lines = [f"{rig}: {len(target)} bones"]
-        for source, name in zip(JOINT_NAMES, target):
-            if only_renamed and source == name:
-                continue
-            lines.append(f"{source:18s} -> {name}")
-        return io.NodeOutput("\n".join(lines))

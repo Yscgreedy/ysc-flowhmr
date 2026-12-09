@@ -3,7 +3,7 @@
 ![version](https://img.shields.io/badge/version-0.4.0-blue)
 ![license](https://img.shields.io/badge/license-Apache--2.0-brightgreen)
 ![python](https://img.shields.io/badge/python-3.10%2B-blue)
-![nodes](https://img.shields.io/badge/nodes-69-lightgrey)
+![nodes](https://img.shields.io/badge/nodes-58-lightgrey)
 [![ci](https://github.com/Yscgreedy/ysc-flowhmr/actions/workflows/ci.yml/badge.svg)](https://github.com/Yscgreedy/ysc-flowhmr/actions/workflows/ci.yml)
 
 FlowHMR 视频动捕搬进 ComfyUI：普通视频 → 3D 人体动作 → SMPL-H 参数 / 关节 / GLB。
@@ -17,7 +17,7 @@ FlowHMR 视频动捕搬进 ComfyUI：普通视频 → 3D 人体动作 → SMPL-H
 
 - [1 简介](#1-简介) — 1.1 安装
 - [2 前置条件](#2-前置条件) — 2.1 权重放哪 / 2.2 第三方源码树 / 2.3 Python 依赖
-- [3 节点（69 个，按类别）](#3-节点69-个按类别)
+- [3 节点（58 个，按类别）](#3-节点58-个按类别)
 - [4 用法](#4-用法) — 4.1 最短可用链路 / 4.2 人员跟踪 / 4.3 SAM 2.1 交叉遮挡 / 4.4 躯干优化 /
   4.5 手指精修 / 4.6 接触修正、贴地与度量 / 4.7 导出与骨骼名映射 / 4.8 离线迭代与 token 复用
 - [5 显存与运行效率](#5-显存与运行效率) — 5.1 显存策略 / 5.2 批处理边界 / 5.3 hand_stride / 5.4 16 帧全链路实测
@@ -175,7 +175,7 @@ Visualize = `visualize.py` 5 + `FlowHMRMaskOverlay` 1（6）。
 | --- | --- | --- |
 | YOLOX-L Loader `(YOLOXLoader)` | 载入 `yolox_l.pth` | `checkpoint` `device` `bn_mode` → `detector` |
 | Person Detections (All) `(FlowHMRPersonDetections)` | 每帧所有人框与分数，给跟踪器或 SAM 2.1 | `detector` `image` + 阈值 → `detections` `counts` |
-| Person Tracker (ByteTrack) `(FlowHMRPersonTracker)` | 跨帧关联锁定目标（支持 `center_tallest` / `smooth_kernel`） | `detections` `high_threshold` `low_threshold` `iou_threshold` `max_age` `select` `index`，可选 `smooth_kernel` `min_seen_ratio` → `boxes` `track_id` `report` |
+| Person Tracker (ByteTrack) `(FlowHMRPersonTracker)` | 跨帧关联锁定目标（支持 `center_tallest` / `smooth_kernel`） | `detections` `high_threshold` `low_threshold` `iou_threshold` `max_age` `select` `index`，可选 `smooth_kernel` → `boxes` `track_id` `report` |
 | Manual Person Box `(FlowHMRManualBoxes)` | 手写框，跳过检测器 | `frame_count` `x1` `y1` `x2` `y2` `width` `height` → `boxes` |
 | Person Box From Mask `(FlowHMRBoxFromMask)` | 由掩码 / 覆盖率通道推逐帧人框 | `mask` `threshold` `padding` → `boxes` |
 | SAM 2.1 Loader `(SAM2Loader)` | 载入 `sam2.1_hiera_small.pt` | `checkpoint` `device` → `sam2` `report` |
@@ -198,7 +198,7 @@ Visualize = `visualize.py` 5 + `FlowHMRMaskOverlay` 1（6）。
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
 | FlowHMR Motion Sampler `(FlowHMRMotionSampler)` | MMDiT 采样，出 latent | `model` `feature` `steps` `solver` `cfg_scale` `seed`，可选 `batch_seeds` `device` `offload_after` → `latent` `frames` |
-| FlowHMR Inpaint Sampler (Truncation L2) `(FlowHMRInpaintSampler)` | 带可见性与地面先验的引导采样（修复出画截断） | `model` `feature` `visibility` `body` `steps` `solver` `cfg_scale` `seed`，可选 `subject_profile` `device` `offload_after` → `latent` `frames` `report` |
+| FlowHMR Inpaint Sampler (Truncation L2) `(FlowHMRInpaintSampler)` | 带可见性与地面先验的引导采样（修复出画截断） | `model` `feature` `reference_latent` `visibility` `steps` `cfg_scale` `offscreen_cfg_scale` `seed` `num_candidates` `solver` `intent` `guidance_scale` `spine_soft_weight`，可选 `subject_profile` `use_floor_ref` `use_lower_prior` → `latent` `report` |
 | FlowHMR Decode Latent `(FlowHMRMotionDecode)` | 491 维解码成 SMPL-H 参数（`trans` 在这一步才生成） | `model` `latent` `body` → `motion` `summary` |
 | FlowHMR Torso Optimize `(FlowHMRTorsoOptimize)` | 用 base 的躯干旋转 + 腿 IK 保住标准脚踝 | `motion` `base_motion` `body` → `motion` `report` |
 | FlowHMR Hand Refine (HaMeR) `(FlowHMRHandRefine)` | 用 HaMeR 覆盖 30 个手指关节的局部旋转 | `motion` `image` `hand_boxes` `hamer_source` `checkpoint` `stride` `batch_size` `device` → `motion` `report` |
@@ -216,7 +216,7 @@ Visualize = `visualize.py` 5 + `FlowHMRMaskOverlay` 1（6）。
 
 | 节点 | 作用 | 输入 → 输出 |
 | --- | --- | --- |
-| Motion Postprocess Pipeline `(FlowHMRPostprocess)` | 一站式默认后处理链：羽化滤波 → 脚部接触 IK → 脚掌贴平 → 手指限幅 → 地面轨对齐（单节点替代 5 个串联） | `motion` `body`，可选 `filter_sigma_seconds` `contact_ik` `contact_adv` `sole_level` `finger_limits` `floor_mode` `target_height` `camera` `visibility` → `motion` `report` |
+| Motion Postprocess Pipeline `(FlowHMRPostprocess)` | 一站式默认后处理链：高斯滤波（不锁接触，交由后续 IK 重解踩地） → 脚部接触 IK → 脚掌贴平 → 手指限幅 → 地面轨对齐（单节点替代 5 个串联） | `motion` `body`，可选 `filter_sigma_seconds` `contact_ik` `contact_adv` `sole_level` `finger_limits` `floor_mode` `target_height` `camera` `visibility` → `motion` `report` |
 | Motion Filter `(FlowHMRMotionFilter)` | 时间域平滑；`protect_contact` 用平滑羽化权重保护踩地下体链 | `motion` `sigma_seconds`，可选 `finger_sigma_seconds` `protect_contact` `contact_threshold` `body` → `motion` `report` |
 | Motion Finger Limits `(FlowHMRFingerLimits)` | 手指总旋转角上限 | `motion` `strength` → `motion` |
 | Motion Floor Align `(FlowHMRFloorAlign)` | 贴地：`median` / `min` / `series`（`series` 按平滑地面轨对齐，保留腾空高度） | `motion` `body` `target_height` `samples`，可选 `mode` → `motion` `shift` `report` |

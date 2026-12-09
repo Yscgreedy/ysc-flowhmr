@@ -113,6 +113,18 @@ class DeviceBoundaryTest(unittest.TestCase):
                     self.assertEqual(aligned["trans"].device.type, motion_device,
                                      "the shift is applied where the motion lives")
 
+    def test_postprocess_pipeline_runs_whichever_device_the_body_was_loaded_on(self):
+        for body_device in DEVICES:
+            body = BODY.to(body_device)
+            for motion_device in DEVICES:
+                with self.subTest(body=body_device, motion=motion_device):
+                    result, report = postprocess.FlowHMRPostprocess.execute(
+                        _motion(motion_device), body).args
+                    self.assertIn("sole level |", report)
+                    self.assertIn("floor align |", report)
+                    self.assertEqual(result["trans"].device.type, motion_device,
+                                     "the pipeline keeps the motion on its input device")
+
 
 if __name__ == "__main__":
     unittest.main()

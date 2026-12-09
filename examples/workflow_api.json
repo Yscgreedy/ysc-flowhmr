@@ -28,10 +28,6 @@
     "class_type": "LoadImage",
     "inputs": {"image": "example.png", "upload": "image"}
   },
-  "6": {
-    "class_type": "FlowHMRFrameCount",
-    "inputs": {"image": ["5", 0]}
-  },
   "7": {
     "class_type": "FlowHMRPersonDetections",
     "inputs": {

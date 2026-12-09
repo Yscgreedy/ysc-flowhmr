@@ -588,6 +588,8 @@ class FlowHMRStaticCameraCheck(io.ComfyNode):
                       f"(limit {threshold_pct:.1f}% of {min(height, width)}px), "
                       f"{shift['fraction_moving'] * 100:.0f}% of frames moving: "
                       f"{'static' if shift['is_static'] else 'moving'}")
+        if shift["has_cut"]:
+            report += f" | scene cut at frames {shift['cut_frames']}"
         return io.NodeOutput(shift["is_static"], float(shift["p95_px"]), report)
 
 

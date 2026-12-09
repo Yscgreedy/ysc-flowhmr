@@ -1463,11 +1463,13 @@
   "output_node": false,
   "return_types": [
    "FLOWHMR_BOXES",
-   "STRING"
+   "STRING",
+   "MASK"
   ],
   "return_names": [
    "boxes",
-   "report"
+   "report",
+   "mask"
   ],
   "input_order": [
    [
@@ -1499,17 +1501,17 @@
      "tooltip": "Tracked boxes for this person; unioned into reliable frames."
     }
    ],
-   "allow_virtual": [
-    "BOOLEAN",
-    {
-     "default": true,
-     "tooltip": "When a frame touches the image edge, emit an unclamped virtual full-body crop instead of a tight half-body crop. Off restores the historical policy exactly."
-    }
-   ],
    "subject_profile": [
     "FLOWHMR_SUBJECT_PROFILE",
     {
      "tooltip": "Cross-shot subject proportions. A truncated frame is scaled from them instead of waiting for a full-body frame that never comes."
+    }
+   ],
+   "allow_virtual": [
+    "BOOLEAN",
+    {
+     "tooltip": "When a frame touches the image edge, emit an unclamped virtual full-body crop instead of a tight half-body crop. Off restores the historical policy exactly.",
+     "default": true
     }
    ]
   },

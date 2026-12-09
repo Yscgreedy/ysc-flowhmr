@@ -6,7 +6,7 @@ import torch
 
 from comfy_api.latest import io
 
-from ..flowhmr_core import geocalib_adapter, kinematics, metrics, motionops, paths as core_paths, seam, sources
+from ..flowhmr_core import contact, geocalib_adapter, kinematics, metrics, motionops, paths as core_paths, seam, sources
 from . import _cache, _support
 
 CATEGORY = "YSC/FlowHMR/Postprocess"
@@ -68,17 +68,42 @@ def _slice(motion, start, stop):
     return out
 
 
+def _feather_keep(held, fade_frames):
+    """(B, T) protect weight: 0 on a held frame, ramping to 1 over the fade.
+
+    `held` is True where the foot is down.  Switching the filter on in one frame
+    is a jolt of its own, so the frames after a plant hand the joint over through
+    a smoothstep instead: distance 1 is the first free frame, and the weight
+    reaches 1 once the fade is spent.
+    """
+    held = held.bool()
+    keep = torch.ones(held.shape, dtype=torch.float32, device=held.device)
+    frames = held.shape[1]
+    index = torch.arange(frames, device=held.device)
+    for item in range(held.shape[0]):
+        planted = torch.nonzero(held[item], as_tuple=False).flatten()
+        if planted.numel() == 0:
+            continue
+        distance = (index[:, None] - planted[None, :]).abs().amin(dim=1)
+        phase = (distance.to(torch.float32) / (int(fade_frames) + 1.0)).clamp(0.0, 1.0)
+        keep[item] = phase * phase * (3.0 - 2.0 * phase)
+    return keep.masked_fill(held, 0.0)
+
+
 def _contact_keep(motion, body, protect_contact, threshold):
     """Per joint, per frame: 1 smooths normally, 0 holds the pose exactly.
 
     A frame level mask cannot work on a walk: one foot is down on almost every
     frame, so protecting whole frames protects the whole clip.  What has to stay
     still is the lower body of the planted side - its leg chain and the root that
-    carries it - while the upper body and the swing leg are free to smooth.
+    carries it - while the upper body and the swing leg are free to smooth.  Each
+    plant is handed over through a feather rather than switched off in one frame,
+    so the hold itself does not put a step into the clip.
 
     The predicted contact channels saturate (this clip averages 0.76, peaks above
-    1), so a body model decides with the same geometric gates Motion Metrics
-    reads; without one, a frame is held when any channel is above the threshold.
+    1), so a body model decides on the contact geometry and prunes the segments
+    the channels cannot back up; without one, a frame is held when any channel is
+    above the threshold.
     """
     if not protect_contact:
         return None, "protection off, every frame is smoothed"
@@ -86,21 +111,25 @@ def _contact_keep(motion, body, protect_contact, threshold):
     if contacts is None:
         return None, "no foot_contacts on the motion, every frame is smoothed"
     shape = motion["rot6d"].shape[:3]
+    fps = float(motion.get("fps", 30.0))
+    fade_frames = max(1, round(0.10 * fps))
     keep = torch.ones(shape, dtype=torch.float32)
     if body is not None:
         body = body.to(motion["rot6d"].device)
         with torch.inference_mode():
             joints = body.joints(motion["rot6d"], motion["shapes"], motion.get("trans"))
-            planted = metrics.contact_mask(joints, contacts, float(threshold))
-        stance = planted.reshape(shape[0], shape[1], 2, 2).any(dim=-1).float()
+            floor = contact.floor_series(joints, None, fps)
+            prob, planted = contact.contact_probability(joints, contacts, fps, floor)
+            planted = contact.prune_segments(planted, prob, float(threshold))
+        stance = planted.reshape(shape[0], shape[1], 2, 2).any(dim=-1)
         for foot, chain in enumerate(kinematics.LEGS):
-            keep[..., list(chain)] *= (1.0 - stance[..., foot])[..., None]
-        keep[..., 0] = 1.0 - stance.any(dim=-1).float()
-        source = "geometric contact mask"
+            keep[..., list(chain)] = _feather_keep(stance[..., foot], fade_frames)[..., None]
+        keep[..., 0] = _feather_keep(stance.any(dim=-1), fade_frames)
+        source = "feathered contact mask"
     else:
         held = contacts.amax(dim=-1) > float(threshold)
-        keep[:] = (~held)[..., None].float()
-        source = "contact channel (saturated clips hold everything: wire body)"
+        keep[:] = _feather_keep(held, fade_frames)[..., None]
+        source = "contact channels (saturated clips hold everything: wire body)"
     if bool(keep.all()):
         return None, f"nothing below contact {float(threshold):g}, every frame is smoothed"
     held = (keep < 0.5).float().sum(dim=-1)

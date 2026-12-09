@@ -64,16 +64,14 @@ def _filter_quats(quat, sigma_frames, radius, keep=None):
     signs = np.where(np.sum(quat[:, 1:] * quat[:, :-1], axis=-1, keepdims=True) < 0, -1.0, 1.0)
     aligned = quat.copy()
     aligned[:, 1:] *= np.cumprod(signs, axis=1)
+    smoothed = gaussian_filter1d(aligned, sigma_frames, axis=1, mode="nearest", radius=radius)
     if keep is None:
-        return gaussian_filter1d(aligned, sigma_frames, axis=1, mode="nearest", radius=radius)
-    # Weighted average: a joint that does not move on a frame neither contributes
-    # to nor receives from its neighbours, so a planted leg survives untouched.
-    weight = np.asarray(keep, dtype=np.float64)
+        return smoothed
+    # Weight 0 holds the joint exactly, 1 takes the smoothed pose, and the frames
+    # between blend the two, so a protected boundary is a ramp and not a step.
+    weight = np.clip(np.asarray(keep, dtype=np.float64), 0.0, 1.0)
     weight = weight.reshape(weight.shape + (1,) * (aligned.ndim - weight.ndim))
-    averaged = gaussian_filter1d(aligned * weight, sigma_frames, axis=1, mode="nearest", radius=radius)
-    averaged = averaged / np.maximum(
-        gaussian_filter1d(weight, sigma_frames, axis=1, mode="nearest", radius=radius), 1e-8)
-    return np.where(weight > 0, averaged, aligned)
+    return weight * smoothed + (1.0 - weight) * aligned
 
 
 def _sigma_radius(sigma_frames, frames):
@@ -100,9 +98,11 @@ def smooth_motion(motion, sigma_frames, finger_sigma_frames=None, keep=None):
     the fingers untouched.
 
     `keep` is a (batch, frames, joints) weight: 1 smooths a joint normally, 0
-    returns it untouched.  Holding the lower body of a planted foot - and the
-    root with it, whose weight also drives the translation - is what stops a
-    longer sigma from turning the plants into a slide.
+    returns it exactly as it was, and anything between blends the two.  Holding
+    the lower body of a planted foot - and the root with it, whose weight also
+    drives the translation - is what stops a longer sigma from turning the
+    plants into a slide; a weight that ramps in and out keeps the handover from
+    being a step of its own.
     """
     body_sigma = float(sigma_frames)
     if not math.isfinite(body_sigma) or body_sigma < 0:
@@ -142,17 +142,13 @@ def smooth_motion(motion, sigma_frames, finger_sigma_frames=None, keep=None):
     translation = motion.get("trans")
     if translation is not None and translation.shape[1] > 1 and body_radius > 0:
         values = translation.detach().float().cpu().numpy()
-        if keep is None:
-            smoothed = gaussian_filter1d(values, body_sigma, axis=1, mode="nearest", radius=body_radius)
-        else:
-            # The root's own weight drives the translation: holding it on a
-            # planted frame is what keeps the foot from sliding under a body the
-            # filter moved on its own.
-            root = keep[:, :, 0].astype(np.float64)[:, :, None]
-            smoothed = gaussian_filter1d(values * root, body_sigma, axis=1, mode="nearest",
-                                         radius=body_radius) / np.maximum(
-                gaussian_filter1d(root, body_sigma, axis=1, mode="nearest", radius=body_radius), 1e-8)
-            smoothed = np.where(root > 0, smoothed, values)
+        smoothed = gaussian_filter1d(values, body_sigma, axis=1, mode="nearest", radius=body_radius)
+        if keep is not None:
+            # The root's own weight drives the translation: a weight of 0 holds
+            # the frame's translation exactly, which is what keeps the foot from
+            # sliding under a body the filter moved on its own.
+            root = np.clip(keep[:, :, 0], 0.0, 1.0)[:, :, None]
+            smoothed = root * smoothed + (1.0 - root) * values
         result["trans"] = torch.as_tensor(smoothed, dtype=translation.dtype, device=translation.device)
     for key in DERIVED_KEYS:
         result.pop(key, None)

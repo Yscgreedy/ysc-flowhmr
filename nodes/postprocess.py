@@ -6,7 +6,8 @@ import torch
 
 from comfy_api.latest import io
 
-from ..flowhmr_core import contact, geocalib_adapter, kinematics, metrics, motionops, paths as core_paths, seam, sources
+from ..flowhmr_core import contact, geocalib_adapter, kinematics, motionops, paths as core_paths, seam, sole, sources
+from ..flowhmr_core.contact_adv import MODES, apply_contact_adv, format_report
 from . import _cache, _support
 
 CATEGORY = "YSC/FlowHMR/Postprocess"
@@ -56,16 +57,6 @@ def _covered_span(motion):
         return None
     spans = _segment_bounds(motion)
     return spans[0][0], spans[-1][1]
-
-
-def _slice(motion, start, stop):
-    """One span of a motion, with every channel that runs on the frame axis sliced with it."""
-    frames = int(motion["rot6d"].shape[1])
-    out = dict(motion)
-    for key, value in motion.items():
-        if torch.is_tensor(value) and value.dim() >= 2 and value.shape[1] == frames:
-            out[key] = value[:, start:stop]
-    return out
 
 
 def _feather_keep(held, fade_frames):
@@ -137,6 +128,82 @@ def _contact_keep(motion, body, protect_contact, threshold):
     touched = int((held > 0).any(dim=0).sum())
     return keep, (f"held {average:.0f}/{shape[2]} joints on average, "
                   f"{touched}/{shape[1]} frames touched ({source})")
+
+
+class FlowHMRPostprocess(io.ComfyNode):
+    """The whole cleanup chain, in the order that makes it hold.
+
+    Filter first, with nothing protected: the plants are solved again right after
+    it, so holding them here would only carry the shake into the IK's targets.
+    Foot Contact IK then writes the ground track that Sole Level levels against and
+    Floor Align lands on y=0; fingers go anywhere before the floor, since they
+    never touch the root.  Every stage is the call its own node makes, and those
+    nodes stay for a clip that needs one pass on its own.
+    """
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="FlowHMRPostprocess",
+            display_name="Motion Postprocess Pipeline",
+            category=CATEGORY,
+            inputs=[
+                Motion.Input("motion", tooltip="Decoded motion from FlowHMR Decode Latent (or Load Motion NPZ); every pass in the chain reads its rot6d, shapes and trans."),
+                Body.Input("body", tooltip="SMPL-H body of that motion: the IK, the sole probes and the floor all measure against it."),
+                io.Float.Input("filter_sigma_seconds", default=0.12, min=0.0, max=2.0, step=0.01,
+                               optional=True,
+                               tooltip="Gaussian sigma in seconds for the clip, fingers included. 0 skips the filter pass."),
+                io.Boolean.Input("contact_ik", default=True, optional=True,
+                                 tooltip="Plan the plants, deskate the root, solve the legs. Off leaves the root track as decoded."),
+                io.Combo.Input("contact_adv", options=list(MODES), default="off", optional=True,
+                               tooltip="The second half of the IK pass, one level at a time. off is the pass on its own, bit for bit."),
+                io.Boolean.Input("sole_level", default=True, optional=True,
+                                 tooltip="Turn the planted soles onto the ground plane the IK wrote."),
+                io.Boolean.Input("finger_limits", default=True, optional=True,
+                                 tooltip="Cap finger joints at their anatomical maxima, for the single-frame flips the decoder emits."),
+                io.Combo.Input("floor_mode", options=["series", "min", "median", "off"], default="series",
+                               optional=True,
+                               tooltip="series lands every frame on the IK's own ground track; min and median shift the clip by one constant; off skips the floor pass."),
+                io.Float.Input("target_height", default=0.0, min=-10.0, max=10.0, step=0.01, optional=True,
+                               tooltip="Where the floor should land, in metres."),
+                io.Custom("FLOWHMR_CAMERA").Input("camera", optional=True,
+                                                  tooltip="Optional camera carrying GeoCalib gravity_R: a tilted shot is levelled before the floor."),
+                io.Custom("FLOWHMR_VISIBILITY").Input("visibility", optional=True,
+                                                      tooltip="Part visibility. A foot below the in-frame gate is not planted; unwired, the motion's own visibility key is read."),
+            ],
+            outputs=[
+                Motion.Output("motion"),
+                io.String.Output("report"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, motion, body, filter_sigma_seconds=0.12, contact_ik=True, contact_adv="off",
+                sole_level=True, finger_limits=True, floor_mode="series", target_height=0.0,
+                camera=None, visibility=None) -> io.NodeOutput:
+        lines = []
+        if filter_sigma_seconds > 0:
+            motion, line = FlowHMRMotionFilter.execute(
+                motion, filter_sigma_seconds, finger_sigma_seconds=-1.0, protect_contact=False,
+                body=body).args
+            lines.append(line)
+        if contact_ik:
+            motion, values = apply_contact_adv(motion, body, contact_adv, visibility=visibility)
+            lines.append(format_report(values))
+        if sole_level:
+            motion, values = sole.level_soles(motion, body, visibility=visibility)
+            lines.append("sole level | " + sole.report(values))
+        if finger_limits:
+            motion = motionops.clamp_finger_limits(motion, 1.0)
+            lines.append("finger limits | strength 1")
+        if floor_mode != "off":
+            # The chain samples the floor the way its own node does by default.
+            motion, _, line = FlowHMRFloorAlign.execute(
+                motion, body, target_height, samples=24, mode=floor_mode, camera=camera).args
+            lines.append(line)
+        if not lines:
+            lines.append("every pass is off, the motion is returned untouched")
+        return io.NodeOutput(motion, "\n".join(lines))
 
 
 class FlowHMRMotionFilter(io.ComfyNode):
@@ -303,34 +370,6 @@ class FlowHMRGravityAlign(io.ComfyNode):
         report = (f"gravity align | geocalib ({gravity['samples']} frames) | "
                   f"roll {gravity['roll_deg']:+.2f} deg, pitch {gravity['pitch_deg']:+.2f} deg")
         return io.NodeOutput(aligned, report)
-
-
-class FlowHMRFootLock(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRFootLock",
-            display_name="Motion Foot Lock",
-            category=CATEGORY,
-            inputs=[
-                Motion.Input("motion"),
-                Body.Input("body"),
-                io.Float.Input("threshold", default=0.5, min=0.0, max=2.0, step=0.01,
-                               tooltip="Contact probability above which a frame counts as planted; FlowHMR contacts average about 0.76."),
-                io.Float.Input("strength", default=0.6, min=0.0, max=1.0, step=0.05,
-                               tooltip="How hard planted frames hold the root height. 1.0 freezes it completely."),
-            ],
-            outputs=[
-                Motion.Output("motion"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, motion, body, threshold, strength) -> io.NodeOutput:
-        body = body.to(motion["rot6d"].device)
-        with torch.inference_mode():
-            joints = body.joints(motion["rot6d"], motion["shapes"], motion.get("trans"))
-        return io.NodeOutput(motionops.foot_lock(motion, joints, threshold, strength))
 
 
 class FlowHMRFingerLimits(io.ComfyNode):
@@ -584,73 +623,6 @@ class FlowHMRMotionConcat(io.ComfyNode):
         result["segment_index"] = len(spans) - 1
         result["take_id"] = int(take_id) if int(take_id) >= 0 else int(motion_a.get("take_id", 0))
         return io.NodeOutput(result)
-
-
-class FlowHMRMotionSegments(io.ComfyNode):
-    """One metrics row per segment, and one for the clip they came from.
-
-    Motion Concat records where each take sits in the joined timeline; this node
-    measures every span, then the whole clip, through
-    flowhmr_core.metrics.summarize - the same numbers Motion Metrics prints, so
-    "the seam costs 40% more slip than the segments around it" stops being an
-    impression.  Report only: it adds no field to the motion and moves no number
-    in it.
-
-    slip and jitter read the same on every row because neither depends on where
-    the ground is.  penetration does: summarize derives a row's plane from that
-    row's own frames, so the all row sits on the clip's plane and a segment row
-    on the segment's.
-    """
-
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRMotionSegments",
-            display_name="Motion Segment Table",
-            category=CATEGORY,
-            inputs=[
-                Motion.Input("motion"),
-                Body.Input("body", tooltip="Body model the rows are measured with: summarize skins every frame of every row."),
-            ],
-            outputs=[
-                io.String.Output("report"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, motion, body) -> io.NodeOutput:
-        # SMPLHBodyLoader(device="cpu") under a cuda decode is a combination the
-        # loader offers, and summarize adds what it is handed without moving any
-        # of it; nodes/body.py has carried the same statement all along.
-        body = body.to(motion["rot6d"].device)
-        fps = float(motion.get("fps", 30.0))
-        frames = int(motion["rot6d"].shape[1])
-        recorded = motion.get("segment_bounds")
-        spans = _segment_bounds(motion)
-        origin = spans[0][0]
-        lines = [
-            f"seam table | take {int(motion.get('take_id', 0))} | {len(spans)} segment(s), "
-            f"{frames} frames, {frames / fps:.3f} s @ {fps:g} fps | spans "
-            + " ".join(f"[{start},{stop})" for start, stop in spans),
-            "  segment   frames   slip p95      jitter   span",
-        ]
-        marker = "in-segment" if recorded else "whole clip, nothing recorded"
-        for index, (start, stop) in enumerate(spans):
-            values, _ = metrics.summarize(_slice(motion, start - origin, stop - origin), body, fps)
-            lines.append(_segment_row(str(index), values, marker))
-        if recorded:
-            values, _ = metrics.summarize(motion, body, fps)
-            across = "whole clip" if len(spans) < 2 else f"across {len(spans) - 1} seam(s)"
-            lines.append(_segment_row("all", values, across))
-        else:
-            lines.append("  no segment_bounds on this motion: Motion Concat records them, "
-                         "nothing has been cut up yet")
-        return io.NodeOutput("\n".join(lines))
-
-
-def _segment_row(label, values, span):
-    return (f"  {label:<9} {values['frames']:>6}   {values['slip_p95_cm']:>8.3f} cm "
-            f"{values['jitter']:>10.5f}   {span}")
 
 
 def _join_pair(motion_a, motion_b, blend_frames, align_root, segment_policy, seam_blend, second_name):

@@ -34,6 +34,7 @@ MOTION_KEYS = {
     "trans": "optional",
     "fps": "optional",
     "ground": "optional",
+    "visibility": "optional",
     "body_reference": "optional",
     "take_id": "optional",
     "segment_index": "optional",

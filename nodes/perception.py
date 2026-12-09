@@ -308,6 +308,26 @@ def _worker_problem(stage, error):
     print(f"  [worker] {stage}: running in this process instead: {error}")
 
 
+def _boxes_for_sam3d(boxes, width, height):
+    """Convert boxes, leaving virtual full-body crops outside the frame intact.
+
+    Normalised and in-bounds pixel boxes keep the historical clamped conversion
+    bit for bit.  A box that already leaves the frame is a virtual crop from
+    `body_boxes.extrapolate_virtual_boxes` (for example ``y2 > height`` for legs
+    below a waist-up shot), and clamping it would undo the extrapolation.
+    """
+    raw = torch.as_tensor(boxes, dtype=torch.float32).reshape(-1, 4)
+    if raw.numel() == 0:
+        return _support.boxes_to_xyxy(raw, width, height)
+    converted = _support.boxes_to_xyxy(raw, width, height, clamp=False)
+    if float(raw.max()) <= 1.5:
+        outside = bool(((raw < -0.01) | (raw > 1.01)).any())
+    else:
+        outside = bool(((converted[:, 0] < 0.0) | (converted[:, 1] < 0.0)
+                        | (converted[:, 2] > width) | (converted[:, 3] > height)).any())
+    return _support.boxes_to_xyxy(raw, width, height, clamp=not outside)
+
+
 def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offload_after=False):
     """S3 seam: the token pass runs in the worker child, or here when it cannot.
 
@@ -364,7 +384,7 @@ class SAM3DFeatureExtract(io.ComfyNode):
     def execute(cls, sam3d, image, boxes, hand_stride, intrinsics=None, offload_after=False) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
-        boxes = _support.boxes_to_xyxy(boxes, width, height).numpy()
+        boxes = _boxes_for_sam3d(boxes, width, height).numpy()
         camera = _camera_array(image, intrinsics, len(frames))
         pbar = _support.Progress(len(frames))
         try:
@@ -422,7 +442,7 @@ class FlowHMRTokenCache(io.ComfyNode):
     def execute(cls, image, boxes, hand_stride, cache_key, sam3d=None, intrinsics=None, offload_after=False) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
-        box_array = _support.boxes_to_xyxy(boxes, width, height).numpy()
+        box_array = _boxes_for_sam3d(boxes, width, height).numpy()
         camera = _camera_array(image, intrinsics, len(frames))
         names = token_files.keys(frames, box_array, camera, _checkpoint(sam3d), hand_stride, cache_key)
         path = os.path.join(folder_paths.get_output_directory(), token_files.CACHE_DIR, f"{names['key']}.npz")

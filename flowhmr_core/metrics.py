@@ -13,6 +13,8 @@ import cv2
 import numpy as np
 import torch
 
+from .truncation import foot_visibility, overall_visibility, parts_to_joints_52
+
 # foot_contacts order is left ankle / left toe / right ankle / right toe.
 FOOT_POINTS = (7, 10, 8, 11)
 SHOULDER_JOINTS = (16, 17)
@@ -196,7 +198,7 @@ def penetration(body, motion, floor=None):
     }
 
 
-def smoothness(joints, fps):
+def smoothness(joints, fps, weights=None):
     """Pose roughness per frame, in metric units of the finite differences.
 
     jitter is the third difference in m/s^3, accel_mean the second in m/s^2, and
@@ -211,21 +213,52 @@ def smoothness(joints, fps):
     jitter is the bare third difference: it is not the /10-scaled
     evaluation/metrics.compute_jitter of the upstream code, and the two numbers
     are no longer the same quantity (docs/metrics.md section 4).
+
+    ``weights`` is an optional (B, T, 52) in [0, 1] joint mask.  It reweights the
+    per-joint norms so a shot's in-frame half can be measured without the
+    invisible joints pulling the mean; without it the arithmetic is the
+    historical one, bit for bit.
     """
     pose = joints.double()
     values = {"jitter": 0.0, "accel_mean": 0.0, "root_accel": 0.0, "finger_jitter": 0.0}
+    if weights is None:
+        if pose.shape[1] >= 3:
+            second = pose[:, 2:] - 2 * pose[:, 1:-1] + pose[:, :-2]
+            values["accel_mean"] = round(
+                float(second[:, :, :BODY_JOINTS].norm(dim=-1).mean()) * float(fps) ** 2, 6)
+            values["root_accel"] = round(
+                float(second[:, :, 0].norm(dim=-1).mean()) * float(fps) ** 2, 6)
+        if pose.shape[1] >= 4:
+            third = pose[:, 3:] - 3 * pose[:, 2:-1] + 3 * pose[:, 1:-2] - pose[:, :-3]
+            values["jitter"] = round(
+                float(third[:, :, :BODY_JOINTS].norm(dim=-1).mean()) * float(fps) ** 3, 6)
+            values["finger_jitter"] = round(
+                float(third[:, :, BODY_JOINTS:].norm(dim=-1).mean()) * float(fps) ** 3, 6)
+        return values
+    weights = torch.as_tensor(weights, dtype=torch.float64, device=joints.device)
+    if weights.dim() == 2:
+        weights = weights[None]
+    if weights.shape[0] == 1 and pose.shape[0] > 1:
+        weights = weights.expand(pose.shape[0], -1, -1)
+
+    def weighted(norm, mask):
+        total = mask.sum()
+        if float(total) <= 0.0:
+            return 0.0
+        return float((norm * mask).sum() / total)
+
     if pose.shape[1] >= 3:
         second = pose[:, 2:] - 2 * pose[:, 1:-1] + pose[:, :-2]
-        values["accel_mean"] = round(
-            float(second[:, :, :BODY_JOINTS].norm(dim=-1).mean()) * float(fps) ** 2, 6)
-        values["root_accel"] = round(
-            float(second[:, :, 0].norm(dim=-1).mean()) * float(fps) ** 2, 6)
+        body = second[:, :, :BODY_JOINTS].norm(dim=-1)
+        values["accel_mean"] = round(weighted(body, weights[:, 2:, :BODY_JOINTS]) * float(fps) ** 2, 6)
+        values["root_accel"] = round(weighted(second[:, :, 0].norm(dim=-1),
+                                               weights[:, 2:, 0]) * float(fps) ** 2, 6)
     if pose.shape[1] >= 4:
         third = pose[:, 3:] - 3 * pose[:, 2:-1] + 3 * pose[:, 1:-2] - pose[:, :-3]
-        values["jitter"] = round(
-            float(third[:, :, :BODY_JOINTS].norm(dim=-1).mean()) * float(fps) ** 3, 6)
-        values["finger_jitter"] = round(
-            float(third[:, :, BODY_JOINTS:].norm(dim=-1).mean()) * float(fps) ** 3, 6)
+        values["jitter"] = round(weighted(third[:, :, :BODY_JOINTS].norm(dim=-1),
+                                           weights[:, 3:, :BODY_JOINTS]) * float(fps) ** 3, 6)
+        values["finger_jitter"] = round(weighted(third[:, :, BODY_JOINTS:].norm(dim=-1),
+                                                  weights[:, 3:, BODY_JOINTS:]) * float(fps) ** 3, 6)
     return values
 
 
@@ -247,7 +280,8 @@ def body_tilt(joints):
     }
 
 
-def summarize(motion, body, fps=30.0, floor=None, reference=None):
+def summarize(motion, body, fps=30.0, floor=None, reference=None, *, joint_weights=None,
+              contact_visibility=None):
     """Return (metrics, report) for one motion, optionally against a reference.
 
     Every reported number is calibrated to a phase 1 change: slip and
@@ -256,14 +290,23 @@ def summarize(motion, body, fps=30.0, floor=None, reference=None):
     and hurts another is visible instead of averaged away.  floor=None measures
     against the clip's own support plane; the report always prints which plane it
     used.  A row nobody measured is NaN, and its delta prints "-".
+
+    ``joint_weights`` and ``contact_visibility`` are the in-frame split used by
+    :func:`summarize_with_visibility`; both default to None, which is the exact
+    historical arithmetic and the exact historical key set.
     """
     fps = float(fps)
     rot6d = motion["rot6d"]
     joints = body.joints(rot6d, motion["shapes"], motion.get("trans"))
     contact = contact_mask(joints, motion.get("foot_contacts"), fps=fps)
+    if contact_visibility is not None:
+        v_foot = foot_visibility(contact_visibility, contact.shape[0], contact.shape[1],
+                                 contact.device, torch.float32)
+        if v_foot is not None:
+            contact = contact & (v_foot > 0.05).repeat_interleave(2, dim=-1)
     slip = slip_cm(joints, contact, fps)
     depth = penetration(body, motion, floor)
-    rough = smoothness(joints, fps)
+    rough = smoothness(joints, fps, joint_weights)
     tilt = body_tilt(joints)
 
     if floor is None:
@@ -313,8 +356,34 @@ def summarize(motion, body, fps=30.0, floor=None, reference=None):
     return metrics, _report(metrics)
 
 
+def summarize_with_visibility(motion, body, visibility, fps=30.0, floor=None):
+    """Split the joint metrics into full-body and in-frame readings.
+
+    ``full_body`` is :func:`summarize` exactly as every existing caller reads
+    it.  ``in_frame`` re-runs the same measurement with the per-joint visibility
+    from :mod:`flowhmr_core.truncation` as a weight on smoothness and on the
+    contact mask, plus ``visible_ratio``: the mean joint weight over the clip.
+    That is the number a truncated shot should be judged by, while the
+    full-body row stays comparable with every earlier report.
+    """
+    full_body, _ = summarize(motion, body, fps, floor)
+    frames = int(motion["rot6d"].shape[1])
+    batch = int(motion["rot6d"].shape[0])
+    joints = parts_to_joints_52(visibility)
+    weights = torch.from_numpy(joints).to(dtype=torch.float32)
+    if weights.shape[0] != frames:
+        index = np.linspace(0, weights.shape[0] - 1, frames).round().astype(int)
+        weights = weights[index]
+    weights = weights[None].expand(batch, -1, -1)
+    in_frame, _ = summarize(motion, body, fps, floor, joint_weights=weights,
+                            contact_visibility=visibility)
+    in_frame["visible_ratio"] = round(float(weights.mean()), 4)
+    return {"full_body": full_body, "in_frame": in_frame}
+
+
 def reprojection(body, motion, intrinsic=None, rotation=None, masks=None, boxes=None,
-                 reference_height=REFERENCE_HEIGHT_M, max_frames=None, raster_scale=1.0):
+                 reference_height=REFERENCE_HEIGHT_M, max_frames=None, raster_scale=1.0,
+                 visibility=None, subject_profile=None):
     """Silhouette overlap of the skinned mesh against the source frames.
 
     `masks` are the per-frame person masks (frames, H, W); without them the
@@ -326,7 +395,17 @@ def reprojection(body, motion, intrinsic=None, rotation=None, masks=None, boxes=
     Translating the silhouette to the mask costs nothing that is being measured;
     scaling it to fit would cancel the size itself, so the depth comes from the
     reference height and only its position is aligned.
+
+    ``subject_profile`` may supply ``proportions["height_m"]`` as that reference,
+    which is the body this shot actually measured.  ``visibility`` adds
+    ``in_frame_iou`` / ``in_frame_frames``: the same overlap restricted to the
+    frames the whole body is in the image.  Without ``visibility`` no extra key
+    is added, so every existing caller sees the historical dict.
     """
+    if subject_profile and isinstance(subject_profile.get("proportions"), dict):
+        measured = subject_profile["proportions"].get("height_m")
+        if measured is not None and float(measured) > 0.0:
+            reference_height = float(measured)
     # One silhouette against one mask track: every slab of the motion is sliced to
     # the first clip, not just rot6d, or a (2,T) motion skins against a (1,T) pass.
     rot6d = motion["rot6d"][0:1]
@@ -334,6 +413,11 @@ def reprojection(body, motion, intrinsic=None, rotation=None, masks=None, boxes=
     trans = motion.get("trans")
     trans = None if trans is None else trans[0:1]
     total = int(rot6d.shape[1])
+    visible_series = None
+    if visibility is not None:
+        visible = overall_visibility(visibility, 1, total)
+        if visible is not None:
+            visible_series = visible[0].detach().cpu().numpy().astype(np.float32)
     picks = None
     if max_frames is not None and total > int(max_frames):
         picks = np.linspace(0, total - 1, max(int(max_frames), 1)).round().astype(int)
@@ -427,7 +511,7 @@ def reprojection(body, motion, intrinsic=None, rotation=None, masks=None, boxes=
     valid = series[np.isfinite(series)]
     if valid.size == 0:
         raise ValueError("reprojection matched no frame: check that the mask and the motion share frames")
-    return {
+    result = {
         "source": "mask" if masks is not None else "box",
         "frames": frames,
         "series": torch.from_numpy(np.nan_to_num(series, nan=0.0).astype(np.float32)),
@@ -438,6 +522,18 @@ def reprojection(body, motion, intrinsic=None, rotation=None, masks=None, boxes=
         "reference_m": float(reference_height),
         "person_px": round(person_px, 2),
     }
+    if visible_series is not None:
+        if picks is not None:
+            visible_series = visible_series[picks]
+        if len(visible_series) == frames:
+            inside = visible_series >= 0.5
+        else:
+            inside = np.ones(frames, dtype=bool)
+        result["in_frame_frames"] = int(inside.sum())
+        chosen = series[inside & np.isfinite(series)]
+        result["in_frame_iou"] = (round(float(np.median(chosen)), 4)
+                                   if chosen.size else float("nan"))
+    return result
 
 
 def _intrinsic(intrinsic, frames, width=0, height=0):

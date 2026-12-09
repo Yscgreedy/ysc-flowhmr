@@ -16,6 +16,7 @@ SAM2 = io.Custom("FLOWHMR_SAM2")
 SEGMENTS = io.Custom("FLOWHMR_SEGMENTS")
 DETECTIONS = io.Custom("FLOWHMR_DETECTIONS")
 BOXES = io.Custom("FLOWHMR_BOXES")
+SUBJECT_PROFILE = io.Custom("FLOWHMR_SUBJECT_PROFILE")
 
 
 class SAM2Loader(io.ComfyNode):
@@ -124,6 +125,10 @@ class FlowHMRMaskBodyBoxes(io.ComfyNode):
                 io.Int.Input("person", default=0, min=0, max=len(PALETTE) - 1, step=1),
                 BOXES.Input("detector_boxes", optional=True,
                             tooltip="Tracked boxes for this person; unioned into reliable frames."),
+                SUBJECT_PROFILE.Input("subject_profile", optional=True,
+                                      tooltip="Cross-shot subject proportions. A truncated frame is scaled from them instead of waiting for a full-body frame that never comes."),
+                io.Boolean.Input("allow_virtual", default=True, optional=True,
+                                 tooltip="When a frame touches the image edge, emit an unclamped virtual full-body crop instead of a tight half-body crop. Off restores the historical policy exactly."),
             ],
             outputs=[
                 BOXES.Output("boxes"),
@@ -132,13 +137,19 @@ class FlowHMRMaskBodyBoxes(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, segments, person, detector_boxes=None) -> io.NodeOutput:
+    def execute(cls, segments, person, detector_boxes=None, subject_profile=None,
+                allow_virtual=True) -> io.NodeOutput:
         index = int(person)
         if index >= segments["areas"].shape[0]:
             raise IndexError(f"segments hold {segments['areas'].shape[0]} people, cannot take person {index}")
         _annotate(segments)
-        result = body_boxes.build(segments["mask_boxes"][index], segments["reliable"][index],
-                                  None if detector_boxes is None else detector_boxes.detach().cpu().numpy())
+        result = body_boxes.build(
+            segments["mask_boxes"][index], segments["reliable"][index],
+            None if detector_boxes is None else detector_boxes.detach().cpu().numpy(),
+            image_size=(segments["width"], segments["height"]),
+            subject_profile=subject_profile,
+            fps=float(segments.get("fps", 30.0)),
+            allow_virtual=bool(allow_virtual))
         boxes = np.array(result.boxes, dtype=np.float32, copy=True)
         if not result.ready.any():
             raise RuntimeError(f"person {index} never reached a reliable full-body frame; "

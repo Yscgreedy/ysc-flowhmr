@@ -4,7 +4,7 @@ import torch
 
 from comfy_api.latest import io
 
-from ..flowhmr_core import motionops, paths as core_paths, sources, torso, vram
+from ..flowhmr_core import motionops, paths as core_paths, sources, torso, truncation, vram
 from ..flowhmr_core.worker import enabled as worker_enabled, offload as worker_offload
 from ..flowhmr_core.motion_pipeline import FPS_MODES, SOLVERS, frame_budget
 from ..flowhmr_core.hamer_adapter import load_hamer, merge_fingers, refine_hands
@@ -19,6 +19,8 @@ LATENT = io.Custom("FLOWHMR_LATENT")
 BODY = io.Custom("FLOWHMR_BODY")
 MOTION = io.Custom("FLOWHMR_MOTION")
 TENSOR = io.Custom("TENSOR")
+VISIBILITY = io.Custom("FLOWHMR_VISIBILITY")
+SUBJECT_PROFILE = io.Custom("FLOWHMR_SUBJECT_PROFILE")
 
 
 class FlowHMRMotionSampler(io.ComfyNode):
@@ -113,6 +115,8 @@ class FlowHMRMotionDecode(io.ComfyNode):
                 BODY.Input("body"),
                 io.Float.Input("fps", default=0.0, min=0.0, max=240.0, step=0.01, optional=True,
                                tooltip="Effective frame rate, wired from Motion Sampler's effective_fps. 0 keeps the checkpoint rate. The root track is integrated at this rate, so a clip the sampler left at 24 fps has to be decoded at 24."),
+                SUBJECT_PROFILE.Input("subject_profile", optional=True,
+                                      tooltip="Lock the decoded betas to a cross-shot subject before the rest pelvis and trans are computed."),
             ],
             outputs=[
                 MOTION.Output("motion"),
@@ -121,12 +125,14 @@ class FlowHMRMotionDecode(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, latent, body, fps=0.0) -> io.NodeOutput:
+    def execute(cls, model, latent, body, fps=0.0, subject_profile=None) -> io.NodeOutput:
         rate = float(fps)
         # The trained rate keeps the divide-by-fps path: a graph that declares 30
         # has to come out with the bits of the one that declares nothing.
         step = 1.0 / rate if rate > 0.0 and rate != model.fps else None
         motion = model.decode_latent(latent, step)
+        if subject_profile:
+            motion = truncation.apply_subject_profile_shapes(motion, subject_profile)
         motion = model.to_smplh(motion, body)
         motion["fps"] = model.fps if step is None else rate
         return io.NodeOutput(motion, _summary(motion))
@@ -281,6 +287,8 @@ class FlowHMRHandRefine(io.ComfyNode):
                 io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
                 io.Boolean.Input("offload_after", default=False, optional=True,
                                  tooltip="Move HaMeR weights back to CPU after refinement."),
+                VISIBILITY.Input("visibility", optional=True,
+                                 tooltip="Part visibility; a hand below the in-frame gate fades back to FlowHMR's own fingers instead of being refined from a partial crop."),
             ],
             outputs=[
                 MOTION.Output("motion"),
@@ -290,7 +298,12 @@ class FlowHMRHandRefine(io.ComfyNode):
 
     @classmethod
     def execute(cls, motion, image, hand_boxes, hamer_source, checkpoint, stride, batch_size, device,
-                offload_after=False) -> io.NodeOutput:
+                offload_after=False, visibility=None) -> io.NodeOutput:
+        if visibility is None:
+            visibility = motion.get("visibility")
+        hand_visibility = truncation.hand_visibility(
+            visibility, motion["rot6d"].shape[0], motion["rot6d"].shape[1],
+            motion["rot6d"].device, motion["rot6d"].dtype)
         source, _ = sources.require("hamer", hamer_source)
         target = _support.torch_device(device)
         layout = core_paths.resolve_hamer()
@@ -311,14 +324,18 @@ class FlowHMRHandRefine(io.ComfyNode):
                 "hamer hand batch", _halving(requested),
                 lambda count: refine_hands(model, frames, hand_boxes, stride=int(stride),
                                            batch_size=count, progress_callback=pbar.update,
-                                           fps=float(motion.get("fps", 30.0))))
+                                           fps=float(motion.get("fps", 30.0)),
+                                           hand_visibility=hand_visibility))
         finally:
             if offload_after:
                 model.cpu()
                 _support.free_memory()
-        refined, written = merge_fingers(motion, rotations, valid)
+        refined, written = merge_fingers(motion, rotations, valid, hand_visibility=hand_visibility)
         report = (f"crops {crops} | frames {motion['rot6d'].shape[1]} | "
                   f"valid L {int(valid[:,0].sum())} R {int(valid[:,1].sum())} | joints written {written}")
+        if hand_visibility is not None:
+            report += (f" | visibility gate L {float(hand_visibility[:, :, 0].mean()):.2f} "
+                       f"R {float(hand_visibility[:, :, 1].mean()):.2f}")
         if notes:
             report += f" | hands batch {batch} of {requested}: " + "; ".join(notes)
         return io.NodeOutput(refined, report)

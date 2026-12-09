@@ -1,6 +1,6 @@
 """Every node still declares the schema it declared before V3.
 
-tests/schema_golden.json is the V1 oracle: 69 node ids, and for each one the
+tests/schema_golden.json is the V1 oracle: 73 node ids, and for each one the
 display name, category, output flag, output types and names, input order, and
 the full spec of every input - type, default, min, max, step, options, tooltip,
 multiline - plus the declared hidden inputs.
@@ -80,7 +80,7 @@ class SchemaParity(unittest.TestCase):
 
     def test_every_golden_node_is_registered(self):
         self.assertEqual(sorted(VIEWS), sorted(GOLDEN_NODES))
-        self.assertEqual(len(VIEWS), 70, str(len(VIEWS)) + " nodes registered")
+        self.assertEqual(len(VIEWS), 73, str(len(VIEWS)) + " nodes registered")
 
     def test_metadata(self):
         for name, want in GOLDEN_NODES.items():
@@ -128,7 +128,7 @@ class Entrypoint(unittest.TestCase):
             return await extension.get_node_list()
 
         loaded = asyncio.run(load())
-        self.assertEqual(len(loaded), 70, str(len(loaded)) + " nodes through the entrypoint")
+        self.assertEqual(len(loaded), 73, str(len(loaded)) + " nodes through the entrypoint")
         self.assertEqual(len(loaded), len(GOLDEN_NODES))
         ids = [cls.GET_SCHEMA().node_id for cls in loaded]
         self.assertTrue(all(ids), "a node has no node_id")

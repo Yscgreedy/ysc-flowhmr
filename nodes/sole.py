@@ -8,6 +8,7 @@ CATEGORY = "YSC/FlowHMR/Postprocess"
 
 Motion = io.Custom("FLOWHMR_MOTION")
 Body = io.Custom("FLOWHMR_BODY")
+Visibility = io.Custom("FLOWHMR_VISIBILITY")
 
 
 class FlowHMRSoleLevel(io.ComfyNode):
@@ -28,6 +29,8 @@ class FlowHMRSoleLevel(io.ComfyNode):
                                tooltip="Pitch cap for the heel-toe gap left above strength 0.6."),
                 io.Boolean.Input("guard", default=True, optional=True,
                                  tooltip="Re-check the contact mask after leveling and revert any span it changes. Only turn this off when the feet are deliberately rolled."),
+                Visibility.Input("visibility", optional=True,
+                                 tooltip="Part visibility. A foot below the in-frame gate is not a support span, so its ankle is left as decoded; unwired, the motion's own visibility key is read."),
             ],
             outputs=[
                 Motion.Output("motion"),
@@ -36,10 +39,12 @@ class FlowHMRSoleLevel(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, motion, body, strength=0.6, max_residual_deg=6.0, guard=True) -> io.NodeOutput:
+    def execute(cls, motion, body, strength=0.6, max_residual_deg=6.0, guard=True,
+                visibility=None) -> io.NodeOutput:
         motion = motionops.require_keys(
             motion, ("rot6d", "shapes"),
             hint="Motion Sole Level levels a decoded motion: wire FlowHMR Decode Latent (or FlowHMR Load Motion NPZ) into motion")
         body = body.to(motion["rot6d"].device)
-        leveled, metrics = sole.level_soles(motion, body, strength, max_residual_deg, guard)
+        leveled, metrics = sole.level_soles(motion, body, strength, max_residual_deg, guard,
+                                            visibility=visibility)
         return io.NodeOutput(leveled, sole.report(metrics))

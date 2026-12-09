@@ -187,14 +187,23 @@ def frames_to_image(frames):
     return torch.from_numpy(array)
 
 
-def boxes_to_xyxy(boxes, width, height):
-    """Accept normalised or pixel boxes and return clamped pixel xyxy."""
+def boxes_to_xyxy(boxes, width, height, clamp=True):
+    """Accept normalised or pixel boxes and return pixel xyxy.
+
+    ``clamp=False`` still converts a normalised box to pixels but leaves
+    coordinates outside the frame untouched.  Virtual full-body crops are
+    deliberately out of bounds (``y2 > height`` for legs below a waist-up
+    shot), and clamping them would hand SAM 3D Body the same tight half-body
+    crop the extrapolation exists to avoid.  The default keeps every existing
+    caller bit for bit.
+    """
     boxes = torch.as_tensor(boxes, dtype=torch.float32).reshape(-1, 4).clone()
     if float(boxes.max()) <= 1.5:
         boxes[:, [0, 2]] *= width
         boxes[:, [1, 3]] *= height
-    boxes[:, [0, 2]] = boxes[:, [0, 2]].clamp(0, width)
-    boxes[:, [1, 3]] = boxes[:, [1, 3]].clamp(0, height)
+    if clamp:
+        boxes[:, [0, 2]] = boxes[:, [0, 2]].clamp(0, width)
+        boxes[:, [1, 3]] = boxes[:, [1, 3]].clamp(0, height)
     return boxes
 
 

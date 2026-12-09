@@ -28,6 +28,7 @@ from . import kinematics as K
 from .geometry import rotation_matrix_to_rot6d, rot6d_to_rotation_matrix
 from .lbs_function import blend_shapes
 from .motionops import DERIVED_KEYS, TRANS_HINT, blend_rot6d, require_keys
+from .truncation import VISIBILITY_GATE, foot_visibility
 
 # A foot contact is graded, not just counted: the ankle and the toe are two
 # points and only one of them is on the ground at a heel strike or a toe off.
@@ -62,7 +63,7 @@ LEVEL_GAP = 2
 
 
 def root_least_squares(trans, contact, fps, *, smooth=LS_SMOOTH, plant_weight=1.0,
-                       max_rate=LS_RATE, iterations=LS_ITERATIONS):
+                       max_rate=LS_RATE, iterations=LS_ITERATIONS, visibility=None):
     """Horizontal root track whose planted frames do not move, by least squares.
 
     The unknown is a correction path d on X and Z; the objective is
@@ -95,7 +96,16 @@ def root_least_squares(trans, contact, fps, *, smooth=LS_SMOOTH, plant_weight=1.
         return trans.clone()
     horizontal = trans.double()[..., [0, 2]]
     feet = _feet(contact)
-    held = (feet[:, 1:] & feet[:, :-1]).sum(dim=-1).double() * (0.5 * float(plant_weight))
+    v_foot = foot_visibility(visibility, batch, frames, trans.device, torch.float64)
+    pairs = feet[:, 1:] & feet[:, :-1]
+    if v_foot is None:
+        held = pairs.sum(dim=-1).double() * (0.5 * float(plant_weight))
+    else:
+        # A pair only asks the root to stand still when both frames can see the
+        # foot; an off-screen foot otherwise pulls the visible body towards a
+        # hallucinated plant.
+        visible = torch.minimum(v_foot[:, 1:], v_foot[:, :-1])
+        held = (pairs * visible).sum(dim=-1).double() * (0.5 * float(plant_weight))
     if not bool(held.any()):
         return trans.clone()
     offset = _offset_path(horizontal[:, 1:] - horizontal[:, :-1], held, float(smooth),
@@ -125,7 +135,7 @@ def _band_weight(step, band):
 
 
 def rolling_anchor(joints, contact, trans, fps, *, slack=ROLLING_SLACK, rate=ROLLING_RATE,
-                   levels=None):
+                   levels=None, visibility=None):
     """Per plant ankle targets that roll with the foot, capped in distance and speed.
 
     contact.plant_targets freezes a plant at the ankle position of its first
@@ -165,6 +175,9 @@ def rolling_anchor(joints, contact, trans, fps, *, slack=ROLLING_SLACK, rate=ROL
         point = torch.where((named == LEVEL_TOE).unsqueeze(-1), toe, ankles)
     base = torch.gather(point, 1, index)
     active = feet.clone()
+    v_foot = foot_visibility(visibility, batch, frames, joints.device, torch.float64)
+    if v_foot is not None:
+        active = active & (v_foot > VISIBILITY_GATE)
     # A frame that is not planted keeps the ankle it already has, the same thing
     # contact.plant_targets does, so slack=0 without levels is that function bit
     # for bit.  The foot's own offset puts the ankle target where the anchored
@@ -269,7 +282,8 @@ def multi_level_contacts(joints, contact, fps, *, gap=LEVEL_GAP, floor=None):
 def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1.0, plant=True,
                       deskate=False, floor_mode="auto", floor_height=0.0, pelvis_drop=0.05,
                       max_knee_flex=K.KNEE_FLEX_LIMIT_DEG, slack=ROLLING_SLACK,
-                      rate=ROLLING_RATE, smooth=LS_SMOOTH, max_rate=LS_RATE, gap=LEVEL_GAP):
+                      rate=ROLLING_RATE, smooth=LS_SMOOTH, max_rate=LS_RATE, gap=LEVEL_GAP,
+                      visibility=None):
     """Contact corrected copy of the motion, with the second-half stages switched by mode.
 
     mode "off" is contact.apply_contact_ik with the same arguments and nothing
@@ -281,14 +295,22 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
 
     The report carries the same keys contact.py's does, so the A/B table reads
     one schema for both sides, plus what the extra stages did.
+
+    ``visibility`` gates the same feet as contact.py before every stage runs:
+    an off-screen foot contributes no plant to the root least squares, no rolling
+    anchor and no pelvis drop, so the visible upper body is never pulled down by
+    a foot the frame does not contain.  ``None`` runs the historical arithmetic
+    bit for bit; when omitted the motion's own ``visibility`` key is read.
     """
     if mode not in STAGES:
         raise ValueError(f"mode {mode!r} is not one of {', '.join(MODES)}")
+    if visibility is None:
+        visibility = motion.get("visibility")
     if mode == "off":
         return C.apply_contact_ik(motion, body, release=release, strength=strength, plant=plant,
                                   deskate=deskate, floor_mode=floor_mode,
                                   floor_height=floor_height, pelvis_drop=pelvis_drop,
-                                  max_knee_flex=max_knee_flex)
+                                  max_knee_flex=max_knee_flex, visibility=visibility)
     stages = STAGES[mode]
     motion = require_keys(motion, ("trans",), hint=TRANS_HINT)
     rot6d = motion["rot6d"]
@@ -299,6 +321,7 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
     shapes = motion["shapes"]
     trans = motion["trans"].double()
     joints = body.joints(rot6d, shapes, motion["trans"]).double()
+    v_foot = foot_visibility(visibility, batch, frames, device, torch.float64)
 
     if floor_mode == "auto":
         floor = C.floor_series(joints, None, fps)
@@ -309,17 +332,23 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
     levels = None
     if "levels" in stages:
         levels, mask = multi_level_contacts(joints, mask, fps, gap=gap, floor=floor)
+    if v_foot is not None:
+        gate = v_foot > VISIBILITY_GATE
+        mask = mask & gate.repeat_interleave(2, dim=-1)
+        if levels is not None:
+            levels = torch.where(gate, levels, torch.zeros_like(levels))
     slip_before = C._slip_cm(joints, mask, fps)
     shifted = trans
     if "root" in stages:
-        shifted = root_least_squares(trans, mask, fps, smooth=smooth, max_rate=max_rate)
+        shifted = root_least_squares(trans, mask, fps, smooth=smooth, max_rate=max_rate,
+                                     visibility=v_foot)
         joints = body.joints(rot6d, shapes, shifted.to(dtype)).double()
     if "anchor" in stages or "levels" in stages:
         # The level names the point that is standing on the ground; the anchor is
         # that point, and only the anchor stage lets it roll.
         targets, active = rolling_anchor(joints, mask, shifted, fps,
                                          slack=slack if "anchor" in stages else 0.0,
-                                         rate=rate, levels=levels)
+                                         rate=rate, levels=levels, visibility=v_foot)
     else:
         targets, active = C.plant_targets(joints, mask)
 
@@ -332,7 +361,7 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
         if "anchor" in stages or "levels" in stages:
             targets, active = rolling_anchor(joints, mask, trans_out, fps,
                                              slack=slack if "anchor" in stages else 0.0,
-                                             rate=rate, levels=levels)
+                                             rate=rate, levels=levels, visibility=v_foot)
         else:
             targets, active = C.plant_targets(joints, mask)
 
@@ -355,6 +384,8 @@ def apply_contact_adv(motion, body, mode="off", *, release=C.RELEASE, strength=1
             hips = joints[item][:, [1, 2], :].clone()
             need = K.reach_drop(rest[item], hips, targets[item]) * active[item]
             drop[item] = C._envelope(need.amax(dim=-1), fps, cap)
+            if v_foot is not None:
+                drop[item] = drop[item] * v_foot[item].amax(dim=-1)
             hips[..., 1] -= (drop[item] - bias)[:, None]
             unreachable += int((active[item] & ((targets[item] - hips).norm(dim=-1) > span)).sum())
             roots[item] = roots[item].clone()

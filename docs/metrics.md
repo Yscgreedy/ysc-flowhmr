@@ -31,7 +31,7 @@
 不写回任何东西，所以 Metrics 节点可以挂在任意分支上。四条约定：
 
 1. **长度**：世界单位是米，`0.1` 就是 10 cm；滑移与穿透按 cm 上报，倾角按度。
-2. **时间**：所有时间量都从调用方给的 `fps` 推出来，没有任何一处读源视频帧率（见 §10 的 DP-FPS 偏差）。
+2. **时间**：所有时间量都从调用方传入的 `fps`（即 `motion["fps"]`）推出来；`FlowHMRMotionSampler` 已通过 `source_fps` + `fps_mode` 输出 `effective_fps` 并在 `FlowHMRMotionDecode` 中写入 `motion["fps"]`（详见 `docs/design/fps-normalization.md`）。若工作流未接 `source_fps`/`effective_fps`，则会回落到 `model.fps`（默认 30），造成 §10.1 的偏差。
 3. **平均**：`jitter` / `accel_mean` / `root_accel` / `finger_jitter` 是"差的范数的算术平均"，不是 RMS；
    `jitter` / `finger_jitter` 各自只平均自己那组关节（22 个身体关节 / 30 个手指关节），`accel_mean` 平均身体关节。
 4. **没测到不是 0**：`slip_*` 在一对两端着地的帧都没有时是 **NaN**，报表印 `-`，`slip_pairs` 给出样本数。
@@ -60,7 +60,7 @@
   * 上报保留 4 位小数。
 * **解析真值**：以 v m/s 匀速滑移、全程着地 → 每帧位移 `v/fps`，乘 `100*fps/30` 后 **恒等于 `100*v/30`**，
   与 fps 无关（24 / 30 / 60 fps 同值）。0 位移 → 0。
-  注意这是 **fps 报对**时的性质：当前实现把结果 fps 盖成 30，读数是真值的 `30/F` 倍，见 §10.1 的勘误。
+  若工作流漏传 `source_fps` 或未将 `effective_fps` 接入 `FlowHMRMotionDecode` 导致 `motion["fps"]` 回落到 30，读数会变成真值的 `30/F` 倍（见 §10.1）。
 * **单位**：cm，具体是"30 fps 下的单帧位移"（见下面的单位陷阱）；上报 4 位小数。
 * **单位陷阱**：`cm` 指"30 fps 下的一帧位移"，**不是 cm/s**。要换成速度乘 30：3.33 cm 的读数 = 1 m/s 的滑移。
 * **已知偏差**：
@@ -106,7 +106,7 @@
   对 52 个关节求平均会把躯干抖动按 22/52 稀释一半以上——同一段素材换个手指姿态，读数就变。
   主口径只看身体关节，手指单列一行，看得见但不参与"越低越好"的判断。
 * **解析真值**：`p(t)=c*t^3/6` 时四点差分恒为 `c*h^3`（`h=1/fps`），故 `jitter = c`，与 fps 无关
-  （同样以 fps 报对为前提；盖成 30 时读数是 `(30/F)^3` 倍，见 §10.1）。
+  （同样以 `motion["fps"]` 报对为前提；漏传回落到 30 时读数是 `(30/F)^3` 倍，见 §10.1）。
 * **已知偏差**：
   * **不再和上游 `evaluation/metrics.compute_jitter` 同量纲**：上游那行把差分再除以 10，本行是裸三阶差分，
     同一段动作在这里读出来是上游的 **10 倍**。跨实现比较必须先 ×10（或者把上游的 /10 去掉）；
@@ -159,6 +159,21 @@
 不是 self-consistency 能给的。所以两行（`bone_error_mean_mm` / `bone_error_max_mm`）从 `ROWS` 与报表里一并删除，
 解析套件与双实现套件里对应的用例也删掉了。
 
+### 8.1 reprojection —— 蒙皮轮廓重投影 IoU（`reprojection()` & `FlowHMRScaleToIoU`）
+
+* **入口**：`flowhmr_core/metrics.py::reprojection()`；在 `FlowHMRMotionMetrics` 接入 `segments`（SAM 2.1 mask）或 `boxes` 时触发，也用于 `FlowHMRScaleToIoU` 搜索最优体型缩放。
+* **深度定位与对齐**：FlowHMR 预测的是根中心坐标系，无绝对深度。重投影取 `REFERENCE_HEIGHT_M = 1.70` m（若传入 `subject_profile` 且包含 `proportions["height_m"]` 则优先使用该实测身高），结合内参焦距与人物框中位像素高度 `person_px` 计算摆放深度 `depth = median(fx) * reference_height / person_px`；随后在最接近中位高度的锚点帧对齐 2D 包围盒中心。
+* **投影与裁剪**：近裁剪面 `NEAR_PLANE_M = 0.05` m，剔除跨越相机平面的三角面片后光栅化（支持 `max_frames` 抽帧与 `raster_scale` 降采样）。有 `masks` 时计算像素级轮廓 IoU；无 `masks` 时回退为投影外接框与 `boxes` 的 bbox IoU。
+* **输出**：`median`、`p5`、`mean`、`series`、`depth_m`、`reference_m`、`person_px`；若传入 `visibility`，额外输出全身体都在画面内的 `in_frame_iou` 与 `in_frame_frames`。
+
+### 8.2 summarize_with_visibility —— 截断可见性加权口径
+
+* **入口**：`flowhmr_core/metrics.py::summarize_with_visibility()`；当 `FlowHMRMotionMetrics` 传入 `visibility`（或 `motion["visibility"]` 存在）时额外运行。
+* **做法**：保留完整的 `full_body` 读数不变，同时生成 `in_frame` 分行：
+  * `smoothness()` 按 `parts_to_joints_52(visibility)` 对逐关节差分范数加权，屏蔽画外关节对 `jitter` / `accel_mean` / `root_accel` / `finger_jitter` 的拉偏；
+  * `contact_mask()` 用 `foot_visibility(contact_visibility) > 0.05` 过滤画外脚部的触地判定；
+  * 额外输出 `visible_ratio`（整段关节平均权重）并在报表打印 `in-frame X% of joints | jitter ... | accel ... | root accel ...`。
+
 ## 9 其余上报字段
 
 | 字段 | 含义 |
@@ -176,12 +191,9 @@
 
 ## 10 已知偏差与不可比项汇总
 
-### 10.1 对 `fps` 的敏感度（跨 lane 依赖：F0 帧率口径）
+### 10.1 对 `fps` 的敏感度（漏接 `source_fps` / `effective_fps` 时的偏差）
 
-所有时间量都取自 `motion["fps"]`。PLAN §2 的 **DP-FPS** 指出：结果 fps 目前直接取
-`model.fps`（`nodes/motion.py`），全链路没有一处读源视频帧率。所以在 F0（task-9）
-修好之前，源帧率 F 不是 30 的素材会这样偏（`读数 / 真值`，实测见
-`docs/design/fps-normalization.md` §1.1–1.2）：
+所有时间量都取自 `motion["fps"]`。当前链路已由 `FlowHMRMotionSampler`（`source_fps` + `fps_mode` → `effective_fps`）与 `FlowHMRMotionDecode` 自动写入真实帧率（见 `docs/design/fps-normalization.md`）；但若工作流**漏传 `source_fps` 或未将 `effective_fps` 接入 `Decode`**，结果会回落到 `model.fps = 30`，此时源帧率 F 不是 30 的素材会按如下比例偏离（`读数 / 真值`）：
 
 | 行 | 读数 / 真值 | 60 fps | 24 fps |
 |---|---|---|---|
@@ -190,23 +202,7 @@
 | `accel_mean` / `root_accel` | `(30/F)^2` | 0.250（低报 4×） | 1.5625（高报 1.56×） |
 | `seconds`（时长读数） | `F/30` | 2.0（报长一倍，播放 0.5×） | 0.8（播放 1.25×） |
 
-**勘误（2026-11-29，对照 `docs/design/fps-normalization.md` §1.3）**：本文早先写
-`slip_p95_cm` 在"60 fps 素材按 30 上报时**不变**"，并不成立。那一行只在 **`fps` 已经报对**
-时才成立——那时 `100*fps/30` 与每帧位移里的 `1/fps` 正好抵消，读数与采样率无关
-（§2 的"与 fps 无关"说的是这个性质，`tests/test_metrics_analytic.py` 也是显式传入真实 fps 才锁住它）。
-当前实现把结果 fps 直接盖成 30，`fps_used/fps_true = 30/F`，所以 slip 的真实偏差是 **`30/F` 倍**：
-
-* 60 fps 素材 → 低报 2×（1 m/s 的滑移读 1.6667 cm，应 3.3333 cm）；
-* 24 fps 素材 → 高报 1.25×（读 4.1667 cm，应 3.3333 cm）。
-
-**"归一化让 slip 与采样率无关"是 fps 修好之后的性质，不是现在的行为。** 判断滑移之前先确认
-`motion["fps"]` 是源帧率；在 F0 落地前，跨帧率比较滑移必须先乘 `F/30` 还原。
-
-三次方的结论不变：`jitter` 仍是 `(30/F)^3`（60 fps 低报 8×、24 fps 高报 1.95×），
-`accel_mean` / `root_accel` 仍是 `(30/F)^2`。这两行不受本次勘误影响——它们的 `fps` 因子
-本来就没有和逐帧位移抵消的项，所以从第一天起就是 `30/F` 的幂。
-
-读数异常放大/缩小时先查 `fps`，不要先怀疑后处理。
+> 读数异常放大/缩小时先确认 `motion["fps"]` 与源视频帧率一致，不要先怀疑后处理。
 
 ### 10.2 会**静默读 0**（或 `-`）的情形
 

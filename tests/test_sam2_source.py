@@ -318,6 +318,73 @@ def measure(video, count=48):
               f"({segments['frame_bytes'] / 2 ** 20:.1f} MB)")
 
 
+class MemoryPredictor(StubPredictor):
+    """Stub predictor exposing SAM 2.1's in-memory image_size and _get_image_feature."""
+
+    image_size = 32
+
+    def __init__(self):
+        super().__init__()
+        self.states = []
+
+    def _get_image_feature(self, inference_state, frame_idx, batch_size):
+        self.states.append(inference_state)
+        return None
+
+    def propagate_in_video(self, state, start_frame_idx, reverse=False):
+        total = state["num_frames"]
+        order = range(start_frame_idx - 1, -1, -1) if reverse else range(start_frame_idx, total)
+        height, width = state["video_height"], state["video_width"]
+        for index in order:
+            # Reconstruct normalized image back to [0, 1] RGB to test memory path parity.
+            img = state["images"][index].cpu()
+            mean = torch.tensor((0.485, 0.456, 0.406)).view(3, 1, 1)
+            std = torch.tensor((0.229, 0.224, 0.225)).view(3, 1, 1)
+            rgb = ((img * std + mean).clamp(0, 1) * 255.0).permute(1, 2, 0).numpy().astype(np.uint8)
+            resized = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_NEAREST)
+            logit = torch.from_numpy(body_mask(resized).astype(np.float32))
+            yield index, [1], [logit[None, None]]
+
+
+class MemoryFrameSource(unittest.TestCase):
+
+    def setUp(self):
+        self.clip, self.frames = synthetic_clip(count=4, height=32, width=32)
+        self.boxes = np.array([[4.0, 4.0, 28.0, 28.0]], dtype=np.float32)
+
+    def test_memory_path_skips_disk_io_and_normalizes(self):
+        predictor = MemoryPredictor()
+        with mock.patch.object(sam2_adapter, "_write_frames") as writer:
+            segments = sam2_adapter.segment(predictor, self.frames, 0, self.boxes, precision="float32")
+        writer.assert_not_called()
+        self.assertEqual(segments["frame_source"], "memory")
+        self.assertEqual(segments["frame_bytes"], 0)
+        state = predictor.states[0]
+        self.assertEqual(tuple(state["images"].shape), (4, 3, 32, 32))
+        self.assertEqual(state["images"].dtype, torch.float32)
+        self.assertGreater(int(segments["areas"][0].sum()), 0)
+
+    def test_memory_fallback_reuses_prepared_images_without_re_resizing(self):
+        predictor = MemoryPredictor()
+        calls = []
+
+        def propagate(state, start_frame_idx, reverse=False):
+            calls.append(reverse)
+            if len(calls) == 1:
+                raise RuntimeError("bf16 failed")
+            yield from MemoryPredictor.propagate_in_video(predictor, state, start_frame_idx, reverse)
+
+        predictor.propagate_in_video = propagate
+        with mock.patch.object(sam2_adapter, "_prepare_memory_images",
+                               wraps=sam2_adapter._prepare_memory_images) as prep:
+            segments = sam2_adapter.segment_with_fallback(
+                predictor, self.frames, 0, self.boxes, precision="bfloat16")
+        prep.assert_called_once()
+        self.assertEqual(segments["precision"], "float32")
+        self.assertEqual(segments["frame_source"], "memory")
+        self.assertEqual(segments["frame_bytes"], 0)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "measure":
         if len(sys.argv) < 3:

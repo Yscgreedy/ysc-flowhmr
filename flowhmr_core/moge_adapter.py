@@ -132,7 +132,7 @@ def _frame_to_chw(frame):
 
 
 @torch.inference_mode()
-def estimate_intrinsics(moge_model, frames, max_samples=8):
+def estimate_intrinsics(moge_model, frames, max_samples=4, resolution_level=5):
     """Estimate a (3, 3) float32 pinhole K matrix from sampled frames."""
     total = len(frames)
     if total == 0:
@@ -142,10 +142,11 @@ def estimate_intrinsics(moge_model, frames, max_samples=8):
     _, height, width = first_chw.shape
 
     device = moge_model.device
+    level = int(resolution_level)
     fxs, fys = [], []
     for index in picks:
         chw = _frame_to_chw(frames[int(index)]).to(device)
-        out = moge_model.model.infer(chw)
+        out = moge_model.model.infer(chw, resolution_level=level)
         k_norm = out["intrinsics"].detach().float().cpu()
         fxs.append(float(k_norm[0, 0]) * width)
         fys.append(float(k_norm[1, 1]) * height)

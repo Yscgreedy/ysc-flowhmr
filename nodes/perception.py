@@ -274,11 +274,11 @@ def _extract_tokens(sam3d, frames, boxes, camera, hand_stride, on_progress, offl
     printed once.
     """
     device = sam3d.device if sam3d.device.type != "cpu" else _support.torch_device("auto")
-    if worker_enabled() and masks is None:
+    if worker_enabled():
         sam3d.cpu()
         try:
             with worker_jobs.sam3d(sam3d, frames, boxes, camera, hand_stride,
-                                   offload=offload_after, device=device) as job:
+                                   offload=offload_after, device=device, masks=masks) as job:
                 event = worker_run(job, worker_jobs.progress(on_progress),
                                    cancel=worker_interrupted)
                 # The job's directory goes away when this block ends: read it here.

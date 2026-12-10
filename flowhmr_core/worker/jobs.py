@@ -21,7 +21,7 @@ import tempfile
 import numpy as np
 import torch
 
-from .. import paths as core_paths, sources, vggt_adapter
+from .. import paths as core_paths, sam3d_adapter, sources, vggt_adapter
 from . import camera_wire, payload, protocol, runner
 from .child import WorkerUnavailable
 
@@ -29,7 +29,7 @@ WORKER_DIRECTORY = "flowhmr-worker-"
 
 
 @contextlib.contextmanager
-def sam3d(handle, frames, boxes, camera, hand_stride=1, offload=False, device=None):
+def sam3d(handle, frames, boxes, camera, hand_stride=1, offload=False, device=None, masks=None):
     """A token job for one clip, with its frames staged for the child.
 
     'handle' is the loaded SAM 3D Body the node holds: the child needs the same
@@ -41,6 +41,9 @@ def sam3d(handle, frames, boxes, camera, hand_stride=1, offload=False, device=No
     arrays = {"frames": np.stack(frames).astype(np.uint8, copy=False),
               "boxes": np.ascontiguousarray(boxes, dtype=np.float32),
               "camera": np.ascontiguousarray(camera, dtype=np.float32)}
+    if masks is not None:
+        arrays["masks"] = np.ascontiguousarray(
+            np.stack([sam3d_adapter._frame_mask(mask) for mask in masks]), dtype=np.uint8)
     with _directory(arrays) as job:
         job.update({"stage": runner.SAM3D_TOKENS, "model": spec,
                     "hand_stride": int(hand_stride), "offload": bool(offload)})

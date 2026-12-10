@@ -116,9 +116,10 @@ def sam3d_tokens(job, emit, cancel):
         cancel.check()
         emit(protocol.PROGRESS, step=int(done), total=int(total), message="sam3d tokens")
 
+    masks = arrays.get("masks")
     result = sam3d_adapter.extract_tokens(model, list(frames), arrays["boxes"], arrays["camera"],
                                           hands=True, hand_stride=int(job.get("hand_stride", 1)),
-                                          progress_callback=progress)
+                                          progress_callback=progress, masks=masks)
     cancel.check()
     tokens, boxes = _array(result["tokens"]), _array(result["hand_boxes"])
     path, shapes = payload.write(job["output"]["dir"], "result",

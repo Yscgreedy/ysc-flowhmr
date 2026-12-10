@@ -5,16 +5,12 @@ import torch
 from comfy_api.latest import io
 
 from ..flowhmr_core import motionops
-from ..flowhmr_core.smpl import JOINT_NAMES
 
 CATEGORY = "YSC/FlowHMR/Body"
 
 MOTION = io.Custom("FLOWHMR_MOTION")
 BODY = io.Custom("FLOWHMR_BODY")
 JOINTS = io.Custom("JOINTS")
-TENSOR = io.Custom("TENSOR")
-MESH = io.Custom("MESH")
-FACES = io.Custom("FACE_LIST")
 
 
 class FlowHMRMotionToJoints(io.ComfyNode):
@@ -47,73 +43,6 @@ class FlowHMRMotionToJoints(io.ComfyNode):
         report = (f"joints {tuple(joints.shape)}  "
                   f"root y {float(joints[0, 0, 0, 1]):.3f}  travel {float(motionops.summarize(motion)['travel_m']):.3f} m")
         return io.NodeOutput(joints, report)
-
-
-class FlowHMRMotionToMesh(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRMotionToMesh",
-            display_name="Motion To Mesh",
-            category=CATEGORY,
-            inputs=[
-                MOTION.Input("motion"),
-                BODY.Input("body"),
-                io.Int.Input("index", default=0, min=0, max=63, step=1),
-                io.Int.Input("chunk", default=48, min=1, max=360, step=1),
-            ],
-            outputs=[
-                MESH.Output("vertices"),
-                FACES.Output("faces"),
-                io.String.Output("report"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, motion, body, index, chunk) -> io.NodeOutput:
-        rot6d = _pick(motion["rot6d"], index)
-        shapes = _pick(motion["shapes"], index, keep_leading=True)
-        trans = motion.get("trans")
-        trans = None if trans is None else _pick(trans, index)
-        body = body.to(rot6d.device)
-        with torch.inference_mode():
-            vertices = body.vertices(rot6d, shapes, trans, chunk=chunk)
-        return io.NodeOutput(vertices.detach().cpu(),
-                             body.faces.cpu().long().tolist(),
-                             f"vertices {tuple(vertices.shape)}  faces {body.faces.shape[0]}")
-
-
-class FlowHMRJointSelector(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRJointSelector",
-            display_name="Joint Selector",
-            category=CATEGORY,
-            inputs=[
-                JOINTS.Input("joints"),
-                io.String.Input("names", default="pelvis,left_wrist,right_wrist,left_ankle,right_ankle"),
-            ],
-            outputs=[
-                TENSOR.Output("selected"),
-                io.String.Output("resolved"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, joints, names) -> io.NodeOutput:
-        wanted = [name.strip() for name in names.split(",") if name.strip()]
-        resolved, index = [], []
-        for name in wanted:
-            if name.isdigit():
-                index.append(int(name))
-                resolved.append(JOINT_NAMES[int(name)])
-            elif name in JOINT_NAMES:
-                index.append(JOINT_NAMES.index(name))
-                resolved.append(name)
-            else:
-                raise ValueError(f"Unknown joint {name!r}")
-        return io.NodeOutput(joints[..., index, :], ", ".join(resolved))
 
 
 def _pick(value, index, keep_leading=False):

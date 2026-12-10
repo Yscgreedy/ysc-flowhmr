@@ -80,7 +80,7 @@ class SchemaParity(unittest.TestCase):
 
     def test_every_golden_node_is_registered(self):
         self.assertEqual(sorted(VIEWS), sorted(GOLDEN_NODES))
-        self.assertEqual(len(VIEWS), 58, str(len(VIEWS)) + " nodes registered")
+        self.assertEqual(len(VIEWS), 44, str(len(VIEWS)) + " nodes registered")
 
     def test_metadata(self):
         for name, want in GOLDEN_NODES.items():
@@ -128,7 +128,7 @@ class Entrypoint(unittest.TestCase):
             return await extension.get_node_list()
 
         loaded = asyncio.run(load())
-        self.assertEqual(len(loaded), 58, str(len(loaded)) + " nodes through the entrypoint")
+        self.assertEqual(len(loaded), 44, str(len(loaded)) + " nodes through the entrypoint")
         self.assertEqual(len(loaded), len(GOLDEN_NODES))
         ids = [cls.GET_SCHEMA().node_id for cls in loaded]
         self.assertTrue(all(ids), "a node has no node_id")

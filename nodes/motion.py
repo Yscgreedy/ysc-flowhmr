@@ -334,29 +334,6 @@ class FlowHMRHandRefine(io.ComfyNode):
         return io.NodeOutput(refined, report)
 
 
-class FlowHMRMotionInfo(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRMotionInfo",
-            display_name="FlowHMR Motion Info",
-            category=CATEGORY,
-            inputs=[
-                MOTION.Input("motion"),
-            ],
-            outputs=[
-                io.Int.Output("frames"),
-                io.Float.Output("seconds"),
-                io.String.Output("summary"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, motion) -> io.NodeOutput:
-        stats = motionops.summarize(motion, float(motion.get("fps", 30.0)))
-        return io.NodeOutput(stats["frames"], stats["seconds"], _summary(motion))
-
-
 def _halving(level):
     """One rung per halving, down to a single item: the shape every stage here trades."""
     ladder = [max(int(level), 1)]

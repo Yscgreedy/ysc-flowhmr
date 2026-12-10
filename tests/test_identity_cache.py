@@ -266,7 +266,7 @@ class Files(unittest.TestCase):
 
 
 class NodeReport(unittest.TestCase):
-    """FlowHMRTokenCache's report: identity, key, hit, and why not."""
+    """SAM3DFeatureExtract's cache report: identity, key, hit, and why not."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -284,12 +284,12 @@ class NodeReport(unittest.TestCase):
         self.image = _image(self.frames)
         self.boxes = torch.from_numpy(_boxes(len(self.frames)))
         self.intrinsic = torch.from_numpy(_intrinsic())
-        self.node = perception.FlowHMRTokenCache
+        self.node = perception.SAM3DFeatureExtract
 
     def _extract(self):
-        """Unwired sam3d: a hit returns, a miss asks for the model by raising."""
-        return self.node.execute(self.image, self.boxes, 1, "", sam3d=None,
-                                 intrinsics=self.intrinsic).args
+        """read_only cache_mode: a hit returns, a miss fails without loading weights."""
+        return self.node.execute(self.image, self.boxes, "model.ckpt", "auto", 1,
+                                 cache_mode="read_only", intrinsics=self.intrinsic).args
 
     def _write(self, names, frames=4):
         tokens.save(self.cache / f"{names['key']}.npz",

@@ -427,8 +427,8 @@ class ExportReportTest(unittest.TestCase):
 
     def test_the_export_report_names_schema_producer_truth_and_fields(self):
         motion = _motion(frames=8)
-        path, report = exporting.FlowHMRExportNPZ.execute(
-            motion, BODY, str(Path(self.folder.name) / "motion.npz"), 0).args
+        path, report = exporting.FlowHMRExport.execute(
+            motion, BODY, "npz", str(Path(self.folder.name) / "motion.npz"), 0).args
         self.assertTrue(Path(path).is_file(), report)
         self.assertIn(f"schema {export.SCHEMA_VERSION}", report)
         self.assertIn(f"producer {version.__version__}", report)
@@ -438,8 +438,8 @@ class ExportReportTest(unittest.TestCase):
 
     def test_three_spans_print_as_three_intervals(self):
         motion = _motion(frames=48, spans=[[0, 16], [16, 32], [32, 48]])
-        _, report = exporting.FlowHMRExportNPZ.execute(
-            motion, BODY, str(Path(self.folder.name) / "takes.npz"), 0).args
+        _, report = exporting.FlowHMRExport.execute(
+            motion, BODY, "npz", str(Path(self.folder.name) / "takes.npz"), 0).args
         self.assertIn("spans [0,16) [16,32) [32,48)", report)
 
     def test_the_load_report_names_which_side_of_the_schema_the_file_is_on(self):

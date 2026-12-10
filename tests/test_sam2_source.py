@@ -23,6 +23,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import comfy_stub
 import cv2
@@ -241,12 +242,13 @@ class Report(unittest.TestCase):
                            for _ in range(len(self.clip))]
 
     def _run(self):
-        return segmentation.FlowHMRSAM2Segment.execute(
-            StubPredictor(), self.image, self.detections, anchor_frame=0, people=1,
-            precision="float32").args
+        with mock.patch.object(segmentation, "_load_sam2", return_value=StubPredictor()):
+            return segmentation.FlowHMRSAM2Segment.execute(
+                self.image, "sam2.1_hiera_small.pt", "auto", self.detections,
+                anchor_frame=0, people=1, precision="float32").args
 
     def test_the_report_names_the_mask_frame_source(self):
-        segments, report = self._run()
+        segments, report, _mask = self._run()
         self.assertIn("mask frames png", report)
         self.assertIn("MB temp", report)
         self.assertEqual(segments["frame_source"], "png")

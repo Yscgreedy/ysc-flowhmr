@@ -372,29 +372,6 @@ class FlowHMRGravityAlign(io.ComfyNode):
         return io.NodeOutput(aligned, report)
 
 
-class FlowHMRFingerLimits(io.ComfyNode):
-    """Cap finger joint rotations at anatomical maxima."""
-
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRFingerLimits",
-            display_name="Motion Finger Limits",
-            category=CATEGORY,
-            inputs=[
-                Motion.Input("motion"),
-                io.Float.Input("strength", default=1.0, min=0.0, max=1.0, step=0.05),
-            ],
-            outputs=[
-                Motion.Output("motion"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, motion, strength) -> io.NodeOutput:
-        return io.NodeOutput(motionops.clamp_finger_limits(motion, strength))
-
-
 class FlowHMRMotionTransform(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:

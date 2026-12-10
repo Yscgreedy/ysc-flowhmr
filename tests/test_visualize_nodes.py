@@ -78,8 +78,9 @@ def bones(image, frame=0):
 def draw(track, boxes=None, mode="orthographic"):
     image = torch.zeros((1, 256, 256, 3))
     joints = torch.from_numpy(track[None])
-    return visualize.FlowHMRDrawSkeleton.execute(
-        image, joints, 0, 2, 3, mode, 2.5, None, boxes).args[0]
+    return visualize.FlowHMRPreview3D.execute(
+        image, layout="overlay", joints=joints, index=0, thickness=2, radius=3,
+        mode=mode, distance=2.5, camera=None, boxes=boxes).args[0]
 
 
 class BoxFitTest(unittest.TestCase):
@@ -134,7 +135,7 @@ class Preview3DTest(unittest.TestCase):
         image = torch.full((2, 96, 128, 3), 0.5)
         joints = torch.from_numpy(np.stack([pose(), pose()]))
         out = visualize.FlowHMRPreview3D.execute(
-            image=image, joints=joints, boxes=None, index=0,
+            image=image, layout="side_by_side_3d", joints=joints, boxes=None, index=0,
             yaw_start_deg=15.0, yaw_step_deg=5.0, height=256).args[0]
 
         left_width = max(2, int(round(128 * 256 / 96 / 2.0)) * 2)
@@ -152,6 +153,24 @@ class Preview3DTest(unittest.TestCase):
                            "the 3D panel is an empty background")
         self.assertFalse(np.array_equal(pixels[0], pixels[1]),
                          "a 5 degree yaw step has to turn the view")
+
+    def test_preview_accepts_motion_and_body_without_joints(self):
+        class _FakeBody:
+            def to(self, _device):
+                return self
+
+            def joints(self, _rot6d, _shapes, _trans):
+                return torch.from_numpy(np.stack([pose(), pose()])[None])
+
+        image = torch.full((2, 96, 128, 3), 0.5)
+        motion = {
+            "rot6d": torch.zeros(1, 2, 52, 6),
+            "shapes": torch.zeros(1, 10),
+        }
+        out = visualize.FlowHMRPreview3D.execute(
+            image=image, layout="overlay", motion=motion, body=_FakeBody()).args[0]
+        self.assertEqual(tuple(out.shape), (2, 96, 128, 3))
+        self.assertGreater(int(bones(out, 0).sum()), 100)
 
 
 if __name__ == "__main__":

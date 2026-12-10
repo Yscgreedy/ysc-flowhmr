@@ -433,40 +433,6 @@ def blend_motion(first, second, alpha):
     return result
 
 
-def foot_lock(motion, joints, threshold=0.5, strength=0.6):
-    """Damp vertical drift while a foot is planted on the ground.
-
-    FlowHMR predicts foot contacts as 4 channels (left heel/toe, right heel/toe)
-    with a mean around 0.76, so a low threshold counts almost every frame as
-    contact and flattens vertical motion.  A frame only counts as planted when
-    the contact channel is above the threshold and the lowest foot is within
-    5 cm of the clip floor, which keeps jumps and steps intact.  The hold is a
-    recursion along the frames, so it runs per item: a batch of takes does not
-    share one mask.
-    """
-    contacts = motion.get("foot_contacts")
-    translation = motion.get("trans")
-    if contacts is None or translation is None or translation.shape[1] < 2:
-        return motion
-    foot_height = joints[:, :, (7, 8, 10, 11), 1].amin(dim=-1)
-    floor = foot_height.amin(dim=1, keepdim=True)
-    planted = ((contacts.amax(dim=-1) > threshold) & (foot_height <= floor + 0.05)).float()
-    if planted.sum() == 0:
-        return motion
-    height = translation[..., 1].clone()
-    for frame in range(1, height.shape[1]):
-        # One mask per item: a batch item whose foot is in the air keeps its own
-        # height instead of deciding the whole frame.
-        held = (planted[:, frame] > 0) & (planted[:, frame - 1] > 0)
-        height[:, frame] = torch.where(held, height[:, frame] * (1 - strength)
-                                       + height[:, frame - 1] * strength, height[:, frame])
-    result = dict(motion)
-    delta = torch.zeros_like(translation)
-    delta[..., 1] = height - translation[..., 1]
-    result["trans"] = translation + delta
-    return result
-
-
 def clamp_finger_limits(motion, strength=1.0):
     """Cap every finger joint's total rotation at an anatomical maximum.
 

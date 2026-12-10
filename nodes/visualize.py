@@ -28,49 +28,26 @@ JOINTS = io.Custom("JOINTS")
 BOXES = io.Custom("FLOWHMR_BOXES")
 CAMERA = io.Custom("FLOWHMR_CAMERA")
 MOTION = io.Custom("FLOWHMR_MOTION")
+BODY = io.Custom("FLOWHMR_BODY")
 
 
-class FlowHMRDrawSkeleton(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRDrawSkeleton",
-            display_name="Draw Skeleton",
-            category=CATEGORY,
-            inputs=[
-                io.Image.Input("image"),
-                JOINTS.Input("joints"),
-                io.Int.Input("index", default=0, min=0, max=63, step=1),
-                io.Int.Input("thickness", default=2, min=1, max=12, step=1),
-                io.Int.Input("radius", default=3, min=0, max=16, step=1),
-                io.Combo.Input("mode", options=["orthographic", "camera"], default="orthographic"),
-                io.Float.Input("distance", default=2.5, min=0.5, max=20.0, step=0.1),
-                CAMERA.Input("camera", optional=True),
-                BOXES.Input("boxes", optional=True,
-                            tooltip="Optional tracked person boxes; fits the skeleton to each frame's box height and bottom instead of locking the pelvis at frame center."),
-            ],
-            outputs=[
-                io.Image.Output("image"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, image, joints, index, thickness, radius, mode, distance,
-                camera=None, boxes=None) -> io.NodeOutput:
-        frames = _support.frames_view(image)
-        height, width = frames[0].shape[:2]
+def _resolve_joints_track(joints, motion, body, index):
+    if joints is not None:
         track = joints[index] if joints.dim() == 4 else joints
-        track = track.detach().cpu().numpy()
-        if boxes is not None and mode == "orthographic":
-            projected = _fit_to_boxes(track, boxes, width, height)
-        else:
-            projected = _project(track, width, height, camera if mode == "camera" else None, distance)
-        out = []
-        for frame_index, frame in enumerate(frames):
-            canvas = frame.copy()
-            _draw_skeleton(canvas, projected[min(frame_index, projected.shape[0] - 1)], thickness, radius)
-            out.append(canvas)
-        return io.NodeOutput(_support.frames_to_image(out))
+        return track.detach().cpu().numpy()
+    if motion is not None and body is not None:
+        rot6d = motion["rot6d"]
+        if index >= rot6d.shape[0]:
+            raise IndexError(f"batch is {rot6d.shape[0]}, cannot pick {index}")
+        rot6d_i = rot6d[index:index + 1]
+        shapes_i = motion["shapes"][index:index + 1]
+        trans = motion.get("trans")
+        trans_i = None if trans is None else trans[index:index + 1]
+        body = body.to(rot6d_i.device)
+        with torch.inference_mode():
+            evaluated = body.joints(rot6d_i, shapes_i, trans_i)
+        return evaluated[0].detach().cpu().numpy()
+    raise ValueError("FlowHMRPreview3D requires either joints or both motion and body")
 
 
 class FlowHMRPreview3D(io.ComfyNode):
@@ -78,14 +55,25 @@ class FlowHMRPreview3D(io.ComfyNode):
     def define_schema(cls) -> io.Schema:
         return io.Schema(
             node_id="FlowHMRPreview3D",
-            display_name="Preview 3D Skeleton",
+            display_name="Preview Skeleton (2D / 3D)",
             category=CATEGORY,
             inputs=[
                 io.Image.Input("image"),
-                JOINTS.Input("joints"),
+                io.Combo.Input("layout", options=["side_by_side_3d", "overlay"], default="side_by_side_3d"),
+                JOINTS.Input("joints", optional=True,
+                             tooltip="Pre-evaluated 3D joints. Optional when motion and body are wired."),
+                MOTION.Input("motion", optional=True,
+                             tooltip="Optional motion (used with body when joints is unwired)."),
+                BODY.Input("body", optional=True,
+                           tooltip="Optional SMPL-H body (used with motion when joints is unwired)."),
                 BOXES.Input("boxes", optional=True,
-                            tooltip="Tracked person boxes; the left panel fits the skeleton to them the way Draw Skeleton does."),
+                            tooltip="Tracked person boxes; fits the 2D overlay skeleton to each frame's box height and bottom."),
+                CAMERA.Input("camera", optional=True),
                 io.Int.Input("index", default=0, min=0, max=63, step=1, optional=True),
+                io.Combo.Input("mode", options=["orthographic", "camera"], default="orthographic", optional=True),
+                io.Float.Input("distance", default=2.5, min=0.5, max=20.0, step=0.1, optional=True),
+                io.Int.Input("thickness", default=2, min=1, max=12, step=1, optional=True),
+                io.Int.Input("radius", default=3, min=0, max=16, step=1, optional=True),
                 io.Float.Input("yaw_start_deg", default=15.0, min=-360.0, max=360.0, step=1.0, optional=True),
                 io.Float.Input("yaw_step_deg", default=5.0, min=-45.0, max=45.0, step=0.5, optional=True),
                 io.Int.Input("height", default=720, min=256, max=1440, step=16, optional=True),
@@ -96,16 +84,23 @@ class FlowHMRPreview3D(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, image, joints, boxes=None, index=0, yaw_start_deg=15.0,
-                yaw_step_deg=5.0, height=720) -> io.NodeOutput:
+    def execute(cls, image, layout="side_by_side_3d", joints=None, motion=None, body=None,
+                boxes=None, camera=None, index=0, mode="orthographic", distance=2.5,
+                thickness=2, radius=3, yaw_start_deg=15.0, yaw_step_deg=5.0, height=720) -> io.NodeOutput:
         frames = _support.frames_view(image)
         source_height, source_width = frames[0].shape[:2]
-        track = joints[index] if joints.dim() == 4 else joints
-        track = track.detach().cpu().numpy()
-        if boxes is not None:
+        track = _resolve_joints_track(joints, motion, body, int(index))
+        if boxes is not None and mode == "orthographic":
             overlay = _fit_to_boxes(track, boxes, source_width, source_height)
         else:
-            overlay = _orthographic(track, source_width, source_height)
+            overlay = _project(track, source_width, source_height, camera if mode == "camera" else None, distance)
+        if layout == "overlay":
+            out = []
+            for frame_index, frame in enumerate(frames):
+                canvas = frame.copy()
+                _draw_skeleton(canvas, overlay[min(frame_index, overlay.shape[0] - 1)], thickness, radius)
+                out.append(canvas)
+            return io.NodeOutput(_support.frames_to_image(out))
         # Round to an even width so H.264 / VHS_VideoCombine encoders accept the output.
         left_width = max(2, int(round(source_width * height / source_height / 2.0)) * 2)
         left_scale = np.array([left_width / source_width, height / source_height], dtype=np.float32)

@@ -10,38 +10,40 @@
   },
   "2": {
     "class_type": "SMPLHBodyLoader",
-    "inputs": {"variant": "auto", "device": "auto"}
-  },
-  "3": {
-    "class_type": "YOLOXLoader",
-    "inputs": {"checkpoint": "yolox_l.pth", "device": "auto", "bn_mode": "running"}
-  },
-  "4": {
-    "class_type": "SAM3DLoader",
     "inputs": {
-      "sam3d_source": "",
-      "checkpoint": "model.ckpt",
+      "variant": "auto",
       "device": "auto"
     }
   },
   "5": {
     "class_type": "LoadImage",
-    "inputs": {"image": "example.png", "upload": "image"}
+    "inputs": {
+      "image": "example.png",
+      "upload": "image"
+    }
   },
   "7": {
     "class_type": "FlowHMRPersonDetections",
     "inputs": {
-      "detector": ["3", 0],
-      "image": ["5", 0],
+      "image": [
+        "5",
+        0
+      ],
       "score_threshold": 0.35,
       "iou_threshold": 0.45,
-      "input_size": 640
+      "input_size": 640,
+      "checkpoint": "yolox_l.pth",
+      "device": "auto",
+      "bn_mode": "running"
     }
   },
   "7.1": {
     "class_type": "FlowHMRPersonTracker",
     "inputs": {
-      "detections": ["7", 0],
+      "detections": [
+        "7",
+        0
+      ],
       "high_threshold": 0.5,
       "low_threshold": 0.1,
       "iou_threshold": 0.3,
@@ -54,21 +56,40 @@
   "8": {
     "class_type": "SAM3DFeatureExtract",
     "inputs": {
-      "sam3d": ["4", 0],
-      "image": ["5", 0],
-      "boxes": ["7.1", 0],
-      "hand_stride": 2
+      "image": [
+        "5",
+        0
+      ],
+      "boxes": [
+        "7.1",
+        0
+      ],
+      "hand_stride": 2,
+      "checkpoint": "model.ckpt",
+      "device": "auto",
+      "sam3d_source": ""
     }
   },
   "11": {
     "class_type": "FlowHMRFeatureAssemble",
-    "inputs": {"tokens": ["8", 0]}
+    "inputs": {
+      "tokens": [
+        "8",
+        0
+      ]
+    }
   },
   "12": {
     "class_type": "FlowHMRMotionSampler",
     "inputs": {
-      "model": ["1", 0],
-      "feature": ["11", 0],
+      "model": [
+        "1",
+        0
+      ],
+      "feature": [
+        "11",
+        0
+      ],
       "steps": 20,
       "solver": "euler",
       "cfg_scale": 1.0,
@@ -80,17 +101,41 @@
   },
   "13": {
     "class_type": "FlowHMRMotionDecode",
-    "inputs": {"model": ["1", 0], "latent": ["12", 0], "body": ["2", 0]}
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "latent": [
+        "12",
+        0
+      ],
+      "body": [
+        "2",
+        0
+      ]
+    }
   },
   "20": {
     "class_type": "FlowHMRModelLoader",
-    "inputs": {"checkpoint": "flowhmr_base.ckpt", "precision": "bfloat16", "device": "auto", "use_sibling_config": true}
+    "inputs": {
+      "checkpoint": "flowhmr_base.ckpt",
+      "precision": "bfloat16",
+      "device": "auto",
+      "use_sibling_config": true
+    }
   },
   "21": {
     "class_type": "FlowHMRMotionSampler",
     "inputs": {
-      "model": ["20", 0],
-      "feature": ["11", 0],
+      "model": [
+        "20",
+        0
+      ],
+      "feature": [
+        "11",
+        0
+      ],
       "steps": 20,
       "solver": "euler",
       "cfg_scale": 1.0,
@@ -102,18 +147,53 @@
   },
   "22": {
     "class_type": "FlowHMRMotionDecode",
-    "inputs": {"model": ["20", 0], "latent": ["21", 0], "body": ["2", 0]}
+    "inputs": {
+      "model": [
+        "20",
+        0
+      ],
+      "latent": [
+        "21",
+        0
+      ],
+      "body": [
+        "2",
+        0
+      ]
+    }
   },
   "23": {
     "class_type": "FlowHMRTorsoOptimize",
-    "inputs": {"motion": ["13", 0], "base_motion": ["22", 0], "body": ["2", 0]}
+    "inputs": {
+      "motion": [
+        "13",
+        0
+      ],
+      "base_motion": [
+        "22",
+        0
+      ],
+      "body": [
+        "2",
+        0
+      ]
+    }
   },
   "24": {
     "class_type": "FlowHMRHandRefine",
     "inputs": {
-      "motion": ["23", 0],
-      "image": ["5", 0],
-      "hand_boxes": ["8", 1],
+      "motion": [
+        "23",
+        0
+      ],
+      "image": [
+        "5",
+        0
+      ],
+      "hand_boxes": [
+        "8",
+        1
+      ],
       "hamer_source": "",
       "checkpoint": "hamer.ckpt",
       "stride": 1,
@@ -124,8 +204,14 @@
   "15": {
     "class_type": "FlowHMRPostprocess",
     "inputs": {
-      "motion": ["24", 0],
-      "body": ["2", 0],
+      "motion": [
+        "24",
+        0
+      ],
+      "body": [
+        "2",
+        0
+      ],
       "filter_sigma_seconds": 0.12,
       "contact_ik": true,
       "sole_level": true,
@@ -136,27 +222,65 @@
   },
   "16": {
     "class_type": "FlowHMRMotionToJoints",
-    "inputs": {"motion": ["15", 0], "body": ["2", 0], "index": 0}
+    "inputs": {
+      "motion": [
+        "15",
+        0
+      ],
+      "body": [
+        "2",
+        0
+      ],
+      "index": 0
+    }
   },
   "17": {
-    "class_type": "FlowHMRDrawSkeleton",
+    "class_type": "FlowHMRPreview3D",
     "inputs": {
-      "image": ["5", 0],
-      "joints": ["16", 0],
-      "boxes": ["7.1", 0],
+      "image": [
+        "5",
+        0
+      ],
+      "joints": [
+        "16",
+        0
+      ],
+      "boxes": [
+        "7.1",
+        0
+      ],
       "index": 0,
       "thickness": 2,
       "radius": 3,
       "mode": "orthographic",
-      "distance": 2.5
+      "distance": 2.5,
+      "layout": "overlay"
     }
   },
   "18": {
     "class_type": "SaveImage",
-    "inputs": {"images": ["17", 0], "filename_prefix": "flowhmr_skeleton"}
+    "inputs": {
+      "images": [
+        "17",
+        0
+      ],
+      "filename_prefix": "flowhmr_skeleton"
+    }
   },
   "19": {
-    "class_type": "FlowHMRExportNPZ",
-    "inputs": {"motion": ["15", 0], "body": ["2", 0], "filename": "flowhmr_motion", "index": 0}
+    "class_type": "FlowHMRExport",
+    "inputs": {
+      "motion": [
+        "15",
+        0
+      ],
+      "body": [
+        "2",
+        0
+      ],
+      "filename": "flowhmr_motion",
+      "index": 0,
+      "format": "npz"
+    }
   }
 }

@@ -93,7 +93,8 @@
           "sam2",
           "vggt",
           "yolox",
-          "hamer"
+          "hamer",
+          "moge2"
         ],
         {
           "default": "all"
@@ -246,7 +247,11 @@
         "horizontal_fov"
       ],
       [
-        "camera"
+        "camera",
+        "checkpoint",
+        "device",
+        "offload_after",
+        "moge_source"
       ]
     ],
     "inputs": {
@@ -256,7 +261,8 @@
       "mode": [
         [
           "auto_focal",
-          "fov_degrees"
+          "fov_degrees",
+          "moge2"
         ],
         {
           "default": "auto_focal"
@@ -273,6 +279,38 @@
       ],
       "camera": [
         "FLOWHMR_CAMERA"
+      ],
+      "checkpoint": [
+        [
+          "moge_2_vitl_normal_fp16.safetensors"
+        ],
+        {
+          "tooltip": "MoGe-2 checkpoint under models/geometry_estimation/ (used when mode='moge2')."
+        }
+      ],
+      "device": [
+        [
+          "auto",
+          "cuda",
+          "cpu"
+        ],
+        {
+          "default": "auto"
+        }
+      ],
+      "offload_after": [
+        "BOOLEAN",
+        {
+          "tooltip": "Move MoGe-2 weights back to CPU after estimating intrinsics.",
+          "default": true
+        }
+      ],
+      "moge_source": [
+        "STRING",
+        {
+          "tooltip": "Optional path to local MoGe repo when `moge` is not installed in Python.",
+          "default": ""
+        }
       ]
     },
     "hidden": []

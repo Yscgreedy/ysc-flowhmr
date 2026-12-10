@@ -16,6 +16,7 @@ MODEL_FOLDERS = {
     "flowhmr_perception": "flowhmr_perception",
     "flowhmr_body": "flowhmr_body",
     "hamer": "hamer",
+    "geometry_estimation": "geometry_estimation",
 }
 
 for name, folder in MODEL_FOLDERS.items():

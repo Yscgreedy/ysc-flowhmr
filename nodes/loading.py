@@ -108,7 +108,7 @@ class FlowHMRModelUnload(io.ComfyNode):
             category=CATEGORY,
             inputs=[
                 io.Combo.Input("scope", options=["all", "flowhmr", "flowhmr_base", "body", "sam3d", "sam2",
-                                                 "vggt", "yolox", "hamer"], default="all"),
+                                                 "vggt", "yolox", "hamer", "moge2"], default="all"),
                 io.AnyType.Input("trigger", optional=True,
                                  tooltip="Wire any upstream output here to ensure unload runs after it."),
             ],

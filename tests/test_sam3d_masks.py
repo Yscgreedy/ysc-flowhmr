@@ -178,11 +178,10 @@ class Masks(unittest.TestCase):
     def test_pin_batch_runs_once_per_merged_batch_not_per_frame(self):
         from unittest import mock
         pin_calls = []
-        orig_pin = sam3d_adapter._pin_batch
 
         def record_pin(batch):
             pin_calls.append(tuple(batch["img"].shape))
-            return orig_pin(batch)
+            return batch
 
         self.body.device = torch.device("cuda")
         try:

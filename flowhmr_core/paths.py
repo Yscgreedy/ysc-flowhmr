@@ -18,6 +18,7 @@ FOLDER_FLOWHMR = "flowhmr"
 FOLDER_PERCEPTION = "flowhmr_perception"
 FOLDER_BODY = "flowhmr_body"
 FOLDER_HAMER = "hamer"
+FOLDER_GEOMETRY = "geometry_estimation"
 
 FLOWHMR_CKPT = "flowhmr_latest.ckpt"
 FLOWHMR_BASE_CKPT = "flowhmr_base.ckpt"
@@ -31,6 +32,7 @@ VGGT_CKPT = "vggt_omega_1b_512.pt"
 YOLOX_CKPT = "yolox_l.pth"
 SAM2_CKPT = "sam2/sam2.1_hiera_small.pt"
 GEOCALIB_CKPT = "geocalib/pinhole.tar"
+MOGE2_CKPT = "moge_2_vitl_normal_fp16.safetensors"
 HAMER_CKPT = "hamer.ckpt"
 # Only the HaMeR hand refinement needs these; the body path never loads them.
 MANO_LEFT = "mano_v1_2/models/MANO_LEFT.pkl"
@@ -68,7 +70,7 @@ BODY_VARIANTS = {
 def _registered_roots():
     roots = []
     if folder_paths is not None:
-        for name in (FOLDER_FLOWHMR, FOLDER_PERCEPTION, FOLDER_BODY, FOLDER_HAMER):
+        for name in (FOLDER_FLOWHMR, FOLDER_PERCEPTION, FOLDER_BODY, FOLDER_HAMER, FOLDER_GEOMETRY):
             for path in folder_paths.get_folder_paths(name):
                 roots.append(Path(path))
     for item in os.environ.get("FLOWHMR_MODELS_ROOT", "").split(os.pathsep):
@@ -178,6 +180,7 @@ def optional_report():
         ("SAM 3D Body", f"{SAM3D_ROOT}/{SAM3D_CKPT}", (FOLDER_PERCEPTION,), True),
         ("SAM 3D MHR head", f"{SAM3D_ROOT}/{SAM3D_MHR}", (FOLDER_PERCEPTION,), True),
         ("VGGT-Omega", VGGT_CKPT, (FOLDER_PERCEPTION,), False),
+        ("MoGe-2 (intrinsics)", MOGE2_CKPT, (FOLDER_GEOMETRY, FOLDER_PERCEPTION), False),
         ("SAM 2.1 (crossing)", SAM2_CKPT, (FOLDER_PERCEPTION,), False),
         ("SMPL J regressor", J_REGRESSOR, (FOLDER_BODY, "body_models"), True),
         ("HaMeR", HAMER_CKPT, (FOLDER_HAMER,), False),

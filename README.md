@@ -40,6 +40,8 @@ ComfyUI/models/
 │   │   └── assets/mhr_model.pt          必装
 │   ├── vggt_omega_1b_512.pt             可选   运镜相机估计
 │   └── sam2/sam2.1_hiera_small.pt       可选   交叉遮挡分割
+├── geometry_estimation/
+│   └── moge_2_vitl_normal_fp16.safetensors 可选 Camera Intrinsics(mode=moge2) 单目内参估计
 ├── flowhmr_body/
 │   ├── smplh/neutral/model.npz          必装   SMPL-H 中性体型（支持 .npz/.pkl）
 │   ├── smpl_neutral_J_regressor.pt      必装
@@ -103,7 +105,7 @@ LoadImage / VHS_LoadVideo
 - **HaMeR 手指精修顺序**：`HaMeR → Motion Finger Limits → Motion Filter(finger_sigma)`；在 8 GB 显存卡上先卸载 SAM 3D（约 3.5 GB）再加载 HaMeR（约 2.75 GB）。
 - **Token 缓存复用**：`SAM 3D Body Tokens`（`cache_mode=auto`）按输入与构建身份哈希落盘，命中时直接跳过 SAM 3D 权重加载与推理；`cache_mode=read_only` 可在未命中时直接报错而不加载模型。
 - **导出坐标约定**：NPZ/JSON/CSV 与上游桌面版一致（根节点绕 Y 轴转 180°，`trans` 的 x/z 取反）；GLB 为 T-pose 蒙皮网格与 52 骨骼，可用 `rig` 参数切换 `smplh`/`mixamo`/`rigify`/`vrm` 命名并在 Blender 中直接世界空间重定向。FBX / VMD / VRMA 导出留在 Blender 侧完成。
-- **显存与序列上限**：MMDiT 建议选 `bfloat16`（约 0.95 GB 峰值）；固定机位无需 VGGT（4.26 GB）；VGGT 单次采样上限 64 帧；FlowHMR 单段 `max_frame` 为 360 帧（30 fps 约 12 秒），更长片段请切段后用 `Motion Concat` 拼接。
+- **显存与序列上限**：MMDiT 建议选 `bfloat16`（约 0.95 GB 峰值）；固定机位无需 VGGT（4.26 GB），如需更准的单目焦距内参可在 `Camera Intrinsics` 选 `mode=moge2`（约 2.95 GB 峰值，默认用后自动卸载，且无需再对固定机位输出叠加 `Gravity Align`）。VGGT 单次采样上限 64 帧；FlowHMR 单段 `max_frame` 为 360 帧（30 fps 约 12 秒），更长片段请切段后用 `Motion Concat` 拼接。
 
 ## 4 排错
 

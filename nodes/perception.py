@@ -11,6 +11,7 @@ import torch
 from comfy_api.latest import io
 
 from ..flowhmr_core import geocalib_adapter
+from ..flowhmr_core import moge_adapter
 from ..flowhmr_core import paths as core_paths
 from ..flowhmr_core import sources
 from ..flowhmr_core import static_check
@@ -627,9 +628,18 @@ class FlowHMRIntrinsics(io.ComfyNode):
             category=CATEGORY,
             inputs=[
                 io.Image.Input("image"),
-                io.Combo.Input("mode", options=["auto_focal", "fov_degrees"], default="auto_focal"),
+                io.Combo.Input("mode", options=["auto_focal", "fov_degrees", "moge2"], default="auto_focal"),
                 io.Float.Input("horizontal_fov", default=60.0, min=5.0, max=170.0, step=0.5),
                 CAMERA.Input("camera", optional=True),
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(core_paths.FOLDER_GEOMETRY, core_paths.MOGE2_CKPT),
+                               optional=True,
+                               tooltip="MoGe-2 checkpoint under models/geometry_estimation/ (used when mode='moge2')."),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto", optional=True),
+                io.Boolean.Input("offload_after", default=True, optional=True,
+                                 tooltip="Move MoGe-2 weights back to CPU after estimating intrinsics."),
+                io.String.Input("moge_source", default="", multiline=False, optional=True,
+                                tooltip="Optional path to local MoGe repo when `moge` is not installed in Python."),
             ],
             outputs=[
                 INTRINSICS.Output("intrinsics"),
@@ -637,7 +647,9 @@ class FlowHMRIntrinsics(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, image, mode, horizontal_fov, camera=None) -> io.NodeOutput:
+    def execute(cls, image, mode, horizontal_fov, camera=None,
+                checkpoint=core_paths.MOGE2_CKPT, device="auto",
+                offload_after=True, moge_source="") -> io.NodeOutput:
         frames = int(image.shape[0])
         # A measured intrinsic is what the model conditions on; the image-based
         # fallbacks below only cover clips without a camera estimate.
@@ -652,6 +664,22 @@ class FlowHMRIntrinsics(io.ComfyNode):
         height, width = image.shape[1], image.shape[2]
         if mode == "auto_focal":
             return io.NodeOutput(vggt_adapter.intrinsic_from_image(image[0].permute(2, 0, 1)))
+        if mode == "moge2":
+            ckpt = (_support.resolve_model_file(core_paths.FOLDER_GEOMETRY, checkpoint, core_paths.MOGE2_CKPT)
+                    or _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.MOGE2_CKPT))
+            ckpt = _support.require(ckpt, f"MoGe-2 checkpoint not found under models/{core_paths.FOLDER_GEOMETRY}")
+            target = _support.torch_device(device)
+            key = ("moge2", os.path.abspath(ckpt), str(target))
+            model = _cache.get(key) or _cache.put(
+                key, moge_adapter.load_moge2(ckpt, device=target, source_dir=moge_source))
+            model.activate(target)
+            try:
+                matrix = moge_adapter.estimate_intrinsics(model, _support.frames_view(image))
+            finally:
+                if offload_after:
+                    model.cpu()
+                    _support.free_memory()
+            return io.NodeOutput(matrix)
         focal = (width * 0.5) / float(np.tan(np.radians(horizontal_fov) * 0.5))
         matrix = torch.tensor([[focal, 0.0, width / 2.0],
                                [0.0, focal, height / 2.0],

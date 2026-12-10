@@ -8,7 +8,9 @@ back one token per person row.
     python -m unittest tests.test_sam3d_masks
 """
 
+import importlib
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -172,6 +174,55 @@ class Masks(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._extract(np.zeros((3, SIZE, SIZE), dtype=bool))
         self.assertEqual(CALLS, [], "the count is checked before the body pass starts")
+
+    def test_pin_batch_runs_once_per_merged_batch_not_per_frame(self):
+        from unittest import mock
+        pin_calls = []
+        orig_pin = sam3d_adapter._pin_batch
+
+        def record_pin(batch):
+            pin_calls.append(tuple(batch["img"].shape))
+            return orig_pin(batch)
+
+        self.body.device = torch.device("cuda")
+        try:
+            with mock.patch.object(sam3d_adapter.torch.cuda.device, "__enter__", return_value=None), \
+                 mock.patch.object(sam3d_adapter.torch.cuda.device, "__exit__", return_value=False), \
+                 mock.patch.object(sam3d_adapter.vram, "info", return_value={"free": 6 << 30}), \
+                 mock.patch.object(sam3d_adapter, "_pin_batch", side_effect=record_pin), \
+                 mock.patch.object(sam3d_adapter, "_to_device", side_effect=lambda b, _d: b):
+                self._extract(count=2)
+        finally:
+            self.body.device = torch.device("cpu")
+        # 1 merged body batch of 2 frames + 1 merged hand batch of 2 frames = 2 pin calls.
+        self.assertEqual(len(pin_calls), 2)
+
+    def test_worker_jobs_and_stages_forward_masks(self):
+        from unittest import mock
+        worker_jobs = importlib.import_module("flowhmr_core.worker.jobs")
+        worker_stages = importlib.import_module("flowhmr_core.worker.stages")
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_dir = Path(tmp) / "sam3d"
+            (ckpt_dir / "assets").mkdir(parents=True)
+            ckpt = ckpt_dir / "model.ckpt"
+            mhr = ckpt_dir / "assets" / "mhr_model.pt"
+            ckpt.write_bytes(b"ckpt")
+            mhr.write_bytes(b"mhr")
+            handle = sam3d_adapter.LazySam3DBody(tmp, str(ckpt), str(mhr), device="cpu")
+            frames = self._frames(2)
+            boxes = np.tile(np.array([[4.0, 4.0, 12.0, 12.0]], np.float32), (2, 1))
+            cams = self._cameras(2)
+            masks = np.zeros((2, SIZE, SIZE), dtype=np.uint8)
+            masks[0, 2:6, 2:6] = 255
+            with mock.patch.object(worker_jobs, "_loaded_tree", return_value=tmp), \
+                 mock.patch.object(worker_jobs.payload, "shm_enabled", return_value=False):
+                with worker_jobs.sam3d(handle, frames, boxes, cams, masks=masks) as job:
+                    with mock.patch.object(worker_stages, "_sam3d", return_value=(self.body, {"loaded": False, "seconds": 0.0})):
+                        event = worker_stages.sam3d_tokens(job, lambda *_a, **_kw: None, mock.MagicMock(check=lambda: None))
+            self.assertEqual(event["frames"], 2)
+            self.assertEqual(len(CALLS[:2]), 2)
+            self.assertIn("masks", CALLS[0])
+            self.assertEqual(int(CALLS[0]["masks"].sum()), 16)
 
 
 if __name__ == "__main__":

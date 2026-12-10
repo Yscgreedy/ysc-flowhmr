@@ -12,12 +12,14 @@ import contextlib
 import os
 import shutil
 import tempfile
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from . import vram
 
@@ -109,27 +111,100 @@ def _frame_files(frames, frame_dir, frame_format):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def _supports_memory_state(predictor):
+    return hasattr(predictor, "image_size") and callable(getattr(predictor, "_get_image_feature", None))
+
+
+def _prepare_memory_images(frames, image_size, compute_device, offload_video_to_cpu):
+    """Resize and normalize RGB uint8 frames directly in memory without PNG disk I/O."""
+    total = len(frames)
+    device = torch.device(compute_device)
+    target_device = torch.device("cpu") if offload_video_to_cpu else device
+    images = torch.empty((total, 3, image_size, image_size), dtype=torch.float32, device=target_device)
+    mean = torch.tensor((0.485, 0.456, 0.406), dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    std = torch.tensor((0.229, 0.224, 0.225), dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    chunk_size = 8
+    with torch.inference_mode():
+        for start in range(0, total, chunk_size):
+            stop = min(start + chunk_size, total)
+            chunk = torch.from_numpy(np.stack(frames[start:stop])).to(device=device, dtype=torch.float32)
+            chunk = chunk.permute(0, 3, 1, 2).div_(255.0)
+            resized = F.interpolate(chunk, size=(image_size, image_size), mode="bilinear",
+                                    align_corners=False, antialias=True)
+            resized.sub_(mean).div_(std)
+            images[start:stop] = resized.cpu() if offload_video_to_cpu else resized
+    return images
+
+
+def _init_state_from_memory(predictor, images, height, width, offload_video_to_cpu, offload_state_to_cpu):
+    """Build SAM 2.1 inference_state from pre-resized in-memory video tensors."""
+    compute_device = torch.device(getattr(predictor, "device", "cpu"))
+    inference_state = {
+        "images": images,
+        "num_frames": len(images),
+        "offload_video_to_cpu": offload_video_to_cpu,
+        "offload_state_to_cpu": offload_state_to_cpu,
+        "video_height": int(height),
+        "video_width": int(width),
+        "device": compute_device,
+        "storage_device": torch.device("cpu") if offload_state_to_cpu else compute_device,
+        "point_inputs_per_obj": {},
+        "mask_inputs_per_obj": {},
+        "cached_features": {},
+        "constants": {},
+        "obj_id_to_idx": OrderedDict(),
+        "obj_idx_to_id": OrderedDict(),
+        "obj_ids": [],
+        "output_dict_per_obj": {},
+        "temp_output_dict_per_obj": {},
+        "frames_tracked_per_obj": {},
+    }
+    predictor._get_image_feature(inference_state, frame_idx=0, batch_size=1)
+    return inference_state
+
+
 def segment(predictor, frames, anchor, boxes, precision="bfloat16", frame_dir=None,
-            frame_format="png"):
+            frame_format="memory"):
     """Propagate one box per person from the anchor frame in both directions.
 
     Returns packed masks (people, frames, bits), per-frame mask boxes and areas,
     plus the frame source the masks came out of.
     """
-    with _frame_files(frames, frame_dir, frame_format) as files:
-        return _propagate(predictor, frames, files, anchor, boxes, precision)
+    if frame_dir is None and frame_format == "memory" and _supports_memory_state(predictor):
+        offload_video = _offload_video_to_cpu(predictor, len(frames))
+        compute_device = getattr(predictor, "device", "cpu")
+        images = _prepare_memory_images(frames, int(predictor.image_size), compute_device, offload_video)
+        return _propagate(predictor, frames, (images, "memory", 0, offload_video), anchor, boxes, precision)
+    disk_format = "png" if frame_format == "memory" else frame_format
+    with _frame_files(frames, frame_dir, disk_format) as files:
+        root, frame_source, frame_bytes = files
+        return _propagate(predictor, frames, (root, frame_source, frame_bytes, None), anchor, boxes, precision)
 
 
 def segment_with_fallback(predictor, frames, anchor, boxes, precision="bfloat16",
-                          frame_format="png"):
+                          frame_format="memory"):
     """bf16 is an optimisation, not a requirement: retry once in fp32 without re-encoding frames."""
-    with _frame_files(frames, None, frame_format) as files:
+    if frame_format == "memory" and _supports_memory_state(predictor):
+        offload_video = _offload_video_to_cpu(predictor, len(frames))
+        compute_device = getattr(predictor, "device", "cpu")
+        images = _prepare_memory_images(frames, int(predictor.image_size), compute_device, offload_video)
+        source = (images, "memory", 0, offload_video)
         try:
-            return _propagate(predictor, frames, files, anchor, boxes, precision)
+            return _propagate(predictor, frames, source, anchor, boxes, precision)
         except RuntimeError:
             if precision != "bfloat16":
                 raise
-        return _propagate(predictor, frames, files, anchor, boxes, "float32")
+        return _propagate(predictor, frames, source, anchor, boxes, "float32")
+    disk_format = "png" if frame_format == "memory" else frame_format
+    with _frame_files(frames, None, disk_format) as files:
+        root, frame_source, frame_bytes = files
+        source = (root, frame_source, frame_bytes, None)
+        try:
+            return _propagate(predictor, frames, source, anchor, boxes, precision)
+        except RuntimeError:
+            if precision != "bfloat16":
+                raise
+        return _propagate(predictor, frames, source, anchor, boxes, "float32")
 
 
 def _offload_video_to_cpu(predictor, total_frames):
@@ -145,8 +220,8 @@ def _offload_video_to_cpu(predictor, total_frames):
         return True
 
 
-def _propagate(predictor, frames, files, anchor, boxes, precision):
-    root, frame_source, frame_bytes = files
+def _propagate(predictor, frames, source, anchor, boxes, precision):
+    source_data, frame_source, frame_bytes, preset_offload = source
     total = len(frames)
     height, width = frames[0].shape[:2]
     count = len(boxes)
@@ -154,13 +229,18 @@ def _propagate(predictor, frames, files, anchor, boxes, precision):
     mask_boxes = np.full((count, total, 4), np.nan, dtype=np.float32)
     areas = np.zeros((count, total), dtype=np.int64)
     seen = np.zeros(total, dtype=bool)
-    offload_video = _offload_video_to_cpu(predictor, total)
+    offload_video = _offload_video_to_cpu(predictor, total) if preset_offload is None else preset_offload
     directions = (False,) if int(anchor) <= 0 else (False, True)
     state = None
     try:
         with torch.inference_mode(), _autocast(predictor, precision), _no_progress():
-            state = predictor.init_state(video_path=str(root), offload_video_to_cpu=offload_video,
-                                         offload_state_to_cpu=True)
+            if frame_source == "memory":
+                state = _init_state_from_memory(predictor, source_data, height, width,
+                                                offload_video_to_cpu=offload_video,
+                                                offload_state_to_cpu=True)
+            else:
+                state = predictor.init_state(video_path=str(source_data), offload_video_to_cpu=offload_video,
+                                             offload_state_to_cpu=True)
             for object_id, box in enumerate(boxes, 1):
                 predictor.add_new_points_or_box(state, frame_idx=int(anchor), obj_id=object_id,
                                                 box=np.asarray(box, dtype=np.float32))

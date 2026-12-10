@@ -272,10 +272,10 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
     aux_hand_logits = np.full((total, 2), np.nan, dtype=np.float32)
 
     def capture_body(_module, _args, output):
-        body_tokens.append(output[0][:, 0].detach().clone())
+        body_tokens.append(output[0][:, 0].detach().float().clone())
 
     def capture_hand(_module, _args, output):
-        tokens = output[0][:, 0].detach().clone()
+        tokens = output[0][:, 0].detach().float().clone()
         # Stacked multi-frame hand crops flatten (B, 2) -> (B * 2, C); split back per frame.
         hand_tokens.append(tokens.reshape(-1, 2, tokens.shape[-1]))
         raise _HandTokensReady
@@ -286,12 +286,10 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
 
     def prepare_frame(image, box, camera, transform, mask=None):
         if mask is None:
-            batch = prepare_batch(image, transform, box[None], cam_int=camera[None])
-        else:
-            score = np.array([1.0 if mask.any() else 0.0], dtype=np.float32)
-            batch = prepare_batch(image, transform, box[None], masks=mask[None],
-                                  masks_score=score, cam_int=camera[None])
-        return _pin_batch(batch) if pin else batch
+            return prepare_batch(image, transform, box[None], cam_int=camera[None])
+        score = np.array([1.0 if mask.any() else 0.0], dtype=np.float32)
+        return prepare_batch(image, transform, box[None], masks=mask[None],
+                             masks_score=score, cam_int=camera[None])
 
     stride = max(int(hand_stride), 1)
     hand_frames = list(range(0, total, stride)) if hands else []
@@ -324,7 +322,7 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
                                           None if masks is None else masks[idx])
                             for idx in indices]
                 merged = prepared[0] if len(prepared) == 1 else _merge_frames(*prepared)
-                return _pin_batch(merged) if pin and len(prepared) > 1 else merged
+                return _pin_batch(merged) if pin else merged
 
             next_fut = pool.submit(_prep_body, batches[0])
             for b_idx, indices in enumerate(batches):
@@ -393,7 +391,7 @@ def extract_tokens(body_model, images, boxes, cameras, hands=True, hand_stride=1
                         prepare_frame(image, hand_pairs[index, 1].copy(), cameras[index], estimator.transform_hand),
                     ))
                 merged = per_frame[0] if len(per_frame) == 1 else _merge_frames(*per_frame)
-                return _pin_batch(merged) if pin and len(per_frame) > 1 else merged
+                return _pin_batch(merged) if pin else merged
 
             next_fut = pool.submit(_prep_hand, h_batches[0]) if h_batches else None
             for h_idx, indices in enumerate(h_batches):

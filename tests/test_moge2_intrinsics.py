@@ -34,9 +34,11 @@ class _StubMoGeInner:
         self.norm_fx = norm_fx
         self.norm_fy = norm_fy
         self.calls = 0
+        self.resolution_levels = []
 
-    def infer(self, chw):
+    def infer(self, chw, resolution_level=9):
         self.calls += 1
+        self.resolution_levels.append(resolution_level)
         assert chw.ndim == 3 and chw.shape[0] == 3
         k = torch.tensor(
             [[self.norm_fx, 0.0, 0.5], [0.0, self.norm_fy, 0.5], [0.0, 0.0, 1.0]],
@@ -64,10 +66,11 @@ class MoGeAdapterTests(unittest.TestCase):
     def test_estimate_intrinsics_scales_normalized_focal_to_pixels(self):
         stub = _StubMoGeModel(norm_fx=0.75, norm_fy=1.25)
         frames = torch.rand(12, 480, 640, 3)
-        k = moge_adapter.estimate_intrinsics(stub, frames, max_samples=4)
+        k = moge_adapter.estimate_intrinsics(stub, frames)
         self.assertEqual(tuple(k.shape), (3, 3))
         self.assertEqual(k.dtype, torch.float32)
         self.assertEqual(stub.model.calls, 4)
+        self.assertEqual(stub.model.resolution_levels, [5, 5, 5, 5])
         self.assertAlmostEqual(float(k[0, 0]), 0.75 * 640.0, places=3)
         self.assertAlmostEqual(float(k[1, 1]), 1.25 * 480.0, places=3)
         self.assertAlmostEqual(float(k[0, 2]), 320.0, places=3)

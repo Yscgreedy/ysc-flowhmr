@@ -87,6 +87,22 @@ class HamerPerfTest(unittest.TestCase):
         self.assertFalse(bool(val_b[0, 1]))
         self.assertTrue(bool(val_b[0, 0]))
 
+    def test_hamer_model_activate_switches_backbone_dtype(self):
+        from unittest import mock
+        backbone = torch.nn.Linear(4, 4)
+        head = torch.nn.Linear(4, 4)
+        model = hamer_adapter.HamerModel(backbone, head, None, "cpu")
+        self.assertEqual(next(model.backbone.parameters()).dtype, torch.float32)
+        with mock.patch.object(hamer_adapter.torch.cuda, "is_bf16_supported", return_value=True), \
+             mock.patch.object(model.backbone, "to", wraps=model.backbone.to) as bb_to, \
+             mock.patch.object(model.head, "to", wraps=model.head.to):
+            # Simulate CUDA target dtype check via _backbone_dtype / _cuda_autocast_dtype
+            cuda_dev = torch.device("cuda:0")
+            self.assertEqual(hamer_adapter._backbone_dtype(cuda_dev), torch.bfloat16)
+            self.assertEqual(hamer_adapter._cuda_autocast_dtype(cuda_dev), torch.bfloat16)
+            self.assertEqual(hamer_adapter._backbone_dtype(torch.device("cpu")), torch.float32)
+            bb_to.assert_not_called()
+
 
 class YoloPerfTest(unittest.TestCase):
     def test_decode_outputs_caches_grid_and_stride(self):

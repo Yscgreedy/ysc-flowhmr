@@ -35,6 +35,18 @@ def _read_mano(path):
     return arrays
 
 
+def _cuda_autocast_dtype(device):
+    if getattr(device, "type", "cpu") == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
+def _backbone_dtype(device):
+    if getattr(device, "type", "cpu") == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float32
+
+
 class HamerModel:
     def __init__(self, backbone, head, cfg, device):
         self.backbone = backbone
@@ -44,8 +56,9 @@ class HamerModel:
 
     def activate(self, device):
         target = torch.device(device)
+        backbone_dtype = _backbone_dtype(target)
         if target != self.device:
-            self.backbone.to(target)
+            self.backbone.to(device=target, dtype=backbone_dtype)
             self.head.to(target)
             self.device = target
         return self
@@ -76,13 +89,15 @@ def load_hamer(source_dir, checkpoint, config_path, mean_params, mano_right, dev
     with torch.device("cpu"):
         backbone = create_backbone(cfg)
         head = build_mano_head(cfg)
+    target = torch.device(device)
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)["state_dict"]
-    for module, prefix in ((backbone, "backbone."), (head, "mano_head.")):
+    for module, prefix, dtype in ((backbone, "backbone.", _backbone_dtype(target)),
+                                  (head, "mano_head.", torch.float32)):
         module.load_state_dict({name[len(prefix):]: value for name, value in state.items()
                                 if name.startswith(prefix)}, strict=True)
-        module.to(device).eval()
+        module.to(device=target, dtype=dtype).eval()
     del state
-    return HamerModel(backbone, head, cfg, device)
+    return HamerModel(backbone, head, cfg, target)
 
 
 def _runs(mask):
@@ -211,7 +226,8 @@ def refine_hands(model, frames, hand_boxes, stride=1, batch_size=DEFAULT_BATCH, 
     for batch_idx, offset in enumerate(range(0, len(items), size_hint)):
         batch = items[offset:offset + size_hint]
         images = torch.from_numpy(np.stack([item[2] for item in batch])).to(model.device)
-        with torch.autocast("cuda", dtype=torch.float16, enabled=model.device.type == "cuda"):
+        with torch.autocast("cuda", dtype=_cuda_autocast_dtype(model.device),
+                            enabled=model.device.type == "cuda"):
             features = model.backbone(images[..., CROP_BORDER:-CROP_BORDER])
             params, _, _ = model.head(features)
             hands = params["hand_pose"].float().cpu().numpy()

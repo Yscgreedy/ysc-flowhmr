@@ -95,7 +95,7 @@ class LazySam3DHandleTests(unittest.TestCase):
                  mock.patch.object(perception._support, "torch_device", return_value=torch.device("cpu")), \
                  mock.patch.object(perception, "worker_enabled", return_value=True), \
                  mock.patch.object(perception, "load_sam3d") as eager_load:
-                out = perception.SAM3DLoader.execute("", "model.ckpt", "auto").args[0]
+                out = perception._load_sam3d("", "model.ckpt", "auto")
             self.assertIsInstance(out, sam3d_adapter.LazySam3DBody)
             eager_load.assert_not_called()
 

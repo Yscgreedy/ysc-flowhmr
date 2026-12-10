@@ -12,39 +12,18 @@ CATEGORY = "YSC/FlowHMR/Perception"
 PALETTE = ((0.20, 1.00, 0.35), (0.30, 0.55, 1.00), (1.00, 0.65, 0.15),
            (1.00, 0.30, 0.55), (0.65, 0.35, 1.00), (0.20, 0.95, 0.95))
 
-SAM2 = io.Custom("FLOWHMR_SAM2")
 SEGMENTS = io.Custom("FLOWHMR_SEGMENTS")
 DETECTIONS = io.Custom("FLOWHMR_DETECTIONS")
 BOXES = io.Custom("FLOWHMR_BOXES")
 SUBJECT_PROFILE = io.Custom("FLOWHMR_SUBJECT_PROFILE")
 
 
-class SAM2Loader(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="SAM2Loader",
-            display_name="SAM 2.1 Loader",
-            category=CATEGORY,
-            inputs=[
-                io.Combo.Input("checkpoint",
-                               options=_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.SAM2_CKPT)),
-                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
-            ],
-            outputs=[
-                SAM2.Output("sam2"),
-                io.String.Output("report"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, checkpoint, device) -> io.NodeOutput:
-        path = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.SAM2_CKPT)
-        path = _support.require(path, f"SAM 2.1 checkpoint not found under models/{core_paths.FOLDER_PERCEPTION}")
-        target = _support.torch_device(device)
-        key = ("sam2", path, str(target))
-        model = _cache.get(key) or _cache.put(key, sam2_adapter.load_predictor(path, target))
-        return io.NodeOutput(model, f"sam 2.1 | {path} | {target}")
+def _load_sam2(checkpoint, device):
+    path = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.SAM2_CKPT)
+    path = _support.require(path, f"SAM 2.1 checkpoint not found under models/{core_paths.FOLDER_PERCEPTION}")
+    target = _support.torch_device(device)
+    key = ("sam2", path, str(target))
+    return _cache.get(key) or _cache.put(key, sam2_adapter.load_predictor(path, target))
 
 
 class FlowHMRSAM2Segment(io.ComfyNode):
@@ -57,8 +36,10 @@ class FlowHMRSAM2Segment(io.ComfyNode):
             display_name="SAM 2.1 Person Segment",
             category=CATEGORY,
             inputs=[
-                SAM2.Input("sam2"),
                 io.Image.Input("image"),
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.SAM2_CKPT)),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
                 DETECTIONS.Input("detections", optional=True,
                                  tooltip="All-person detections, read when boxes is not wired."),
                 io.Int.Input("anchor_frame", default=-1, min=-1, max=4095, step=1,
@@ -74,11 +55,12 @@ class FlowHMRSAM2Segment(io.ComfyNode):
             outputs=[
                 SEGMENTS.Output("segments"),
                 io.String.Output("report"),
+                io.Mask.Output("mask"),
             ],
         )
 
     @classmethod
-    def execute(cls, sam2, image, detections=None, anchor_frame=-1, people=0,
+    def execute(cls, image, checkpoint, device, detections=None, anchor_frame=-1, people=0,
                 precision="bfloat16", boxes=None, offload_after=False) -> io.NodeOutput:
         frames = _support.frames_view(image)
         if boxes is not None:
@@ -103,6 +85,7 @@ class FlowHMRSAM2Segment(io.ComfyNode):
             raise RuntimeError(f"no person detected on frame {anchor}: nothing to segment")
         if len(prompts) > sam2_adapter.MAX_PEOPLE:
             raise RuntimeError(f"{len(prompts)} people asked for, the limit is {sam2_adapter.MAX_PEOPLE}")
+        sam2 = _load_sam2(checkpoint, device)
         target = getattr(sam2, "device", _support.torch_device("auto"))
         if str(target) == "cpu":
             target = _support.torch_device("auto")
@@ -124,7 +107,11 @@ class FlowHMRSAM2Segment(io.ComfyNode):
             lines.append(f"  person {index}: prompt {[round(float(v), 1) for v in prompts[index]]} "
                          f"visible {int((segments['areas'][index] > 0).sum())}/{count} frames, "
                          f"{covered / 1e6:.2f} Mpx total")
-        return io.NodeOutput(segments, "\n".join(lines))
+        person0_mask = torch.from_numpy(np.stack(
+            [sam2_adapter.frame_mask(segments, 0, frame).astype(np.float32) for frame in range(segments["frames"])],
+            axis=0,
+        ))
+        return io.NodeOutput(segments, "\n".join(lines), person0_mask)
 
 
 class FlowHMRMaskBodyBoxes(io.ComfyNode):

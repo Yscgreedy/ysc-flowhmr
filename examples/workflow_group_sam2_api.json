@@ -1,192 +1,246 @@
 {
- "1": {
-  "class_type": "VHS_LoadVideo",
-  "inputs": {
-   "video": "dance_group.mp4",
-   "force_rate": 0,
-   "custom_width": 0,
-   "custom_height": 0,
-   "frame_load_cap": 70,
-   "skip_first_frames": 0,
-   "select_every_nth": 1,
-   "format": "None"
+  "1": {
+    "class_type": "VHS_LoadVideo",
+    "inputs": {
+      "video": "dance_group.mp4",
+      "force_rate": 0,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 70,
+      "skip_first_frames": 0,
+      "select_every_nth": 1,
+      "format": "None"
+    }
+  },
+  "3": {
+    "class_type": "FlowHMRPersonDetections",
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ],
+      "score_threshold": 0.35,
+      "iou_threshold": 0.45,
+      "input_size": 640,
+      "checkpoint": "yolox_l.pth",
+      "device": "auto",
+      "bn_mode": "running"
+    }
+  },
+  "4": {
+    "class_type": "FlowHMRPersonTracker",
+    "inputs": {
+      "detections": [
+        "3",
+        0
+      ],
+      "high_threshold": 0.5,
+      "low_threshold": 0.1,
+      "iou_threshold": 0.3,
+      "max_age": 30,
+      "select": "center_tallest",
+      "index": 0,
+      "smooth_kernel": 3
+    }
+  },
+  "5": {
+    "class_type": "FlowHMRStaticCameraCheck",
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ],
+      "threshold_pct": 1.5,
+      "box": [
+        "4",
+        0
+      ],
+      "detections": [
+        "3",
+        0
+      ]
+    }
+  },
+  "7": {
+    "class_type": "FlowHMRSAM2Segment",
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ],
+      "anchor_frame": 0,
+      "people": 1,
+      "precision": "bfloat16",
+      "boxes": [
+        "4",
+        0
+      ],
+      "offload_after": true,
+      "checkpoint": "sam2/sam2.1_hiera_small.pt",
+      "device": "auto"
+    }
+  },
+  "10": {
+    "class_type": "SAM3DFeatureExtract",
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ],
+      "boxes": [
+        "4",
+        0
+      ],
+      "hand_stride": 1,
+      "offload_after": true,
+      "mask": [
+        "7",
+        2
+      ],
+      "checkpoint": "sam-3d-body-dinov3/model.ckpt",
+      "device": "auto",
+      "sam3d_source": ""
+    }
+  },
+  "11": {
+    "class_type": "FlowHMRFeatureAssemble",
+    "inputs": {
+      "tokens": [
+        "10",
+        0
+      ]
+    }
+  },
+  "12": {
+    "class_type": "FlowHMRModelLoader",
+    "inputs": {
+      "checkpoint": "flowhmr_latest.ckpt",
+      "precision": "bfloat16",
+      "device": "auto",
+      "use_sibling_config": true
+    }
+  },
+  "13": {
+    "class_type": "SMPLHBodyLoader",
+    "inputs": {
+      "variant": "auto",
+      "device": "cpu"
+    }
+  },
+  "14": {
+    "class_type": "FlowHMRMotionSampler",
+    "inputs": {
+      "model": [
+        "12",
+        0
+      ],
+      "feature": [
+        "11",
+        0
+      ],
+      "steps": 20,
+      "solver": "euler",
+      "cfg_scale": 1.0,
+      "seed": 0,
+      "batch_seeds": "",
+      "device": "auto",
+      "offload_after": true,
+      "source_fps": 25.0,
+      "fps_mode": "auto"
+    }
+  },
+  "15": {
+    "class_type": "FlowHMRMotionDecode",
+    "inputs": {
+      "model": [
+        "12",
+        0
+      ],
+      "latent": [
+        "14",
+        0
+      ],
+      "body": [
+        "13",
+        0
+      ],
+      "fps": [
+        "14",
+        2
+      ]
+    }
+  },
+  "16": {
+    "class_type": "FlowHMRPostprocess",
+    "inputs": {
+      "motion": [
+        "15",
+        0
+      ],
+      "body": [
+        "13",
+        0
+      ],
+      "filter_sigma_seconds": 0.12,
+      "contact_ik": true,
+      "sole_level": true,
+      "finger_limits": true,
+      "floor_mode": "series",
+      "target_height": 0.0
+    }
+  },
+  "17": {
+    "class_type": "FlowHMRMotionToJoints",
+    "inputs": {
+      "motion": [
+        "16",
+        0
+      ],
+      "body": [
+        "13",
+        0
+      ],
+      "index": 0
+    }
+  },
+  "18": {
+    "class_type": "FlowHMRPreview3D",
+    "inputs": {
+      "image": [
+        "1",
+        0
+      ],
+      "joints": [
+        "17",
+        0
+      ],
+      "boxes": [
+        "4",
+        0
+      ],
+      "index": 0,
+      "yaw_start_deg": 25.0,
+      "yaw_step_deg": 0.5,
+      "height": 720,
+      "layout": "side_by_side_3d"
+    }
+  },
+  "19": {
+    "class_type": "FlowHMRExport",
+    "inputs": {
+      "motion": [
+        "16",
+        0
+      ],
+      "body": [
+        "13",
+        0
+      ],
+      "filename": "dance_mixamo.glb",
+      "index": 0,
+      "scale": 1.0,
+      "rig": "mixamo",
+      "format": "glb"
+    }
   }
- },
- "2": {
-  "class_type": "YOLOXLoader",
-  "inputs": {
-   "checkpoint": "yolox_l.pth",
-   "device": "auto",
-   "bn_mode": "running"
-  }
- },
- "3": {
-  "class_type": "FlowHMRPersonDetections",
-  "inputs": {
-   "detector": ["2", 0],
-   "image": ["1", 0],
-   "score_threshold": 0.35,
-   "iou_threshold": 0.45,
-   "input_size": 640
-  }
- },
- "4": {
-  "class_type": "FlowHMRPersonTracker",
-  "inputs": {
-   "detections": ["3", 0],
-   "high_threshold": 0.5,
-   "low_threshold": 0.1,
-   "iou_threshold": 0.3,
-   "max_age": 30,
-   "select": "center_tallest",
-   "index": 0,
-   "smooth_kernel": 3
-  }
- },
- "5": {
-  "class_type": "FlowHMRStaticCameraCheck",
-  "inputs": {
-   "image": ["1", 0],
-   "threshold_pct": 1.5,
-   "box": ["4", 0],
-   "detections": ["3", 0]
-  }
- },
- "6": {
-  "class_type": "SAM2Loader",
-  "inputs": {
-   "checkpoint": "sam2/sam2.1_hiera_small.pt",
-   "device": "auto"
-  }
- },
- "7": {
-  "class_type": "FlowHMRSAM2Segment",
-  "inputs": {
-   "sam2": ["6", 0],
-   "image": ["1", 0],
-   "anchor_frame": 0,
-   "people": 1,
-   "precision": "bfloat16",
-   "boxes": ["4", 0],
-   "offload_after": true
-  }
- },
- "8": {
-  "class_type": "FlowHMRMaskBodyBoxes",
-  "inputs": {
-   "segments": ["7", 0],
-   "person": 0,
-   "detector_boxes": ["4", 0]
-  }
- },
- "9": {
-  "class_type": "SAM3DLoader",
-  "inputs": {
-   "sam3d_source": "",
-   "checkpoint": "sam-3d-body-dinov3/model.ckpt",
-   "device": "auto"
-  }
- },
- "10": {
-  "class_type": "SAM3DFeatureExtract",
-  "inputs": {
-   "sam3d": ["9", 0],
-   "image": ["1", 0],
-   "boxes": ["4", 0],
-   "hand_stride": 1,
-   "offload_after": true,
-   "mask": ["8", 2]
-  }
- },
- "11": {
-  "class_type": "FlowHMRFeatureAssemble",
-  "inputs": {
-   "tokens": ["10", 0]
-  }
- },
- "12": {
-  "class_type": "FlowHMRModelLoader",
-  "inputs": {
-   "checkpoint": "flowhmr_latest.ckpt",
-   "precision": "bfloat16",
-   "device": "auto",
-   "use_sibling_config": true
-  }
- },
- "13": {
-  "class_type": "SMPLHBodyLoader",
-  "inputs": {
-   "variant": "auto",
-   "device": "cpu"
-  }
- },
- "14": {
-  "class_type": "FlowHMRMotionSampler",
-  "inputs": {
-   "model": ["12", 0],
-   "feature": ["11", 0],
-   "steps": 20,
-   "solver": "euler",
-   "cfg_scale": 1.0,
-   "seed": 0,
-   "batch_seeds": "",
-   "device": "auto",
-   "offload_after": true,
-   "source_fps": 25.0,
-   "fps_mode": "auto"
-  }
- },
- "15": {
-  "class_type": "FlowHMRMotionDecode",
-  "inputs": {
-   "model": ["12", 0],
-   "latent": ["14", 0],
-   "body": ["13", 0],
-   "fps": ["14", 2]
-  }
- },
- "16": {
-  "class_type": "FlowHMRPostprocess",
-  "inputs": {
-   "motion": ["15", 0],
-   "body": ["13", 0],
-   "filter_sigma_seconds": 0.12,
-   "contact_ik": true,
-   "sole_level": true,
-   "finger_limits": true,
-   "floor_mode": "series",
-   "target_height": 0.0
-  }
- },
- "17": {
-  "class_type": "FlowHMRMotionToJoints",
-  "inputs": {
-   "motion": ["16", 0],
-   "body": ["13", 0],
-   "index": 0
-  }
- },
- "18": {
-  "class_type": "FlowHMRPreview3D",
-  "inputs": {
-   "image": ["1", 0],
-   "joints": ["17", 0],
-   "boxes": ["4", 0],
-   "index": 0,
-   "yaw_start_deg": 25.0,
-   "yaw_step_deg": 0.5,
-   "height": 720
-  }
- },
- "19": {
-  "class_type": "FlowHMRExportGLB",
-  "inputs": {
-   "motion": ["16", 0],
-   "body": ["13", 0],
-   "filename": "dance_mixamo.glb",
-   "index": 0,
-   "scale": 1.0,
-   "rig": "mixamo"
-  }
- }
 }

@@ -301,7 +301,7 @@ class SegmentSpanTest(unittest.TestCase):
         self.assertEqual(len(joined["segment_bounds"]), 3)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "takes.npz"
-            written, report = exporting.FlowHMRExportNPZ.execute(joined, BODY, str(path), 0).args
+            written, report = exporting.FlowHMRExport.execute(joined, BODY, "npz", str(path), 0).args
             self.assertTrue(Path(written).is_file(), report)
             self.assertIn("48 frames", report)
             back, info = export.read_npz(path, 0, 0.0)

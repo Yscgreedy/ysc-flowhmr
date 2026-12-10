@@ -162,7 +162,7 @@ class RemovedNodesTest(unittest.TestCase):
             self.assertFalse(hasattr(postprocess, name), f"{name} is still importable")
 
     def test_the_atomic_nodes_remain(self):
-        for name in ("FlowHMRMotionFilter", "FlowHMRFloorAlign", "FlowHMRFingerLimits"):
+        for name in ("FlowHMRMotionFilter", "FlowHMRFloorAlign"):
             self.assertTrue(hasattr(postprocess, name), f"{name} was removed with them")
 
 

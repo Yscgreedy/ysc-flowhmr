@@ -370,8 +370,8 @@ class ExportRateTest(unittest.TestCase):
 
     def test_the_export_report_names_the_rate_it_wrote(self):
         path = Path(self.folder.name) / "reported.npz"
-        written, report = exporting_node.FlowHMRExportNPZ.execute(_motion(8, fps=24.0), BODY,
-                                                                  str(path), 0).args
+        written, report = exporting_node.FlowHMRExport.execute(_motion(8, fps=24.0), BODY,
+                                                               "npz", str(path), 0).args
         self.assertEqual(written, str(path))
         self.assertIn("8 frames", report)
         self.assertIn("0.333 s", report)

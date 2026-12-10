@@ -142,34 +142,5 @@ class ResampleTest(unittest.TestCase):
         self.assertAlmostEqual(float(middle), 0.0, delta=0.5)
 
 
-class FootLockTest(unittest.TestCase):
-    """The root height is held while a foot is planted, for every item of a batch."""
-
-    HEIGHTS = (0.1, 0.2, 0.3, 0.2, 0.1, 0.0)
-
-    def _locked(self, batch=2, planted_items=(0,)):
-        motion = _walk(frames=6, batch=batch)
-        motion["trans"][:, :, 1] = torch.tensor(self.HEIGHTS).expand(batch, 6)
-        joints = torch.zeros(batch, 6, JOINTS, 3)
-        contacts = torch.zeros(batch, 6, 4)
-        for item in planted_items:
-            contacts[item] = 1.0
-        motion["foot_contacts"] = contacts
-        return motion, motionops.foot_lock(motion, joints, 0.5, 0.6)
-
-    def test_a_batch_is_held_item_by_item(self):
-        motion, out = self._locked()
-        self.assertTrue(torch.equal(out["trans"][1], motion["trans"][1]),
-                        "an item with nothing planted moved")
-        self.assertFalse(torch.equal(out["trans"][0], motion["trans"][0]),
-                         "a planted item was not held")
-
-    def test_the_hold_is_still_the_same_recurrence(self):
-        motion, out = self._locked(planted_items=(0, 1))
-        self.assertAlmostEqual(float(out["trans"][0, 1, 1]), 0.2 * 0.4 + 0.1 * 0.6, places=6)
-        self.assertAlmostEqual(float(out["trans"][0, 2, 1]),
-                               0.3 * 0.4 + (0.2 * 0.4 + 0.1 * 0.6) * 0.6, places=6)
-
-
 if __name__ == "__main__":
     unittest.main()

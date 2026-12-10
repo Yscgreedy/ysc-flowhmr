@@ -26,45 +26,23 @@ from . import _cache, _support
 
 CATEGORY = "YSC/FlowHMR/Perception"
 
-YOLOX = io.Custom("FLOWHMR_YOLOX")
 DETECTIONS = io.Custom("FLOWHMR_DETECTIONS")
 BOXES = io.Custom("FLOWHMR_BOXES")
-SAM3D = io.Custom("FLOWHMR_SAM3D")
 INTRINSICS = io.Custom("FLOWHMR_INTRINSICS")
 CAMERA = io.Custom("FLOWHMR_CAMERA")
 FEATURE = io.Custom("FLOWHMR_FEATURE")
 TENSOR = io.Custom("TENSOR")
 
 
-class YOLOXLoader(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="YOLOXLoader",
-            display_name="YOLOX-L Loader",
-            category=CATEGORY,
-            inputs=[
-                io.Combo.Input("checkpoint",
-                               options=_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.YOLOX_CKPT)),
-                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
-                io.Combo.Input("bn_mode", options=["running", "batch"], default="running",
-                               tooltip="running: the checkpoint's own BatchNorm statistics (correct and faster). batch: normalize per batch, only for mismatched checkpoints."),
-            ],
-            outputs=[
-                YOLOX.Output("detector"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, checkpoint, device, bn_mode) -> io.NodeOutput:
-        path = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.YOLOX_CKPT)
-        path = _support.require(path, f"yolox_l.pth not found under models/{core_paths.FOLDER_PERCEPTION}")
-        target = _support.torch_device(device)
-        key = ("yolox", os.path.abspath(path), str(target), bn_mode)
-        cached = _cache.get(key)
-        if cached is not None:
-            return io.NodeOutput(cached)
-        return io.NodeOutput(_cache.put(key, yolo.load_yolox_l(path, device=target, bn_mode=bn_mode)))
+def _load_yolox(checkpoint, device, bn_mode="running"):
+    path = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, core_paths.YOLOX_CKPT)
+    path = _support.require(path, f"yolox_l.pth not found under models/{core_paths.FOLDER_PERCEPTION}")
+    target = _support.torch_device(device)
+    key = ("yolox", os.path.abspath(path), str(target), bn_mode)
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    return _cache.put(key, yolo.load_yolox_l(path, device=target, bn_mode=bn_mode))
 
 
 def _detect_all(detector, image, score_threshold, iou_threshold, input_size):
@@ -91,11 +69,15 @@ class FlowHMRPersonDetections(io.ComfyNode):
             display_name="Person Detections (All)",
             category=CATEGORY,
             inputs=[
-                YOLOX.Input("detector"),
                 io.Image.Input("image"),
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(core_paths.FOLDER_PERCEPTION, core_paths.YOLOX_CKPT)),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
                 io.Float.Input("score_threshold", default=0.35, min=0.01, max=1.0, step=0.01),
                 io.Float.Input("iou_threshold", default=0.45, min=0.01, max=1.0, step=0.01),
                 io.Int.Input("input_size", default=640, min=320, max=1280, step=32),
+                io.Combo.Input("bn_mode", options=["running", "batch"], default="running", optional=True,
+                               tooltip="running: the checkpoint's own BatchNorm statistics (correct and faster). batch: normalize per batch, only for mismatched checkpoints."),
             ],
             outputs=[
                 DETECTIONS.Output("detections"),
@@ -104,7 +86,9 @@ class FlowHMRPersonDetections(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, detector, image, score_threshold, iou_threshold, input_size) -> io.NodeOutput:
+    def execute(cls, image, checkpoint, device, score_threshold, iou_threshold, input_size,
+                bn_mode="running") -> io.NodeOutput:
+        detector = _load_yolox(checkpoint, device, bn_mode)
         results = _detect_all(detector, image, score_threshold, iou_threshold, input_size)
         counts = [int(result["boxes"].shape[0]) for result in results]
         return io.NodeOutput(results, " ".join(str(count) for count in counts))
@@ -177,47 +161,36 @@ class FlowHMRPersonTracker(io.ComfyNode):
         return io.NodeOutput(boxes, track_id, json.dumps(report))
 
 
-class SAM3DLoader(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="SAM3DLoader",
-            display_name="SAM 3D Body Loader",
-            category=CATEGORY,
-            inputs=[
-                io.String.Input("sam3d_source", default="", multiline=False,
-                                tooltip="Directory containing the sam_3d_body package. Empty uses the bundled third_party/sam-3d-body, then the old FlowHMR checkout."),
-                io.Combo.Input("checkpoint",
-                               options=_support.model_choices(
-                                   core_paths.FOLDER_PERCEPTION, f"{core_paths.SAM3D_ROOT}/{core_paths.SAM3D_CKPT}")),
-                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
-            ],
-            outputs=[
-                SAM3D.Output("sam3d"),
-            ],
-        )
+def _resolve_sam3d_checkpoint(checkpoint):
+    """Resolve the SAM 3D checkpoint path for cache keying without loading weights."""
+    canonical = f"{core_paths.SAM3D_ROOT}/{core_paths.SAM3D_CKPT}"
+    ckpt = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, canonical)
+    if ckpt:
+        return str(ckpt)
+    found = core_paths.find_file(canonical, (core_paths.FOLDER_PERCEPTION,))
+    return str(found) if found else ""
 
-    @classmethod
-    def execute(cls, sam3d_source, checkpoint, device) -> io.NodeOutput:
-        source, _ = sources.require("sam3d", sam3d_source)
-        root = core_paths.find_dir(core_paths.SAM3D_ROOT, (core_paths.FOLDER_PERCEPTION,))
-        canonical = f"{core_paths.SAM3D_ROOT}/{core_paths.SAM3D_CKPT}"
-        ckpt = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, canonical)
-        ckpt = _support.require(ckpt, "SAM 3D Body checkpoint not found")
-        mhr = os.path.join(os.path.dirname(ckpt), "assets", "mhr_model.pt")
-        if not os.path.isfile(mhr) and root is not None:
-            mhr = os.path.join(str(root), "assets", "mhr_model.pt")
-        mhr = _support.require(mhr if os.path.isfile(mhr) else None,
-                              "assets/mhr_model.pt next to the SAM 3D Body checkpoint is required")
-        target = _support.torch_device(device)
-        key = ("sam3d", source, os.path.abspath(ckpt), str(target))
-        cached = _cache.get(key)
-        if cached is not None:
-            return io.NodeOutput(cached)
-        if worker_enabled():
-            handle = LazySam3DBody(source, ckpt, mhr, device=target)
-            return io.NodeOutput(_cache.put(key, handle))
-        return io.NodeOutput(_cache.put(key, load_sam3d(source, ckpt, mhr, device=target)))
+
+def _load_sam3d(sam3d_source, checkpoint, device):
+    source, _ = sources.require("sam3d", sam3d_source)
+    root = core_paths.find_dir(core_paths.SAM3D_ROOT, (core_paths.FOLDER_PERCEPTION,))
+    canonical = f"{core_paths.SAM3D_ROOT}/{core_paths.SAM3D_CKPT}"
+    ckpt = _support.resolve_model_file(core_paths.FOLDER_PERCEPTION, checkpoint, canonical)
+    ckpt = _support.require(ckpt, "SAM 3D Body checkpoint not found")
+    mhr = os.path.join(os.path.dirname(ckpt), "assets", "mhr_model.pt")
+    if not os.path.isfile(mhr) and root is not None:
+        mhr = os.path.join(str(root), "assets", "mhr_model.pt")
+    mhr = _support.require(mhr if os.path.isfile(mhr) else None,
+                           "assets/mhr_model.pt next to the SAM 3D Body checkpoint is required")
+    target = _support.torch_device(device)
+    key = ("sam3d", source, os.path.abspath(ckpt), str(target))
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    if worker_enabled():
+        handle = LazySam3DBody(source, ckpt, mhr, device=target)
+        return _cache.put(key, handle)
+    return _cache.put(key, load_sam3d(source, ckpt, mhr, device=target))
 
 
 def _clip_pixels(views):
@@ -328,6 +301,8 @@ def _person_masks(mask, frame_count):
 
 
 class SAM3DFeatureExtract(io.ComfyNode):
+    """Extract SAM 3D Body tokens with optional disk caching."""
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -335,76 +310,25 @@ class SAM3DFeatureExtract(io.ComfyNode):
             display_name="SAM 3D Body Tokens",
             category=CATEGORY,
             inputs=[
-                SAM3D.Input("sam3d"),
                 io.Image.Input("image"),
                 BOXES.Input("boxes"),
+                io.Combo.Input("checkpoint",
+                               options=_support.model_choices(
+                                   core_paths.FOLDER_PERCEPTION, f"{core_paths.SAM3D_ROOT}/{core_paths.SAM3D_CKPT}")),
+                io.Combo.Input("device", options=list(_support.DEVICES), default="auto"),
                 io.Combo.Input("hand_stride", options=[1, 2, 4], default=1,
                                tooltip="Run the two hand decoders every N frames and interpolate the rest. 2-4 roughly halves to quarters the token cost on long clips."),
+                io.String.Input("sam3d_source", default="", multiline=False, optional=True,
+                                tooltip="Directory containing the sam_3d_body package. Empty uses the bundled third_party/sam-3d-body, then the old FlowHMR checkout."),
+                io.Combo.Input("cache_mode", options=["auto", "read_only", "off"], default="auto", optional=True,
+                               tooltip="auto: reuse disk cache on hit, compute & save on miss. read_only: fail on miss without loading weights. off: always compute without disk cache."),
+                io.String.Input("cache_key", default="", multiline=False, optional=True,
+                                tooltip="Extra salt for the cache. Set it when two different graphs would otherwise share a shot."),
                 INTRINSICS.Input("intrinsics", optional=True),
                 io.Boolean.Input("offload_after", default=False, optional=True,
                                  tooltip="Move SAM 3D Body weights back to CPU after extracting tokens."),
                 io.Mask.Input("mask", optional=True,
-                              tooltip="Optional per-frame person silhouette mask (e.g. from SAM 2.1) passed to SAM 3D Body to isolate the subject from nearby dancers."),
-            ],
-            outputs=[
-                TENSOR.Output("tokens"),
-                TENSOR.Output("hand_boxes"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, sam3d, image, boxes, hand_stride, intrinsics=None, offload_after=False, mask=None) -> io.NodeOutput:
-        frames = _support.frames_view(image)
-        height, width = frames[0].shape[:2]
-        boxes = _boxes_for_sam3d(boxes, width, height).numpy()
-        camera = _camera_array(image, intrinsics, len(frames))
-        person_masks = None if mask is None else _person_masks(mask, len(frames))
-        pbar = _support.Progress(len(frames))
-        try:
-            result = _extract_tokens(sam3d, frames, boxes, camera, hand_stride, pbar.update,
-                                     offload_after, masks=person_masks)
-        finally:
-            if offload_after:
-                sam3d.cpu()
-                _support.free_memory()
-        return io.NodeOutput(result["tokens"], torch.from_numpy(result["hand_boxes"]))
-
-
-class FlowHMRTokenCache(io.ComfyNode):
-    """SAM 3D tokens reused from disk when nothing that shapes them changed.
-
-    A second run of the same shot should not spend 18 s and 3.5 GB of weights
-    on numbers it already has.  The key covers the frames, the boxes, the
-    intrinsics, the checkpoint, the hand stride and the build itself, so a hit
-    means the stored tokens are the ones this build would have computed.  On a
-    miss the model runs exactly as SAM 3D Body Tokens does and the result is
-    written for the next prompt, with the report saying why the key was not
-    there: nobody had run the clip, another build had, or its file is broken.
-
-    Leave 'sam3d' unwired to read-only the cache: the loader is then not
-    executed at all, which is what keeps a hit inside a gigabyte.
-    """
-
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRTokenCache",
-            display_name="FlowHMR Token Cache",
-            category=CATEGORY,
-            inputs=[
-                io.Image.Input("image"),
-                BOXES.Input("boxes"),
-                io.Combo.Input("hand_stride", options=[1, 2, 4], default=1,
-                               tooltip="Run the two hand decoders every N frames and interpolate the rest. Part of the key: 1 and 2 give different tokens."),
-                io.String.Input("cache_key", default="", multiline=False,
-                                tooltip="Extra salt for the cache. Set it when two different graphs would otherwise share a shot."),
-                SAM3D.Input("sam3d", optional=True,
-                            tooltip="Wire it to compute on a miss. Unwired, a miss fails instead of loading the model."),
-                INTRINSICS.Input("intrinsics", optional=True),
-                io.Boolean.Input("offload_after", default=False, optional=True,
-                                 tooltip="Move SAM 3D Body weights back to CPU after computing tokens."),
-                io.Mask.Input("mask", optional=True,
-                              tooltip="Optional per-frame person mask passed to SAM 3D Body and folded into the cache key."),
+                              tooltip="Optional per-frame person silhouette mask (e.g. from SAM 2.1) passed to SAM 3D Body and folded into the cache key."),
             ],
             outputs=[
                 TENSOR.Output("tokens"),
@@ -414,7 +338,8 @@ class FlowHMRTokenCache(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, image, boxes, hand_stride, cache_key, sam3d=None, intrinsics=None, offload_after=False,
+    def execute(cls, image, boxes, checkpoint, device, hand_stride, sam3d_source="",
+                cache_mode="auto", cache_key="", intrinsics=None, offload_after=False,
                 mask=None) -> io.NodeOutput:
         frames = _support.frames_view(image)
         height, width = frames[0].shape[:2]
@@ -426,27 +351,37 @@ class FlowHMRTokenCache(io.ComfyNode):
             person_masks = _person_masks(mask, len(frames))
             silhouette = (person_masks.detach().cpu().numpy() > 0).astype(np.uint8)
             salt = f"{cache_key}|mask:{hashlib.sha256(silhouette.tobytes()).hexdigest()[:16]}"
-        names = token_files.keys(frames, box_array, camera, _checkpoint(sam3d), hand_stride, salt)
-        path = os.path.join(folder_paths.get_output_directory(), token_files.CACHE_DIR, f"{names['key']}.npz")
-        # The second line of every report: which build asked, for which key, and what
-        # came of it.  Without the build in the line a hit and a stale hit read alike.
-        stamp = f"identity {names['identity'][:12]} | key {names['key'][:12]}"
-        if os.path.isfile(path):
-            payload, info = token_files.read(path)
-            if info["frames"] != len(frames):
-                raise ValueError(f"{stamp} | hit:no | reason:shape-mismatch | {path} holds "
-                                 f"{info['frames']} frames, this clip has {len(frames)}: delete it, "
-                                 "the next run computes it again")
-            return io.NodeOutput(payload["tokens"], payload["hand_boxes"],
-                                 f"cache hit | {info['file']} ({info['size_kb']} KB) | {info['frames']} frames x "
-                                 f"{payload['tokens'].shape[-1]} | hand_stride {hand_stride} | created {info['created']} | "
-                                 f"{'sam3d wired but not run' if sam3d is not None else 'no model loaded'}\n"
-                                 f"{stamp} | hit:yes | reason:-")
-        reason = token_files.why_miss(os.path.dirname(path), names)
-        if sam3d is None:
-            raise FileNotFoundError(
-                f"{stamp} | hit:no | reason:{reason} | wire FlowHMR SAM 3D Body to compute it "
-                f"(looked for {path})")
+
+        if cache_mode != "off":
+            ckpt_path = _resolve_sam3d_checkpoint(checkpoint)
+            names = token_files.keys(frames, box_array, camera, ckpt_path, hand_stride, salt)
+            cache_dir = os.path.join(folder_paths.get_output_directory(), token_files.CACHE_DIR)
+            path = os.path.join(cache_dir, f"{names['key']}.npz")
+            stamp = f"identity {names['identity'][:12]} | key {names['key'][:12]}"
+            if os.path.isfile(path):
+                payload, info = token_files.read(path)
+                if info["frames"] != len(frames):
+                    raise ValueError(f"{stamp} | hit:no | reason:shape-mismatch | {path} holds "
+                                     f"{info['frames']} frames, this clip has {len(frames)}: delete it, "
+                                     "the next run computes it again")
+                return io.NodeOutput(
+                    payload["tokens"],
+                    payload["hand_boxes"],
+                    f"cache hit | {info['file']} ({info['size_kb']} KB) | {info['frames']} frames x "
+                    f"{payload['tokens'].shape[-1]} | hand_stride {hand_stride} | created {info['created']} | "
+                    f"no model loaded\n{stamp} | hit:yes | reason:-",
+                )
+            reason = token_files.why_miss(cache_dir, names)
+            if cache_mode == "read_only":
+                raise FileNotFoundError(
+                    f"{stamp} | hit:no | reason:{reason} | cache_mode=read_only (looked for {path})")
+        else:
+            path = None
+            names = None
+            stamp = None
+            reason = None
+
+        sam3d = _load_sam3d(sam3d_source, checkpoint, device)
         pbar = _support.Progress(len(frames))
         try:
             result = _extract_tokens(sam3d, frames, box_array, camera, hand_stride, pbar.update,
@@ -454,24 +389,25 @@ class FlowHMRTokenCache(io.ComfyNode):
         finally:
             if offload_after:
                 sam3d.cpu()
+                _support.free_memory()
         hand_pairs = torch.from_numpy(result["hand_boxes"])
+        if cache_mode == "off":
+            return io.NodeOutput(
+                result["tokens"],
+                hand_pairs,
+                f"computed {len(frames)} frames | hand_stride {hand_stride} | cache off",
+            )
         token_files.save(path, result["tokens"], hand_pairs, names=names)
         pruned = token_files.trim(os.path.dirname(path))
         _support.free_memory()
-        return io.NodeOutput(result["tokens"], hand_pairs,
-                             f"cache miss | computed {len(frames)} frames | wrote {path} | "
-                             f"hand_stride {hand_stride}"
-                             + (f" | pruned {pruned} old file(s)" if pruned else "")
-                             + f"\n{stamp} | hit:no | reason:{reason}")
-
-
-def _checkpoint(sam3d):
-    """The weights the key is built on; the canonical file when nothing is wired."""
-    if sam3d is not None:
-        return sam3d.checkpoint
-    found = core_paths.find_file(f"{core_paths.SAM3D_ROOT}/{core_paths.SAM3D_CKPT}",
-                                 (core_paths.FOLDER_PERCEPTION,))
-    return str(found) if found else ""
+        return io.NodeOutput(
+            result["tokens"],
+            hand_pairs,
+            f"cache miss | computed {len(frames)} frames | wrote {path} | "
+            f"hand_stride {hand_stride}"
+            + (f" | pruned {pruned} old file(s)" if pruned else "")
+            + f"\n{stamp} | hit:no | reason:{reason}",
+        )
 
 
 class FlowHMRBoxFromMask(io.ComfyNode):
@@ -511,26 +447,6 @@ class FlowHMRBoxFromMask(io.ComfyNode):
             boxes.append([max(0.0, left - pad_w), max(0.0, top - pad_h),
                           min(float(width), right + pad_w), min(float(height), bottom + pad_h)])
         return io.NodeOutput(torch.tensor(boxes, dtype=torch.float32))
-
-
-class FlowHMRStaticCamera(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRStaticCamera",
-            display_name="Static Camera",
-            category=CATEGORY,
-            inputs=[
-                io.Int.Input("frame_count", default=0, min=0, max=4096, step=1),
-            ],
-            outputs=[
-                CAMERA.Output("camera"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, frame_count) -> io.NodeOutput:
-        return io.NodeOutput(vggt_adapter.static_camera(max(int(frame_count), 0)))
 
 
 class FlowHMRStaticCameraCheck(io.ComfyNode):
@@ -665,28 +581,6 @@ def _attach_gravity(camera, views, target, offload_after=False):
     camera["gravity_R"] = gravity["R_align"]
     camera["roll_deg"] = gravity["roll_deg"]
     camera["pitch_deg"] = gravity["pitch_deg"]
-
-
-class FlowHMRCameraFeature(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRCameraFeature",
-            display_name="Camera To Feature",
-            category=CATEGORY,
-            inputs=[
-                CAMERA.Input("camera"),
-            ],
-            outputs=[
-                TENSOR.Output("camera_R"),
-                io.String.Output("report"),
-            ],
-        )
-
-    @classmethod
-    def execute(cls, camera) -> io.NodeOutput:
-        feature, report = vggt_adapter.camera_conditioning(camera)
-        return io.NodeOutput(feature[None], report)
 
 
 class FlowHMRFeatureAssemble(io.ComfyNode):

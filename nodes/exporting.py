@@ -51,18 +51,27 @@ def _target(path, prefix, extension):
     return base
 
 
-class FlowHMRExportNPZ(io.ComfyNode):
+class FlowHMRExport(io.ComfyNode):
+    """Write decoded motion to GLB, SMPL-H NPZ, JSON, or joints CSV."""
+
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
-            node_id="FlowHMRExportNPZ",
-            display_name="Export SMPL-H NPZ",
+            node_id="FlowHMRExport",
+            display_name="FlowHMR Export Motion",
             category=CATEGORY,
             inputs=[
                 Motion.Input("motion"),
                 Body.Input("body"),
+                io.Combo.Input("format", options=["glb", "npz", "json", "csv"], default="glb"),
                 io.String.Input("filename", default="motion"),
                 io.Int.Input("index", default=0, min=0, max=63, step=1),
+                io.Float.Input("scale", default=1.0, min=0.01, max=10.0, step=0.01, optional=True,
+                               tooltip="Mesh/skeleton scale (GLB only)."),
+                io.Combo.Input("rig", options=list(export.PROFILES), default="smplh", optional=True,
+                               tooltip="Bone names written into the GLB: mixamo / rigify / vrm make a retarget constraint set line up without hand mapping."),
+                io.Boolean.Input("include_joints", default=True, optional=True,
+                                 tooltip="Include evaluated 3D joint positions in JSON output."),
             ],
             outputs=[
                 io.String.Output("path"),
@@ -72,99 +81,35 @@ class FlowHMRExportNPZ(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, motion, body, filename, index) -> io.NodeOutput:
-        path = _target(filename, "flowhmr", ".npz")
+    def execute(cls, motion, body, format, filename, index,
+                scale=1.0, rig="smplh", include_joints=True) -> io.NodeOutput:
         fps = float(motion.get("fps", 30.0)) or 30.0
-        export.save_npz(motion, body, path, fps, index)
         frames = int(motion["rot6d"].shape[1])
-        report = (f"{os.path.basename(path)} | {frames} frames, {frames / fps:.3f} s | "
-                  f"fps {fps:g} | mocap_framerate {fps:g} | the rate the decode settled on | "
-                  f"schema {export.SCHEMA_VERSION} | producer {export.PRODUCER_VERSION} | "
-                  f"truth rot6d (poses is the compatibility view) | "
-                  f"fields {', '.join(export.npz_fields(motion))}")
-        spans = motion.get("segment_bounds")
-        if spans:
-            report += " | spans " + " ".join(f"[{int(start)},{int(stop)})" for start, stop in spans)
-        return io.NodeOutput(path, report)
-
-
-class FlowHMRExportJSON(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRExportJSON",
-            display_name="Export Motion JSON",
-            category=CATEGORY,
-            inputs=[
-                Motion.Input("motion"),
-                Body.Input("body"),
-                io.String.Input("filename", default="motion"),
-                io.Int.Input("index", default=0, min=0, max=63, step=1),
-                io.Boolean.Input("include_joints", default=True),
-            ],
-            outputs=[
-                io.String.Output("path"),
-            ],
-            is_output_node=True,
-        )
-
-    @classmethod
-    def execute(cls, motion, body, filename, index, include_joints) -> io.NodeOutput:
-        path = _target(filename, "flowhmr", ".json")
-        return io.NodeOutput(export.save_json(motion, body, path, float(motion.get("fps", 30.0)), index, include_joints))
-
-
-class FlowHMRExportCSV(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRExportCSV",
-            display_name="Export Joints CSV",
-            category=CATEGORY,
-            inputs=[
-                Motion.Input("motion"),
-                Body.Input("body"),
-                io.String.Input("filename", default="joints"),
-                io.Int.Input("index", default=0, min=0, max=63, step=1),
-            ],
-            outputs=[
-                io.String.Output("path"),
-            ],
-            is_output_node=True,
-        )
-
-    @classmethod
-    def execute(cls, motion, body, filename, index) -> io.NodeOutput:
-        path = _target(filename, "flowhmr", ".csv")
-        return io.NodeOutput(export.save_joints_csv(motion, body, path, index))
-
-
-class FlowHMRExportGLB(io.ComfyNode):
-    @classmethod
-    def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id="FlowHMRExportGLB",
-            display_name="Export Skinned GLB",
-            category=CATEGORY,
-            inputs=[
-                Motion.Input("motion"),
-                Body.Input("body"),
-                io.String.Input("filename", default="skeleton"),
-                io.Int.Input("index", default=0, min=0, max=63, step=1),
-                io.Float.Input("scale", default=1.0, min=0.01, max=10.0, step=0.01),
-                io.Combo.Input("rig", options=list(export.PROFILES), default="smplh", optional=True,
-                               tooltip="Bone names written into the GLB: mixamo / rigify / vrm make a retarget constraint set line up without hand mapping."),
-            ],
-            outputs=[
-                io.String.Output("path"),
-            ],
-            is_output_node=True,
-        )
-
-    @classmethod
-    def execute(cls, motion, body, filename, index, scale, rig="smplh") -> io.NodeOutput:
-        path = _target(filename, "flowhmr", ".glb")
-        return io.NodeOutput(export.save_glb(motion, body, path, float(motion.get("fps", 30.0)), index, scale, rig))
+        if format == "npz":
+            path = _target(filename, "flowhmr", ".npz")
+            export.save_npz(motion, body, path, fps, index)
+            report = (f"{os.path.basename(path)} | {frames} frames, {frames / fps:.3f} s | "
+                      f"fps {fps:g} | mocap_framerate {fps:g} | the rate the decode settled on | "
+                      f"schema {export.SCHEMA_VERSION} | producer {export.PRODUCER_VERSION} | "
+                      f"truth rot6d (poses is the compatibility view) | "
+                      f"fields {', '.join(export.npz_fields(motion))}")
+            spans = motion.get("segment_bounds")
+            if spans:
+                report += " | spans " + " ".join(f"[{int(start)},{int(stop)})" for start, stop in spans)
+            return io.NodeOutput(path, report)
+        if format == "glb":
+            path = _target(filename, "flowhmr", ".glb")
+            out = export.save_glb(motion, body, path, fps, index, scale, rig)
+            return io.NodeOutput(out, f"{os.path.basename(out)} | glb | rig {rig} | scale {scale:g} | {frames} frames @ {fps:g} fps")
+        if format == "json":
+            path = _target(filename, "flowhmr", ".json")
+            out = export.save_json(motion, body, path, fps, index, include_joints)
+            return io.NodeOutput(out, f"{os.path.basename(out)} | json | joints={bool(include_joints)} | {frames} frames @ {fps:g} fps")
+        if format == "csv":
+            path = _target(filename, "flowhmr", ".csv")
+            out = export.save_joints_csv(motion, body, path, index)
+            return io.NodeOutput(out, f"{os.path.basename(out)} | csv | {frames} frames")
+        raise ValueError(f"Unsupported export format {format!r}")
 
 
 class FlowHMRLoadMotionNPZ(io.ComfyNode):

@@ -93,18 +93,21 @@ class BoxesPromptTest(unittest.TestCase):
 
     def _run(self, anchor_frame, tracks, segments):
         sam2 = StubSAM2()
-        with (mock.patch.object(sam2_adapter, "segment_with_fallback", return_value=segments) as segment,
+        with (mock.patch.object(segmentation, "_load_sam2", return_value=sam2),
+              mock.patch.object(sam2_adapter, "segment_with_fallback", return_value=segments) as segment,
               mock.patch.object(sam2_adapter, "guard_collisions", return_value=guard())):
             result = segmentation.FlowHMRSAM2Segment.execute(
-                sam2, clip(), anchor_frame=anchor_frame, people=0, precision="bfloat16",
-                boxes=torch.from_numpy(np.asarray(tracks, dtype=np.float32)))
+                clip(), "sam2.1_hiera_small.pt", "auto", anchor_frame=anchor_frame, people=0,
+                precision="bfloat16", boxes=torch.from_numpy(np.asarray(tracks, dtype=np.float32)))
         return result.args, segment.call_args.args
 
     def test_a_tracked_box_is_the_only_prompt(self):
         tracks = np.asarray([[8.0, 10.0, 28.0, 60.0],
                              [10.0, 10.0, 30.0, 60.0]], dtype=np.float32)
-        (segments, report), (predictor, frames, anchor, prompts, precision) = \
+        (segments, report, mask), (predictor, frames, anchor, prompts, precision) = \
             self._run(-1, tracks, fake_segments(0, 1))
+        self.assertEqual(tuple(mask.shape), (FRAMES, HEIGHT, WIDTH))
+        self.assertEqual(mask.dtype, torch.float32)
         self.assertEqual(anchor, 0, "-1 starts the propagation on the opening frame")
         self.assertEqual(len(frames), FRAMES)
         self.assertEqual(precision, "bfloat16")
@@ -116,7 +119,7 @@ class BoxesPromptTest(unittest.TestCase):
     def test_an_explicit_anchor_frame_takes_that_row_of_the_track(self):
         tracks = np.asarray([[0.0 + frame, 10.0, 18.0 + frame, 60.0] for frame in range(FRAMES)],
                             dtype=np.float32)
-        (segments, report), (_predictor, _frames, anchor, prompts, _precision) = \
+        (segments, report, _mask), (_predictor, _frames, anchor, prompts, _precision) = \
             self._run(3, tracks, fake_segments(3, 1))
         self.assertEqual(anchor, 3)
         self.assertEqual(prompts.tolist(), [[3.0, 10.0, 21.0, 60.0]])
@@ -125,7 +128,7 @@ class BoxesPromptTest(unittest.TestCase):
         self.assertIn("anchor 3", report)
 
     def test_a_box_track_may_be_one_box(self):
-        (segments, _report), (_predictor, _frames, anchor, prompts, _precision) = \
+        (segments, _report, _mask), (_predictor, _frames, anchor, prompts, _precision) = \
             self._run(-1, [[8.0, 10.0, 28.0, 60.0]], fake_segments(0, 1))
         self.assertEqual(anchor, 0)
         self.assertEqual(prompts.tolist(), [[8.0, 10.0, 28.0, 60.0]])
@@ -139,12 +142,13 @@ class DetectionsPromptTest(unittest.TestCase):
                               [12.0, 8.0, 36.0, 60.0],
                               [36.0, 10.0, 60.0, 62.0]])
         detections = [{"boxes": boxes} for _ in range(FRAMES)]
-        with (mock.patch.object(sam2_adapter, "segment_with_fallback",
+        with (mock.patch.object(segmentation, "_load_sam2", return_value=StubSAM2()),
+              mock.patch.object(sam2_adapter, "segment_with_fallback",
                                 return_value=fake_segments(0, 3)) as segment,
               mock.patch.object(sam2_adapter, "guard_collisions", return_value=guard())):
-            segments, report = segmentation.FlowHMRSAM2Segment.execute(
-                StubSAM2(), clip(), detections=detections, anchor_frame=-1, people=0,
-                precision="bfloat16").args
+            segments, report, _mask = segmentation.FlowHMRSAM2Segment.execute(
+                clip(), "sam2.1_hiera_small.pt", "auto", detections=detections, anchor_frame=-1,
+                people=0, precision="bfloat16").args
         _predictor, _frames, anchor, prompts, _precision = segment.call_args.args
         self.assertEqual(anchor, 0)
         self.assertEqual(tuple(prompts.shape), (3, 4))
@@ -157,12 +161,13 @@ class DetectionsPromptTest(unittest.TestCase):
     def test_detections_are_ignored_when_a_box_track_is_wired(self):
         boxes = torch.tensor([[60.0, 10.0, 84.0, 62.0], [12.0, 8.0, 36.0, 60.0]])
         detections = [{"boxes": boxes} for _ in range(FRAMES)]
-        with (mock.patch.object(sam2_adapter, "segment_with_fallback",
+        with (mock.patch.object(segmentation, "_load_sam2", return_value=StubSAM2()),
+              mock.patch.object(sam2_adapter, "segment_with_fallback",
                                 return_value=fake_segments(0, 1)) as segment,
               mock.patch.object(sam2_adapter, "guard_collisions", return_value=guard())):
             segmentation.FlowHMRSAM2Segment.execute(
-                StubSAM2(), clip(), detections=detections, anchor_frame=-1, people=0,
-                precision="bfloat16", boxes=torch.tensor([[8.0, 10.0, 28.0, 60.0]]))
+                clip(), "sam2.1_hiera_small.pt", "auto", detections=detections, anchor_frame=-1,
+                people=0, precision="bfloat16", boxes=torch.tensor([[8.0, 10.0, 28.0, 60.0]]))
         prompts = segment.call_args.args[3]
         self.assertEqual(prompts.tolist(), [[8.0, 10.0, 28.0, 60.0]])
 
@@ -172,7 +177,7 @@ class MissingPromptTest(unittest.TestCase):
     def test_one_of_the_two_prompt_inputs_is_required(self):
         with self.assertRaisesRegex(ValueError, "needs either boxes .* or detections"):
             segmentation.FlowHMRSAM2Segment.execute(
-                StubSAM2(), clip(), anchor_frame=-1, people=0, precision="bfloat16")
+                clip(), "sam2.1_hiera_small.pt", "auto", anchor_frame=-1, people=0, precision="bfloat16")
 
 
 class BodyBoxesOnTheTrackedSubjectTest(unittest.TestCase):

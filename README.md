@@ -3,7 +3,7 @@
 ![version](https://img.shields.io/badge/version-0.4.0-blue)
 ![license](https://img.shields.io/badge/license-Apache--2.0-brightgreen)
 ![python](https://img.shields.io/badge/python-3.10%2B-blue)
-![nodes](https://img.shields.io/badge/nodes-58-lightgrey)
+![nodes](https://img.shields.io/badge/nodes-44-lightgrey)
 [![ci](https://github.com/Yscgreedy/ysc-flowhmr/actions/workflows/ci.yml/badge.svg)](https://github.com/Yscgreedy/ysc-flowhmr/actions/workflows/ci.yml)
 
 将 FlowHMR 视频动捕接入 ComfyUI：输入普通视频帧（`IMAGE`），全本地完成检测、token 提取、相机条件、MMDiT 采样、SMPL-H 蒙皮、接触/贴地后处理与导出（NPZ / JSON / CSV / 蒙皮 GLB）。插件无任何下载、上传或联网代码，上游权重需自行准备。
@@ -52,20 +52,20 @@ ComfyUI/models/
 
 SMPL-H 与 MANO 为注册制许可，需自行从 `mano.is.tue.mpg.de` 下载。`sam-3d-body`、`dinov3`、`hamer_inference`、`vggt-omega`、`geocalib_inference` 的推理源码树已随 `third_party/` 分发，节点对应路径留空即可自动解析（顺序：节点输入 → 插件 `third_party/` → `FLOWHMR_LEGACY_ROOT`）。
 
-## 2 节点总览（58 个）
+## 2 节点总览（44 个）
 
-`nodes/__init__.py` 通过 `comfy_entrypoint()` 注册 58 个 V3 节点，完整输入/输出签名以各节点的 `define_schema()` 及 [`tests/schema_golden.json`](tests/schema_golden.json) 为唯一事实来源：
+`nodes/__init__.py` 通过 `comfy_entrypoint()` 注册 44 个 V3 节点，完整输入/输出签名以各节点的 `define_schema()` 及 [`tests/schema_golden.json`](tests/schema_golden.json) 为唯一事实来源：
 
 | 菜单类别 | 数量 | 核心节点与用途 |
 | --- | ---: | --- |
 | `Loaders` | 3 | `FlowHMRModelLoader`、`SMPLHBodyLoader`、`FlowHMRModelUnload` |
-| `Perception` | 19 | YOLOX 检测与 ByteTrack 跟踪、SAM 2.1 遮挡分割、SAM 3D token 提取与缓存、VGGT/固定机位相机、截断可见性与人物档案 |
-| `Motion` | 6 | `FlowHMRMotionSampler`、`FlowHMRInpaintSampler`、`FlowHMRMotionDecode`、`FlowHMRTorsoOptimize`、`FlowHMRHandRefine`、`FlowHMRMotionInfo` |
-| `Body` | 3 | `FlowHMRMotionToJoints`、`FlowHMRMotionToMesh`、`FlowHMRJointSelector` |
-| `Postprocess` | 12 | `FlowHMRPostprocess` 一站式管线及独立滤波、接触 IK、脚掌贴平、手指限幅、贴地、重力对齐、变换/裁剪/拼接 |
+| `Perception` | 13 | 内联 YOLOX 检测与 ByteTrack 跟踪、内联 SAM 2.1 遮挡分割、内联 SAM 3D token 提取（含磁盘缓存）、VGGT 相机、截断可见性与人物档案 |
+| `Motion` | 5 | `FlowHMRMotionSampler`、`FlowHMRInpaintSampler`、`FlowHMRMotionDecode`、`FlowHMRTorsoOptimize`、`FlowHMRHandRefine` |
+| `Body` | 1 | `FlowHMRMotionToJoints` |
+| `Postprocess` | 11 | `FlowHMRPostprocess` 一站式管线及独立滤波、接触 IK、脚掌贴平、贴地、重力对齐、变换/裁剪/拼接 |
 | `Metrics` | 2 | `FlowHMRMotionMetrics`（脚滑/穿地/浮空/抖动/重投影 IoU）、`FlowHMRScaleToIoU` |
-| `Export` | 5 | `FlowHMRExportNPZ`、`FlowHMRLoadMotionNPZ`、`FlowHMRExportJSON`、`FlowHMRExportCSV`、`FlowHMRExportGLB`（含 `smplh`/`mixamo`/`rigify`/`vrm` 骨骼映射） |
-| `Visualize` | 6 | `FlowHMRDrawSkeleton`、`FlowHMRPreview3D`、`FlowHMRDrawBoxes`、`FlowHMRMaskOverlay`、`FlowHMRMotionCurve`、`FlowHMRRootTrajectory` |
+| `Export` | 2 | `FlowHMRExport`（统一导出 `glb` / `npz` / `json` / `csv`，含 `smplh`/`mixamo`/`rigify`/`vrm` 骨骼映射）、`FlowHMRLoadMotionNPZ` |
+| `Visualize` | 5 | `FlowHMRPreview3D`（支持 `overlay` 2D 叠加与 `side_by_side_3d` 3D 转台，支持直连 `motion` + `body`）、`FlowHMRDrawBoxes`、`FlowHMRMaskOverlay`、`FlowHMRMotionCurve`、`FlowHMRRootTrajectory` |
 | `Utils` | 2 | `FlowHMRModelPaths`、`FlowHMRFrameCount` |
 
 ## 3 核心工作流与用法
@@ -87,21 +87,21 @@ LoadImage / VHS_LoadVideo
                                                      │
                           ┌──────────────────────────┼──────────────────────┐
                           ▼                          ▼                      ▼
-                  Motion To Joints          Export Skinned GLB     Root Trajectory Plot
+              Preview Skeleton (2D / 3D)     FlowHMR Export Motion  Root Trajectory Plot
                           │
-              Preview 3D Skeleton ─► SaveImage
+                      SaveImage
 ```
 
 仓库内置可校验 API 示例工作流（`examples/`）：
 - `examples/workflow_api.json`：标准全链路 + `flowhmr_base.ckpt` 躯干优化支路。
-- `examples/workflow_group_sam2_api.json`：群舞/伴舞防串人模板（`Person Tracker` → `SAM 2.1 Person Segment` → `SAM 2.1 Body Boxes` → `SAM 3D Body Tokens`）。
+- `examples/workflow_group_sam2_api.json`：群舞/伴舞防串人模板（`Person Tracker` → `SAM 2.1 Person Segment`（直接输出 `mask`）→ `SAM 3D Body Tokens`）。
 - `examples/workflow_vnext_api.json` / `examples/workflow_offline_vnext_api.json`：vNext 全链与纯离线 NPZ 后处理迭代模板。
 
 ### 3.2 关键实践约束
 
 - **后处理推荐顺序**：`FlowHMRPostprocess` 内置推荐顺序（高斯滤波 → 脚部接触 IK → 脚掌贴平 → 手指限幅 → 地面轨对齐 `series`）。若手动串联，务必将 `Floor Align(mode=series)` 置于最后，不要在落地后再挂滤波节点。
 - **HaMeR 手指精修顺序**：`HaMeR → Motion Finger Limits → Motion Filter(finger_sigma)`；在 8 GB 显存卡上先卸载 SAM 3D（约 3.5 GB）再加载 HaMeR（约 2.75 GB）。
-- **Token 缓存复用**：`FlowHMR Token Cache` 按输入与构建身份哈希落盘，命中时可不连 `sam3d` 直接跳过 SAM 3D 推理。
+- **Token 缓存复用**：`SAM 3D Body Tokens`（`cache_mode=auto`）按输入与构建身份哈希落盘，命中时直接跳过 SAM 3D 权重加载与推理；`cache_mode=read_only` 可在未命中时直接报错而不加载模型。
 - **导出坐标约定**：NPZ/JSON/CSV 与上游桌面版一致（根节点绕 Y 轴转 180°，`trans` 的 x/z 取反）；GLB 为 T-pose 蒙皮网格与 52 骨骼，可用 `rig` 参数切换 `smplh`/`mixamo`/`rigify`/`vrm` 命名并在 Blender 中直接世界空间重定向。FBX / VMD / VRMA 导出留在 Blender 侧完成。
 - **显存与序列上限**：MMDiT 建议选 `bfloat16`（约 0.95 GB 峰值）；固定机位无需 VGGT（4.26 GB）；VGGT 单次采样上限 64 帧；FlowHMR 单段 `max_frame` 为 360 帧（30 fps 约 12 秒），更长片段请切段后用 `Motion Concat` 拼接。
 

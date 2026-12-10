@@ -142,8 +142,9 @@ class TokenCacheMask(unittest.TestCase):
                 "hand_boxes": np.zeros((len(frames), 2, 4), dtype=np.float32)}
 
     def _run(self, mask=None):
-        return perception.FlowHMRTokenCache.execute(
-            self.image, self.boxes, 1, "", sam3d=_SAM3D(), mask=mask).args[-1]
+        with mock.patch.object(perception, "_load_sam3d", return_value=_SAM3D()):
+            return perception.SAM3DFeatureExtract.execute(
+                self.image, self.boxes, "model.ckpt", "auto", 1, mask=mask).args[-1]
 
     def test_a_mask_is_a_different_clip(self):
         unmasked = self._run()
@@ -172,13 +173,11 @@ class TokenCacheMask(unittest.TestCase):
 class RemovedNodes(unittest.TestCase):
     """The replaced nodes are gone, not merely unwired."""
 
-    def test_the_module_declares_neither_node(self):
+    def test_the_module_declares_none_of_the_removed_nodes(self):
         source = (ROOT / "nodes" / "perception.py").read_text(encoding="utf-8")
-        for name in ("PersonDetector", "FlowHMRPersonCrop"):
-            self.assertNotIn(name, source)
-
-    def test_neither_node_is_reachable_through_the_module(self):
-        for name in ("PersonDetector", "FlowHMRPersonCrop"):
+        for name in ("PersonDetector", "FlowHMRPersonCrop", "YOLOXLoader", "SAM3DLoader",
+                     "FlowHMRTokenCache", "FlowHMRCameraFeature", "FlowHMRStaticCamera"):
+            self.assertNotIn(f"class {name}(", source)
             self.assertFalse(hasattr(perception, name), name)
 
 

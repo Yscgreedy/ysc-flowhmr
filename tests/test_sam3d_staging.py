@@ -80,25 +80,31 @@ class Staging(unittest.TestCase):
         handle = _Handle()
         with contextlib.ExitStack() as stack:
             self._patched(stack, worker=True)
-            perception.SAM3DFeatureExtract.execute(handle, self.frame, self.boxes, hand_stride=1)
+            stack.enter_context(mock.patch.object(perception, "_load_sam3d", return_value=handle))
+            perception.SAM3DFeatureExtract.execute(
+                self.frame, self.boxes, "model.ckpt", "auto", hand_stride=1, cache_mode="off")
         self.assertEqual([str(move) for move in handle.moves], ["cpu"], "none goes to the card")
 
     def test_the_token_node_stages_them_when_the_pass_runs_here(self):
         handle = _Handle()
         with contextlib.ExitStack() as stack:
             self._patched(stack, worker=False)
-            perception.SAM3DFeatureExtract.execute(handle, self.frame, self.boxes, hand_stride=1)
+            stack.enter_context(mock.patch.object(perception, "_load_sam3d", return_value=handle))
+            perception.SAM3DFeatureExtract.execute(
+                self.frame, self.boxes, "model.ckpt", "auto", hand_stride=1, cache_mode="off")
         self.assertEqual(handle.moves, [torch.device("cuda")])
 
-    def test_the_token_cache_node_is_the_same_seam(self):
+    def test_the_token_cache_mode_is_the_same_seam(self):
         handle = _Handle()
         with tempfile.TemporaryDirectory() as directory:
             with contextlib.ExitStack() as stack:
                 self._patched(stack, worker=True)
+                stack.enter_context(mock.patch.object(perception, "_load_sam3d", return_value=handle))
                 stack.enter_context(mock.patch.object(perception.folder_paths,
                                                       "get_output_directory",
                                                       lambda: directory))
-                perception.FlowHMRTokenCache.execute(self.frame, self.boxes, 1, "", sam3d=handle)
+                perception.SAM3DFeatureExtract.execute(
+                    self.frame, self.boxes, "model.ckpt", "auto", 1, cache_mode="auto")
         self.assertEqual([str(move) for move in handle.moves], ["cpu"], "none goes to the card")
 
     def test_the_worker_job_receives_the_target_device_even_after_evicting_the_handle(self):
@@ -123,9 +129,12 @@ class Staging(unittest.TestCase):
                                                       lambda *_a, **_k: _tokens()))
                 stack.enter_context(mock.patch.object(perception.worker_jobs, "_loaded_tree",
                                                       lambda _pkg: str(ROOT / "third_party" / "sam-3d-body")))
+                stack.enter_context(mock.patch.object(perception, "_load_sam3d",
+                                                      return_value=handle))
                 stack.enter_context(mock.patch.object(perception._support, "torch_device",
                                                       lambda name: torch.device("cuda")))
-                perception.SAM3DFeatureExtract.execute(handle, self.frame, self.boxes, hand_stride=1)
+                perception.SAM3DFeatureExtract.execute(
+                    self.frame, self.boxes, "model.ckpt", "auto", hand_stride=1, cache_mode="off")
         self.assertEqual(seen["device"], "cuda")
         self.assertEqual(str(handle.device), "cpu")
 
